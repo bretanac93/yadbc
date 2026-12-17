@@ -13,6 +13,8 @@ In the editor: Ctrl+Enter runs the selection or the statement under the cursor, 
 
 Double-clicking a table in the sidebar browses it 1,000 rows a page: a filter bar takes a WHERE condition, header clicks sort on the server, and the generated SQL shows in the editor. Each query or table opens in its own tab, with its own connection, so a slow query in one tab doesn't hold up the others (Ctrl+T new tab, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab to switch). Opening a table that's already in a tab switches to it.
 
+Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
+
 Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column.
 
 Set `YADBC_FPS=1` to show the frame-time overlay.

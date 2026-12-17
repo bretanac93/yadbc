@@ -3,6 +3,7 @@
 
 pub mod connections;
 pub mod edit;
+pub mod history;
 pub mod schema;
 pub mod sql;
 

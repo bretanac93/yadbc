@@ -3,6 +3,7 @@ extern crate gpui_kit as gpui;
 mod changes;
 mod completions;
 mod connections_view;
+mod history_panel;
 mod query_view;
 mod schema_tree;
 mod workspace;
@@ -10,7 +11,11 @@ mod workspace;
 use connections_view::{Connected, ConnectionsView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
+use std::sync::Arc;
+
+use history_panel::Recorder;
 use workspace::{Back, Workspace};
+use yadbc_core::history::{self, History};
 use yadbc_core::Pg;
 use yadbc_core::connections::Session;
 
@@ -49,6 +54,8 @@ enum Screen {
 /// Holds whichever screen is showing and switches between them.
 struct Shell {
     screen: Screen,
+    /// `None` if the history file couldn't be opened; queries still run.
+    history: Option<Arc<History>>,
     _subscription: Option<Subscription>,
 }
 
@@ -56,14 +63,23 @@ impl Shell {
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| ConnectionsView::new(window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
-            this.show_query(ev.session.clone(), ev.name.clone(), None, window, cx);
+            let recorder = this.history.clone().map(|h| Recorder { history: h, connection: ev.id.clone() });
+            this.show_query(ev.session.clone(), ev.name.clone(), None, recorder, window, cx);
         }));
         self.screen = Screen::Connections(view);
         cx.notify();
     }
 
-    fn show_query(&mut self, session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| Workspace::new(session, name, sql, window, cx));
+    fn show_query(
+        &mut self,
+        session: Session,
+        name: SharedString,
+        sql: Option<String>,
+        recorder: Option<Recorder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| Workspace::new(session, name, sql, recorder, window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
             this.show_connections(window, cx);
         }));
@@ -143,7 +159,11 @@ fn main() {
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("yadbc");
             cx.new(|cx| {
-                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), _subscription: None };
+                let history = History::open(&history::default_path())
+                    .map_err(|e| eprintln!("query history is off: {e}"))
+                    .ok()
+                    .map(Arc::new);
+                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None };
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
                     Start::Query { title, open, sql } => {
@@ -151,7 +171,8 @@ fn main() {
                         cx.spawn_in(window, async move |this, cx| {
                             let result = task.await;
                             let _ = this.update_in(cx, |this, window, cx| match result {
-                                Ok(session) => this.show_query(session, title.into(), Some(sql), window, cx),
+                                // Benchmark runs stay out of the history.
+                                Ok(session) => this.show_query(session, title.into(), Some(sql), None, window, cx),
                                 Err(e) => {
                                     this.screen = Screen::Message(format!("Couldn't connect: {e}").into());
                                     cx.notify();

@@ -27,6 +27,8 @@ type Choice = Entity<SelectState<Vec<&'static str>>>;
 pub struct Connected {
     pub session: Session,
     pub name: SharedString,
+    /// The saved connection's id: history is kept per connection.
+    pub id: String,
 }
 
 pub struct ConnectionsView {
@@ -291,7 +293,7 @@ impl ConnectionsView {
                         // A connection that worked is worth keeping, password included.
                         this.save(cx);
                         this.status = None;
-                        cx.emit(Connected { session, name: conn.name.into() });
+                        cx.emit(Connected { session, name: conn.name.into(), id: conn.id });
                     }
                     Ok(_) => this.set_status(Ok("Connection works.".into()), cx),
                     Err(e) => this.set_status(Err(e), cx),

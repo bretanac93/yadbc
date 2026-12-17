@@ -10,7 +10,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
 
-use crate::query_view::QueryView;
+use crate::history_panel::{HistoryPanel, OpenSql, Recorder};
+use crate::query_view::{QueryView, Recorded};
 use crate::schema_tree::{OpenTable, SchemaTree};
 
 actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab]);
@@ -32,7 +33,10 @@ pub struct Back;
 
 /// What a new tab starts with.
 enum Opening {
+    /// Runs it, if any.
     Sql(Option<String>),
+    /// Shown in the editor, not run.
+    Draft(String),
     Table { schema: String, table: String },
 }
 
@@ -41,6 +45,10 @@ pub struct Workspace {
     session: Session,
     name: SharedString,
     sidebar: Entity<SchemaTree>,
+    history: Option<Entity<HistoryPanel>>,
+    recorder: Option<Recorder>,
+    /// The sidebar shows the history rather than the schema.
+    showing_history: bool,
     tabs: Vec<Entity<QueryView>>,
     active: usize,
     /// Tabs numbered "Query 1", "Query 2"…
@@ -54,7 +62,14 @@ pub struct Workspace {
 impl EventEmitter<Back> for Workspace {}
 
 impl Workspace {
-    pub fn new(session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Session,
+        name: SharedString,
+        sql: Option<String>,
+        recorder: Option<Recorder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
             // A table already open in a tab: go there.
@@ -63,16 +78,26 @@ impl Workspace {
                 None => this.open(Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }, window, cx),
             }
         });
+        let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
+        let mut subscriptions = vec![open_table];
+        if let Some(history) = &history {
+            subscriptions.push(cx.subscribe_in(history, window, |this, _, ev: &OpenSql, window, cx| {
+                this.open(Opening::Draft(ev.0.clone()), window, cx);
+            }));
+        }
         let mut this = Self {
             session,
             name,
             sidebar,
+            history,
+            recorder,
+            showing_history: false,
             tabs: vec![],
             active: 0,
             queries_opened: 0,
             error: None,
             _opening: vec![],
-            _subscriptions: vec![open_table],
+            _subscriptions: subscriptions,
         };
         this.open(Opening::Sql(sql), window, cx);
         this
@@ -94,15 +119,16 @@ impl Workspace {
                 let sidebar = this.sidebar.clone();
                 let title = match &what {
                     Opening::Table { table, .. } => table.clone(),
-                    Opening::Sql(_) => {
+                    Opening::Sql(_) | Opening::Draft(_) => {
                         this.queries_opened += 1;
                         format!("Query {}", this.queries_opened)
                     }
                 };
                 let tab = cx.new(|cx| {
-                    let mut view = QueryView::new(session, sidebar, title.into(), window, cx);
+                    let mut view = QueryView::new(session, sidebar, title.into(), this.recorder.clone(), window, cx);
                     match what {
                         Opening::Sql(Some(sql)) => view.run_sql(sql, window, cx),
+                        Opening::Draft(sql) => view.set_sql(sql, window, cx),
                         Opening::Sql(None) => {}
                         Opening::Table { schema, table } => view.open_table(&schema, &table, window, cx),
                     }
@@ -110,6 +136,11 @@ impl Workspace {
                 });
                 // Tab titles follow what the tab shows.
                 this._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
+                this._subscriptions.push(cx.subscribe(&tab, |this, _, _: &Recorded, cx| {
+                    if let Some(history) = &this.history {
+                        history.update(cx, |h, cx| h.reload(cx));
+                    }
+                }));
                 this.tabs.push(tab);
                 this.error = None;
                 this.activate(this.tabs.len() - 1, window, cx);
@@ -147,6 +178,31 @@ impl Workspace {
         if n > 0 {
             self.activate((self.active as isize + by).rem_euclid(n) as usize, window, cx);
         }
+    }
+}
+
+impl Workspace {
+    /// Schema or History, with a switch between them when there is a history.
+    fn render_side(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(history) = &self.history else { return self.sidebar.clone().into_any_element() };
+        let switch = TabBar::new("side")
+            .segmented()
+            .small()
+            .w_full()
+            .selected_index(self.showing_history as usize)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.showing_history = *ix == 1;
+                cx.notify();
+            }))
+            .child(Tab::new().label("Schema").flex_1())
+            .child(Tab::new().label("History").flex_1());
+        v_flex()
+            .size_full()
+            .child(div().px_2().pt_2().child(switch))
+            .child(div().flex_1().min_h_0().map(|el| {
+                if self.showing_history { el.child(history.clone()) } else { el.child(self.sidebar.clone()) }
+            }))
+            .into_any_element()
     }
 }
 
@@ -213,7 +269,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .child(
                 h_resizable("workspace-layout")
-                    .child(resizable_panel().size(px(280.)).size_range(px(160.)..px(600.)).child(self.sidebar.clone()))
+                    .child(resizable_panel().size(px(280.)).size_range(px(160.)..px(600.)).child(self.render_side(cx)))
                     .child(main.into_any_element()),
             )
     }

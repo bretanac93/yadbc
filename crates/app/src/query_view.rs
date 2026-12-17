@@ -13,11 +13,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
 use yadbc_core::edit::change_sql;
+use yadbc_core::history::{self, Entry};
 use yadbc_core::schema::{Browse, TableKind};
 use yadbc_core::sql::statement_at;
 use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
+use crate::history_panel::Recorder;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
@@ -142,8 +144,14 @@ impl TableDelegate for Grid {
     }
 }
 
+/// The tab wrote a finished query to the history.
+pub struct Recorded;
+
 pub struct QueryView {
     session: Session,
+    recorder: Option<Recorder>,
+    /// The editor SQL being run, to record once it ends; browsing isn't recorded.
+    ran: Option<String>,
     name: SharedString,
     editor: Entity<EditorState>,
     sidebar: Entity<SchemaTree>,
@@ -187,9 +195,18 @@ enum Run {
     Browse,
 }
 
+impl EventEmitter<Recorded> for QueryView {}
+
 impl QueryView {
     /// `sidebar` is shared by the workspace's tabs: completions and primary keys come from it.
-    pub fn new(session: Session, sidebar: Entity<SchemaTree>, name: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Session,
+        sidebar: Entity<SchemaTree>,
+        name: SharedString,
+        recorder: Option<Recorder>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
@@ -238,6 +255,8 @@ impl QueryView {
         });
         Self {
             session,
+            recorder,
+            ran: None,
             name,
             editor,
             sidebar,
@@ -266,8 +285,21 @@ impl QueryView {
 
     /// Puts `sql` in the editor and runs all of it.
     pub fn run_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+        self.set_sql(sql, window, cx);
         self.run(Run::Editor { current: false }, window, cx);
+    }
+
+    pub fn set_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+    }
+
+    /// Writes the query that just ended to the history.
+    fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
+        let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
+        let elapsed = self.done.map_or_else(|| self.started.elapsed(), |(d, _)| d);
+        let ran_at = history::now().saturating_sub(elapsed.as_secs());
+        recorder.record(&Entry { sql, ran_at, elapsed, rows, error });
+        cx.emit(Recorded);
     }
 
     pub fn open_table(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -341,6 +373,7 @@ impl QueryView {
                 sql
             }
         };
+        self.ran = browse.is_none().then(|| sql.clone());
         self.browse = browse;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
@@ -630,19 +663,26 @@ impl QueryView {
                 }
                 Event::Done { elapsed, rows } => {
                     self.done = Some((elapsed, rows));
+                    let shown = self.table.read(cx).delegate().rs.rows() as u64;
+                    let selected = !self.table.read(cx).delegate().rs.columns.is_empty();
+                    self.record(Some(if selected { shown } else { rows }), None, cx);
                     if self.changes_schema {
                         self.sidebar.update(cx, |s, cx| s.reload(cx));
                     }
                 }
                 Event::Error { message, at } => {
-                    self.error = Some(message);
                     self.done = Some((self.started.elapsed(), 0));
+                    self.record(None, Some(message.clone()), cx);
+                    self.error = Some(message);
                     self.error_at = at.map(|at| self.sql_start + at);
                     if let Some(at) = self.error_at {
                         self.mark_error(at, cx);
                     }
                 }
-                Event::Canceled => self.canceled = true,
+                Event::Canceled => {
+                    self.canceled = true;
+                    self.record(None, None, cx);
+                }
             }
         }
         cx.notify();
