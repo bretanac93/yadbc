@@ -125,6 +125,8 @@ fn main() {
             gpui_kit::component::input::Enter { secondary: true, shift: true },
             Some("Input"),
         )]);
+        // The editor has no default shortcut for suggestions.
+        cx.bind_keys([KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor"))]);
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },
             query_view::CopySelection,

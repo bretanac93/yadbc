@@ -32,7 +32,7 @@ impl CompletionProvider for SqlCompletions {
         &self,
         text: &Rope,
         offset: usize,
-        _: CompletionContext,
+        trigger: CompletionContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
@@ -46,7 +46,9 @@ impl CompletionProvider for SqlCompletions {
             let start = q.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
             q[start..].trim_matches('"').to_lowercase()
         });
-        if prefix.is_empty() && qualifier.is_none() {
+        // Typing an empty word asks for nothing; Ctrl+Space (invoked) lists everything.
+        let invoked = trigger.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED;
+        if prefix.is_empty() && qualifier.is_none() && !invoked {
             return Task::ready(Ok(CompletionResponse::Array(vec![])));
         }
 
@@ -56,12 +58,17 @@ impl CompletionProvider for SqlCompletions {
             Some("from" | "join" | "into" | "update" | "table")
         );
         let (table_rank, column_rank) = if want_table { (0, 1) } else { (1, 0) };
+        // Columns of tables the text names come first; other tables' columns after keywords.
+        let mentioned = words(&text);
 
         // label -> (rank, kind, detail); a map dedups columns shared by many tables.
         let mut found: BTreeMap<String, (u8, CompletionItemKind, String)> = BTreeMap::new();
         let mut add = |label: &str, rank, kind, detail: String| {
             if label.to_lowercase().starts_with(&prefix) {
-                found.entry(label.to_string()).or_insert((rank, kind, detail));
+                let entry = found.entry(label.to_string()).or_insert((rank, kind, detail.clone()));
+                if rank < entry.0 {
+                    *entry = (rank, kind, detail);
+                }
             }
         };
         if let Some(Ok(schemas)) = self.sidebar.upgrade().as_ref().and_then(|s| s.read(cx).schemas.as_ref()) {
@@ -92,7 +99,9 @@ impl CompletionProvider for SqlCompletions {
                     }
                     if qualifier.is_none() || is_table {
                         for col in &table.columns {
-                            add(&col.name, column_rank, CompletionItemKind::FIELD, col.data_type.clone());
+                            let in_query = mentioned.contains(&table.name.to_lowercase());
+                            let rank = if in_query || is_table { column_rank } else { 3 };
+                            add(&col.name, rank, CompletionItemKind::FIELD, col.data_type.clone());
                         }
                     }
                 }

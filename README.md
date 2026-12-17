@@ -9,7 +9,7 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Autocomplete offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
+In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Ctrl+Space opens autocomplete, which also pops up as you type. It offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
 
 Double-clicking a table in the sidebar browses it 1,000 rows a page: a filter bar takes a WHERE condition, header clicks sort on the server, and the generated SQL shows in the editor. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column.
 
