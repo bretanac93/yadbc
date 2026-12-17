@@ -2,8 +2,9 @@
 //! over one SSH session, like `ssh -L`. Every connection a session opens (tabs,
 //! cancel requests) goes through it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use russh::client;
@@ -40,6 +41,30 @@ impl Drop for Tunnel {
     }
 }
 
+/// Keys of servers not in known_hosts, by (host, port), as they were presented: what
+/// `trust_host` adds once the user has seen the fingerprint. Never a changed key.
+static UNKNOWN: LazyLock<Mutex<HashMap<(String, u16), PublicKey>>> = LazyLock::new(Default::default);
+
+/// The fingerprint of the key `host:port` showed on the last refused connect, if it
+/// was refused only for being unknown.
+pub fn unknown_host(host: &str, port: u16) -> Option<String> {
+    UNKNOWN.lock().unwrap().get(&(host.to_string(), port)).map(|k| k.fingerprint(Default::default()).to_string())
+}
+
+/// Adds the key `unknown_host` showed to `~/.ssh/known_hosts`, as answering yes to ssh's prompt does.
+pub fn trust_host(host: &str, port: u16) -> Result<(), String> {
+    trust_host_in(host, port, &known_hosts_path())
+}
+
+fn trust_host_in(host: &str, port: u16, known_hosts: &Path) -> Result<(), String> {
+    let key = UNKNOWN.lock().unwrap().remove(&(host.to_string(), port)).ok_or("No new host key to trust; connect first.")?;
+    russh::keys::known_hosts::learn_known_hosts_path(host, port, &key, known_hosts).map_err(|e| format!("Couldn't add the key to {}: {e}", known_hosts.display()))
+}
+
+fn known_hosts_path() -> PathBuf {
+    home().join(".ssh").join("known_hosts")
+}
+
 fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
@@ -71,10 +96,12 @@ impl client::Handler for Client {
         let target = if self.port == 22 { self.host.clone() } else { format!("[{}]:{}", self.host, self.port) };
         let problem = match check_known_hosts_path(&self.host, self.port, &key, &self.known_hosts) {
             Ok(true) => return Ok(true),
-            Ok(false) => format!(
-                "{target} isn't in {} yet (its key is {fingerprint}). Connect once with ssh to check and add it, then try again.",
-                self.known_hosts.display()
-            ),
+            Ok(false) => {
+                UNKNOWN.lock().unwrap().insert((self.host.clone(), self.port), key.clone());
+                format!(
+                    "{target} isn't a known SSH host yet. Its key is {fingerprint}: check it with the server's admin, then trust it, or connect once with ssh."
+                )
+            }
             Err(russh::keys::Error::KeyChanged { line }) => format!(
                 "The SSH key of {target} doesn't match {} line {line}: it changed, or someone is in between. Not connecting.",
                 self.known_hosts.display()
@@ -89,7 +116,7 @@ impl client::Handler for Client {
 /// Opens the SSH session and a local port forwarding to `target_host:target_port`
 /// as seen from the SSH server. `secret` is the key's passphrase or the password.
 pub async fn open(ssh: &SshSettings, secret: Option<String>, target_host: String, target_port: u16) -> Result<Tunnel, String> {
-    open_with(ssh.clone(), secret, target_host, target_port, home().join(".ssh").join("known_hosts")).await
+    open_with(ssh.clone(), secret, target_host, target_port, known_hosts_path()).await
 }
 
 async fn open_with(
@@ -222,8 +249,25 @@ pub(crate) mod tests {
             RT.block_on(open_with(ssh.clone(), secret.map(String::from), pg_host.clone(), 5432, known))
         };
 
-        let unknown = open(&ssh, None, dir.join("empty_known_hosts")).err().unwrap();
-        assert!(unknown.contains("isn't in") && unknown.contains("SHA256:"), "{unknown}");
+        // Unknown: refused, then trusted on request, then accepted.
+        let fresh = dir.join(format!("known_hosts.{}", std::process::id()));
+        let _ = std::fs::remove_file(&fresh);
+        let unknown = open(&ssh, None, fresh.clone()).err().unwrap();
+        assert!(unknown.contains("isn't a known SSH host") && unknown.contains("SHA256:"), "{unknown}");
+        let fingerprint = unknown_host(&ssh.host, ssh.port).expect("key remembered");
+        assert!(unknown.contains(&fingerprint));
+        trust_host_in(&ssh.host, ssh.port, &fresh).unwrap();
+        assert!(std::fs::read_to_string(&fresh).unwrap().trim_start().starts_with("[127.0.0.1]:52222 ssh-"));
+        drop(open(&ssh, None, fresh.clone()).expect("trusted now"));
+        assert!(trust_host_in(&ssh.host, ssh.port, &fresh).is_err(), "nothing left to trust");
+        // A changed key is refused, and isn't offered for trust.
+        let line = std::fs::read_to_string(&fresh).unwrap().trim_start().to_string();
+        let other_key = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        std::fs::write(&fresh, format!("{} ssh-ed25519 {other_key}\n", line.split(' ').next().unwrap())).unwrap();
+        let changed = open(&ssh, None, fresh.clone()).err().unwrap();
+        assert!(changed.contains("doesn't match"), "{changed}");
+        assert_eq!(unknown_host(&ssh.host, ssh.port), None);
+        let _ = std::fs::remove_file(&fresh);
 
         let tunnel = open(&ssh, None, dir.join("known_hosts")).unwrap();
         let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, None, tunnel)).unwrap();

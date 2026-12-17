@@ -65,6 +65,9 @@ pub struct ConnectionsView {
     ssh_secret: Entity<InputState>,
     /// Outcome of the last action, shown under the form.
     status: Option<Result<String, String>>,
+    /// After an SSH server was refused for being unknown: its (host, port), and
+    /// whether to connect (not just test) once it's trusted.
+    untrusted: Option<(String, u16, bool)>,
     busy: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -140,6 +143,7 @@ impl ConnectionsView {
             ssh_key,
             ssh_secret,
             status,
+            untrusted: None,
             busy: false,
             _subscriptions: subscriptions,
         };
@@ -160,7 +164,7 @@ impl ConnectionsView {
 
     fn edit_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
-        self.status = None;
+        (self.status, self.untrusted) = (None, None);
         let defaults = Connection::new(String::new(), Kind::Postgres(PgSettings::default()));
         self.fill(&defaults, window, cx);
     }
@@ -168,7 +172,7 @@ impl ConnectionsView {
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved.iter().find(|c| c.id == id).cloned() else { return };
         self.selected = Some(id.clone());
-        self.status = None;
+        (self.status, self.untrusted) = (None, None);
         self.fill(&conn, window, cx);
         // The keyring talks to a daemon over D-Bus: keep it off the UI thread.
         let lookup = cx.background_spawn(async move {
@@ -382,6 +386,11 @@ impl ConnectionsView {
         let ssh_secret = self.ssh_secret.read(cx).value().to_string();
         let ssh_secret = (!ssh_secret.is_empty()).then_some(ssh_secret);
         self.busy = true;
+        self.untrusted = None;
+        let ssh = match &conn.kind {
+            Kind::Postgres(pg) => pg.ssh.as_ref().map(|s| (s.host.clone(), s.port)),
+            Kind::Sqlite { .. } => None,
+        };
         self.set_status(Ok("Connecting…".into()), cx);
         cx.spawn(async move |this, cx| {
             let result = Session::open(&conn, password, ssh_secret).await;
@@ -395,11 +404,23 @@ impl ConnectionsView {
                         cx.emit(Connected { session, name: conn.name.into(), id: conn.id });
                     }
                     Ok(_) => this.set_status(Ok("Connection works.".into()), cx),
-                    Err(e) => this.set_status(Err(e), cx),
+                    Err(e) => {
+                        this.untrusted = ssh.filter(|(host, port)| yadbc_core::ssh::unknown_host(host, *port).is_some()).map(|(h, p)| (h, p, then_connect));
+                        this.set_status(Err(e), cx)
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    /// Adds the SSH server's key to known_hosts, then tries again.
+    fn trust_host(&mut self, cx: &mut Context<Self>) {
+        let Some((host, port, then_connect)) = self.untrusted.take() else { return };
+        match yadbc_core::ssh::trust_host(&host, port) {
+            Ok(()) => self.open(then_connect, cx),
+            Err(e) => self.set_status(Err(e), cx),
+        }
     }
 
     fn set_status(&mut self, status: Result<String, String>, cx: &mut Context<Self>) {
@@ -527,6 +548,13 @@ impl Render for ConnectionsView {
                 })
         };
         // Pinned below the scrolling form, so Connect is reachable in a short window.
+        let trust = self.untrusted.as_ref().map(|_| {
+            Button::new("trust-host")
+                .small()
+                .label("Trust this host key")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.trust_host(cx)))
+        });
         let buttons = h_flex()
                 .max_w(px(560.))
                 .gap_2()
@@ -539,6 +567,7 @@ impl Render for ConnectionsView {
                             .on_click(cx.listener(|this, _, window, cx| this.delete(window, cx))),
                     )
                 })
+                .children(trust)
                 .child(div().flex_1())
                 .child(Button::new("test").label("Test").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.open(false, cx))))
                 .child(Button::new("save").label("Save").disabled(busy).on_click(cx.listener(|this, _, _, cx| this.save(cx))))
@@ -582,10 +611,19 @@ impl Render for ConnectionsView {
                                         .text_color(cx.theme().warning)
                                         .child("The connection is encrypted, but anyone on the network path could pose as the server."),
                                 )
-                            })
-                            .children(status.map(|s| div().max_w(px(560.)).child(s))),
+                            }),
                     )
-                    .child(div().px_6().py_3().border_t_1().border_color(cx.theme().border).child(buttons)),
+                    // Pinned with the buttons, so the outcome shows however far the form scrolled.
+                    .child(
+                        v_flex()
+                            .px_6()
+                            .py_3()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .children(status.map(|s| div().max_w(px(560.)).child(s)))
+                            .child(buttons),
+                    ),
             )
     }
 }
