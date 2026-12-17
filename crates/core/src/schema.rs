@@ -32,8 +32,8 @@ pub struct Column {
     pub primary_key: bool,
 }
 
-/// One row per column (or per table with no columns), sorted by schema, then
-/// table, then column position. Every value is text: `kind` is one of
+/// One row per column (or per table with no columns), sorted by schema (those on
+/// the session's search_path first, in its order), then table, then column position. Every value is text: `kind` is one of
 /// table/view/matview/foreign, booleans are 1/0.
 // ponytail: loads every column of every table in one query; fine up to tens of
 // thousands of tables. Load columns per table on expand if that gets slow.
@@ -50,7 +50,7 @@ left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary and a.attnum = 
 where c.relkind in ('r', 'p', 'v', 'm', 'f')
   and not c.relispartition
   and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-order by n.nspname, c.relname, a.attnum";
+order by array_position(current_schemas(false), n.nspname) nulls last, n.nspname, c.relname, a.attnum";
 
 const SQLITE: &str = "
 select 'main', m.name, m.type, p.name, p.type, not p.\"notnull\", p.pk > 0

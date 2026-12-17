@@ -234,16 +234,14 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
         true => relations(&format!("{}x{}", &text[r.start..at], &text[at..r.end.max(at)])),
         false => relations(&text[r]),
     });
-    // An unqualified table is the one `search_path` finds; assume it's the default, public first.
-    // ponytail: the session's real search_path would need a query; add it if this guesses wrong.
+    // An unqualified table is the one `search_path` finds: schemas come in its order.
     let relations: Vec<Relation> = found_relations
         .into_iter()
         .map(|mut r| {
             if r.schema.is_none() && !r.cte {
                 r.schema = schemas
                     .iter()
-                    .filter(|s| s.tables.iter().any(|t| t.name.to_lowercase() == r.name))
-                    .min_by_key(|s| s.name != "public")
+                    .find(|s| s.tables.iter().any(|t| t.name.to_lowercase() == r.name))
                     .map(|s| s.name.to_lowercase());
             }
             r

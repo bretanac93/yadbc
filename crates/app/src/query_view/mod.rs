@@ -710,8 +710,13 @@ impl QueryView {
 
 /// Cells as tab-separated lines, the way spreadsheets paste them.
 // ponytail: a value holding a tab or newline isn't quoted; quote like CSV if that bites.
+/// Values with a tab, line break or quote are quoted the way spreadsheets paste them.
 fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usize>, cell: impl Fn(usize, usize) -> String) -> String {
-    rows.map(|r| cols.clone().map(|c| cell(r, c)).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
+    let quote = |v: String| match v.contains(['\t', '\n', '\r', '"']) {
+        true => format!("\"{}\"", v.replace('"', "\"\"")),
+        false => v,
+    };
+    rows.map(|r| cols.clone().map(|c| quote(cell(r, c))).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
 }
 
 /// 50000 -> "50,000".
@@ -750,5 +755,6 @@ mod tests {
         let cell = |r: usize, c: usize| format!("{r}{c}");
         assert_eq!(super::tsv(1..=2, 0..=2, cell), "10\t11\t12\n20\t21\t22");
         assert_eq!(super::tsv(3..=3, 1..=1, cell), "31");
+        assert_eq!(super::tsv(0..=0, 0..=1, |_, c| ["a\tb", "say \"hi\""][c].into()), "\"a\tb\"\t\"say \"\"hi\"\"\"");
     }
 }
