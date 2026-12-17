@@ -19,6 +19,8 @@ Query parameters: write `:name` in SQL (`where category = :category`) and an inp
 
 Export CSV (below the grid) writes the rows in the grid to a file you pick: a header row, RFC 4180 quoting, NULL as an empty field and an empty string as `""`. It writes in the background and never reruns the query; for a paused result, Load all first to get every row.
 
+PostgreSQL connections can go through an SSH tunnel (Connection: Through SSH). Host and port are then as the SSH server sees the database, often `localhost`. Login tries the key file if one is set, otherwise the SSH agent and `~/.ssh/id_*`, then the password; the passphrase or password is kept in the keyring. The server's key must already be in `~/.ssh/known_hosts` (connect once with `ssh`), so a changed or unknown key is refused. Every connection the session opens, cancel requests included, goes through the tunnel.
+
 Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
 
 Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column.

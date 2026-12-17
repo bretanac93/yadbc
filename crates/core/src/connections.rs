@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::ssh::{self, SshSettings};
 use crate::{Event, Pg, Query, Trust};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,6 +34,9 @@ pub struct PgSettings {
     pub ssl_mode: SslMode,
     #[serde(default)]
     pub trust: Trust,
+    /// Reach the server through an SSH tunnel; `host` is then as seen from the SSH server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshSettings>,
 }
 
 impl Default for PgSettings {
@@ -44,6 +48,7 @@ impl Default for PgSettings {
             database: String::new(),
             ssl_mode: SslMode::default(),
             trust: Trust::default(),
+            ssh: None,
         }
     }
 }
@@ -103,6 +108,11 @@ pub fn save(path: &Path, connections: &[Connection]) -> Result<(), String> {
 
 const KEYRING_SERVICE: &str = "yadbc";
 
+/// The keyring entry for a connection's SSH passphrase or password.
+pub fn ssh_secret_id(id: &str) -> String {
+    format!("{id}.ssh")
+}
+
 /// Blocking (talks to the keyring daemon): call off the UI thread.
 pub fn password(id: &str) -> Result<Option<String>, String> {
     match keyring::Entry::new(KEYRING_SERVICE, id).and_then(|e| e.get_password()) {
@@ -143,11 +153,12 @@ impl Session {
 
     /// Connects, or for SQLite checks that the file is a database. Awaitable
     /// from any executor.
-    pub async fn open(conn: &Connection, password: Option<String>) -> Result<Session, String> {
+    /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
+    pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
         match &conn.kind {
             Kind::Postgres(s) => {
                 let mut config = tokio_postgres::Config::new();
-                config.host(&s.host).port(s.port).user(&s.user).ssl_mode(match s.ssl_mode {
+                config.host(&s.host).user(&s.user).ssl_mode(match s.ssl_mode {
                     SslMode::Disable => tokio_postgres::config::SslMode::Disable,
                     SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
                     SslMode::Require => tokio_postgres::config::SslMode::Require,
@@ -158,7 +169,13 @@ impl Session {
                 if let Some(pw) = password {
                     config.password(pw);
                 }
-                Ok(Session::Pg(Pg::connect(config, &s.trust).await?))
+                Ok(Session::Pg(match &s.ssh {
+                    Some(tunnel) => {
+                        let tunnel = ssh::open(tunnel, ssh_secret, s.host.clone(), s.port).await?;
+                        Pg::connect_via(config, &s.trust, tunnel).await?
+                    }
+                    None => Pg::connect(config.port(s.port).clone(), &s.trust).await?,
+                }))
             }
             Kind::Sqlite { path } => {
                 let query = crate::sqlite(path.clone(), "select count(*) from sqlite_master".into());
@@ -217,12 +234,12 @@ mod tests {
     #[test]
     fn sqlite_open_rejects_missing_and_non_db_files() {
         let missing = Connection::new("x".into(), Kind::Sqlite { path: "/nonexistent/x.db".into() });
-        assert!(crate::RT.block_on(Session::open(&missing, None)).is_err());
+        assert!(crate::RT.block_on(Session::open(&missing, None, None)).is_err());
         let path = tmp("notdb");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not a database at all, just some text that is long enough").unwrap();
         let not_db = Connection::new("x".into(), Kind::Sqlite { path: path.to_string_lossy().into() });
-        assert!(crate::RT.block_on(Session::open(&not_db, None)).is_err());
+        assert!(crate::RT.block_on(Session::open(&not_db, None, None)).is_err());
     }
 
     /// YADBC_TEST_PG_SELF_SIGNED=postgres://... (server with a self-signed cert)

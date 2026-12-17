@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::Trust;
 use yadbc_core::connections::{self, Connection, Kind, PgSettings, Session, SslMode};
+use yadbc_core::ssh::SshSettings;
 
 const POSTGRES: &str = "PostgreSQL";
 const SQLITE: &str = "SQLite";
@@ -20,6 +21,8 @@ const SSL_MODES: [(&str, SslMode); 3] =
 const TRUST_SYSTEM: &str = "Trusted CAs";
 const TRUST_FILE: &str = "Certificate file";
 const TRUST_NONE: &str = "Don't verify (insecure)";
+const DIRECT: &str = "Direct";
+const THROUGH_SSH: &str = "Through SSH";
 
 type Choice = Entity<SelectState<Vec<&'static str>>>;
 
@@ -47,6 +50,13 @@ pub struct ConnectionsView {
     trust: Choice,
     ca_file: Entity<InputState>,
     sqlite_path: Entity<InputState>,
+    route: Choice,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
+    /// The SSH key's passphrase or the SSH password; kept in the keyring.
+    ssh_secret: Entity<InputState>,
     /// Outcome of the last action, shown under the form.
     status: Option<Result<String, String>>,
     busy: bool,
@@ -72,19 +82,27 @@ impl ConnectionsView {
             input("/path/to/server-or-ca.pem"),
             input("/path/to/file.db"),
         );
+        let (ssh_host, ssh_port, ssh_user, ssh_key) =
+            (input("bastion.example.com"), input("22"), input("Your SSH user"), input("Empty: the SSH agent, then ~/.ssh keys"));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let ssh_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("If the key or server needs one"));
         let mut choice = |items: Vec<&'static str>| {
             cx.new(|cx| SelectState::new(items, Some(IndexPath::default()), window, cx))
         };
         let driver = choice(vec![POSTGRES, SQLITE]);
         let ssl_mode = choice(SSL_MODES.iter().map(|(label, _)| *label).collect());
         let trust = choice(vec![TRUST_SYSTEM, TRUST_FILE, TRUST_NONE]);
+        let route = choice(vec![DIRECT, THROUGH_SSH]);
         // The form shows different fields per driver and trust choice.
         let rerender = |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, _: &mut Window, cx: &mut Context<Self>| {
             this.status = None;
             cx.notify()
         };
-        let subscriptions = vec![cx.subscribe_in(&driver, window, rerender), cx.subscribe_in(&trust, window, rerender)];
+        let subscriptions = vec![
+            cx.subscribe_in(&driver, window, rerender),
+            cx.subscribe_in(&trust, window, rerender),
+            cx.subscribe_in(&route, window, rerender),
+        ];
         let mut this = Self {
             file,
             saved,
@@ -100,6 +118,12 @@ impl ConnectionsView {
             trust,
             ca_file,
             sqlite_path,
+            route,
+            ssh_host,
+            ssh_port,
+            ssh_user,
+            ssh_key,
+            ssh_secret,
             status,
             busy: false,
             _subscriptions: subscriptions,
@@ -132,7 +156,10 @@ impl ConnectionsView {
         self.status = None;
         self.fill(&conn, window, cx);
         // The keyring talks to a daemon over D-Bus: keep it off the UI thread.
-        let lookup = cx.background_spawn(async move { connections::password(&id) });
+        let lookup = cx.background_spawn(async move {
+            let ssh = connections::password(&connections::ssh_secret_id(&id));
+            connections::password(&id).and_then(|pw| Ok((pw, ssh?)))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = lookup.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -141,7 +168,10 @@ impl ConnectionsView {
                     return;
                 }
                 match result {
-                    Ok(pw) => this.password.update(cx, |s, cx| s.set_value(pw.unwrap_or_default(), window, cx)),
+                    Ok((pw, ssh)) => {
+                        this.password.update(cx, |s, cx| s.set_value(pw.unwrap_or_default(), window, cx));
+                        this.ssh_secret.update(cx, |s, cx| s.set_value(ssh.unwrap_or_default(), window, cx));
+                    }
                     Err(e) => this.status = Some(Err(e)),
                 }
                 cx.notify();
@@ -157,6 +187,7 @@ impl ConnectionsView {
         };
         set(&self.name, conn.name.clone(), window, cx);
         set(&self.password, String::new(), window, cx);
+        set(&self.ssh_secret, String::new(), window, cx);
         let pg = match &conn.kind {
             Kind::Postgres(pg) => {
                 Self::choose(&self.driver, POSTGRES, window, cx);
@@ -181,6 +212,12 @@ impl ConnectionsView {
         };
         Self::choose(&self.trust, trust, window, cx);
         set(&self.ca_file, ca, window, cx);
+        Self::choose(&self.route, if pg.ssh.is_some() { THROUGH_SSH } else { DIRECT }, window, cx);
+        let ssh = pg.ssh.unwrap_or(SshSettings { host: String::new(), port: 22, user: String::new(), key: String::new() });
+        set(&self.ssh_host, ssh.host, window, cx);
+        set(&self.ssh_port, ssh.port.to_string(), window, cx);
+        set(&self.ssh_user, ssh.user, window, cx);
+        set(&self.ssh_key, ssh.key, window, cx);
         if let Kind::Postgres(_) = conn.kind {
             set(&self.sqlite_path, String::new(), window, cx);
         }
@@ -210,6 +247,21 @@ impl ConnectionsView {
             let chosen_ssl = Self::chosen(&self.ssl_mode, cx);
             let ssl_mode = SSL_MODES.iter().find(|(l, _)| *l == chosen_ssl).map_or(SslMode::Prefer, |(_, m)| *m);
             let or = |s: String, default: &str| if s.is_empty() { default.to_string() } else { s };
+            let ssh = if Self::chosen(&self.route, cx) == THROUGH_SSH {
+                let host = text(&self.ssh_host);
+                if host.is_empty() {
+                    return Err("Enter the SSH host.".into());
+                }
+                let port = text(&self.ssh_port);
+                let port = if port.is_empty() { 22 } else { port.parse().map_err(|_| format!("SSH port must be a number from 1 to 65535, not “{port}”."))? };
+                let user = or(text(&self.ssh_user), &std::env::var("USER").unwrap_or_default());
+                if user.is_empty() {
+                    return Err("Enter the SSH user.".into());
+                }
+                Some(SshSettings { host, port, user, key: text(&self.ssh_key) })
+            } else {
+                None
+            };
             Kind::Postgres(PgSettings {
                 host: or(text(&self.host), "localhost"),
                 port,
@@ -217,6 +269,7 @@ impl ConnectionsView {
                 database: text(&self.database),
                 ssl_mode,
                 trust,
+                ssh,
             })
         };
         let mut name = text(&self.name);
@@ -250,7 +303,11 @@ impl ConnectionsView {
         self.selected = Some(conn.id.clone());
         self.set_status(Ok(format!("Saved “{}”.", conn.name)), cx);
         let password = self.password.read(cx).value().to_string();
-        let store = cx.background_spawn(async move { connections::set_password(&conn.id, &password) });
+        let ssh_secret = self.ssh_secret.read(cx).value().to_string();
+        let store = cx.background_spawn(async move {
+            connections::set_password(&conn.id, &password)?;
+            connections::set_password(&connections::ssh_secret_id(&conn.id), &ssh_secret)
+        });
         cx.spawn(async move |this, cx| {
             if let Err(e) = store.await {
                 let _ = this.update(cx, |this, cx| this.set_status(Err(format!("Saved, but the password wasn't: {e}")), cx));
@@ -268,6 +325,7 @@ impl ConnectionsView {
         self.saved = saved;
         cx.background_spawn(async move {
             let _ = connections::set_password(&id, "");
+            let _ = connections::set_password(&connections::ssh_secret_id(&id), "");
         })
         .detach();
         self.edit_new(window, cx);
@@ -282,10 +340,12 @@ impl ConnectionsView {
         };
         let password = self.password.read(cx).value().to_string();
         let password = (!password.is_empty()).then_some(password);
+        let ssh_secret = self.ssh_secret.read(cx).value().to_string();
+        let ssh_secret = (!ssh_secret.is_empty()).then_some(ssh_secret);
         self.busy = true;
         self.set_status(Ok("Connecting…".into()), cx);
         cx.spawn(async move |this, cx| {
-            let result = Session::open(&conn, password).await;
+            let result = Session::open(&conn, password, ssh_secret).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
@@ -312,7 +372,10 @@ impl ConnectionsView {
         let items = self.saved.iter().map(|conn| {
             let id = conn.id.clone();
             let detail = match &conn.kind {
-                Kind::Postgres(pg) => format!("PostgreSQL · {}:{}", pg.host, pg.port),
+                Kind::Postgres(pg) => match &pg.ssh {
+                    Some(ssh) => format!("PostgreSQL · {}:{} via {}", pg.host, pg.port, ssh.host),
+                    None => format!("PostgreSQL · {}:{}", pg.host, pg.port),
+                },
                 Kind::Sqlite { path } => format!("SQLite · {path}"),
             };
             ListItem::new(SharedString::from(format!("conn-{}", conn.id)))
@@ -364,6 +427,7 @@ impl Render for ConnectionsView {
         let sqlite = Self::chosen(&self.driver, cx) == SQLITE;
         let trust_file = Self::chosen(&self.trust, cx) == TRUST_FILE;
         let insecure = Self::chosen(&self.trust, cx) == TRUST_NONE;
+        let ssh = Self::chosen(&self.route, cx) == THROUGH_SSH;
         let busy = self.busy;
         let mut form = Form::new()
             .child(Field::new().label("Name").child(Input::new(&self.name).aria_label("Name")))
@@ -379,6 +443,23 @@ impl Render for ConnectionsView {
                 .child(Field::new().label("TLS").child(Select::new(&self.ssl_mode).accessibility_label("TLS")))
                 .child(Field::new().label("Server certificate").child(Select::new(&self.trust).accessibility_label("Server certificate")))
                 .when(trust_file, |form| form.child(Field::new().label("Certificate file").child(Input::new(&self.ca_file).aria_label("Certificate file"))))
+                .child(
+                    Field::new()
+                        .label("Connection")
+                        .when(ssh, |f| f.description("Host and port above are as the SSH server sees them, often localhost."))
+                        .child(Select::new(&self.route).accessibility_label("Connection")),
+                )
+                .when(ssh, |form| {
+                    form.child(Field::new().label("SSH host").child(Input::new(&self.ssh_host).aria_label("SSH host")))
+                        .child(Field::new().label("SSH port").child(Input::new(&self.ssh_port).aria_label("SSH port")))
+                        .child(Field::new().label("SSH user").child(Input::new(&self.ssh_user).aria_label("SSH user")))
+                        .child(Field::new().label("SSH key file").child(Input::new(&self.ssh_key).aria_label("SSH key file")))
+                        .child(
+                            Field::new()
+                                .label("SSH passphrase or password")
+                                .child(Input::new(&self.ssh_secret).aria_label("SSH passphrase or password").mask_toggle()),
+                        )
+                })
         };
         // Pinned below the scrolling form, so Connect is reachable in a short window.
         let buttons = h_flex()

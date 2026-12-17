@@ -16,3 +16,4 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "7"
 keyring = "4"
+russh = "0.66"

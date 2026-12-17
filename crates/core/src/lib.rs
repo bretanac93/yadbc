@@ -9,6 +9,7 @@ pub mod params;
 pub mod schema;
 pub mod scripts;
 pub mod sql;
+pub mod ssh;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -413,6 +414,8 @@ pub struct Pg {
     tls: Tls,
     /// Kept to open more connections like this one (password included, in memory only).
     config: Arc<tokio_postgres::Config>,
+    /// The SSH forwarding the connections go through, kept open while any use it.
+    tunnel: Option<Arc<ssh::Tunnel>>,
 }
 
 impl Pg {
@@ -424,7 +427,18 @@ impl Pg {
 
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Pg, String> {
-        Self::connect_with(self.config.clone(), self.tls.clone()).await
+        let mut pg = Self::connect_with(self.config.clone(), self.tls.clone()).await?;
+        pg.tunnel = self.tunnel.clone();
+        Ok(pg)
+    }
+
+    /// Connects through `tunnel`: TCP to its local port, TLS still checked against the config's host.
+    /// `config` must have no port: `port()` adds to a list, so it would hold two.
+    pub async fn connect_via(mut config: tokio_postgres::Config, trust: &Trust, tunnel: ssh::Tunnel) -> Result<Pg, String> {
+        config.hostaddr(std::net::Ipv4Addr::LOCALHOST.into()).port(tunnel.port);
+        let mut pg = Self::connect(config, trust).await?;
+        pg.tunnel = Some(Arc::new(tunnel));
+        Ok(pg)
     }
 
     async fn connect_with(config: Arc<tokio_postgres::Config>, tls: Tls) -> Result<Pg, String> {
@@ -435,7 +449,7 @@ impl Pg {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client), tls, config })
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None })
         });
         task.await.map_err(|e| e.to_string())?
     }
