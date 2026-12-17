@@ -58,6 +58,7 @@ impl Render for QueryView {
                             .size_full()
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
+                            .children(self.render_result_tabs(cx))
                             .child(match &self.error {
                                 Some(message) => self.render_error(message, cx).into_any_element(),
                                 None => div()
@@ -111,6 +112,24 @@ impl Render for QueryView {
 
 impl QueryView {
     /// Filter and page controls while browsing a table.
+    /// "Result 1 · Result 2 …" when a run gave more than one.
+    pub(super) fn render_result_tabs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.results.len() < 2 {
+            return None;
+        }
+        let tabs = (1..=self.results.len()).map(|n| Tab::new().label(format!("Result {n}")));
+        Some(
+            div().px_2().py_1().border_b_1().border_color(cx.theme().border).child(
+                TabBar::new("results")
+                    .segmented()
+                    .small()
+                    .selected_index(self.shown)
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_result(*ix, cx)))
+                    .children(tabs),
+            ),
+        )
+    }
+
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let browse = self.browse.as_ref()?;
         let rows = self.table.read(cx).delegate().rs.rows();

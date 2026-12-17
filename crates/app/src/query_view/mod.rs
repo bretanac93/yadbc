@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -75,6 +76,11 @@ pub struct QueryView {
     sidebar: Entity<SchemaTree>,
     table: Entity<TableState<Grid>>,
     query: Option<Query>,
+    /// Every result set of the last run, for a script with several. The one the grid
+    /// shows is moved into it, leaving an empty one here at `shown`: one owner each,
+    /// so appending rows never copies a result set.
+    results: Vec<Arc<ResultSet>>,
+    shown: usize,
     started: Instant,
     first_rows: Option<Duration>,
     /// Time taken, and rows returned (or affected, for a statement with no result).
@@ -191,6 +197,8 @@ impl QueryView {
             sidebar,
             table,
             query: None,
+            results: vec![],
+            shown: 0,
             started: Instant::now(),
             first_rows: None,
             done: None,
@@ -381,6 +389,7 @@ impl QueryView {
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
         self.query = Some(self.session.query(sql));
+        (self.results, self.shown) = (vec![], 0);
         self.started = Instant::now();
         (self.first_rows, self.done, self.error, self.error_at, self.canceled) = (None, None, None, None, false);
         let sort = self.browse.as_ref().and_then(|b| b.order.clone());
@@ -555,20 +564,29 @@ impl QueryView {
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
         for ev in batch {
             match ev {
-                Event::Columns(cols) => self.table.update(cx, |t, cx| {
-                    let grid = t.delegate_mut();
-                    grid.rs = Arc::new(ResultSet::new(cols));
-                    grid.fit_widths(); // headers only for now; again once rows arrive
-                    t.refresh(cx);
-                }),
+                Event::Columns(cols) => {
+                    let rs = Arc::new(ResultSet::new(cols));
+                    // The grid follows the newest result unless an earlier one was picked.
+                    let follow = self.results.is_empty() || self.shown + 1 == self.results.len();
+                    self.results.push(rs);
+                    if follow {
+                        self.show_result(self.results.len() - 1, cx);
+                    }
+                }
                 Event::Rows(chunk) => {
                     let first = self.first_rows.is_none();
                     self.first_rows.get_or_insert(self.started.elapsed());
+                    let last = self.results.len().saturating_sub(1);
+                    if self.shown != last && last < self.results.len() {
+                        Arc::make_mut(&mut self.results[last]).append(chunk);
+                        continue;
+                    }
                     self.table.update(cx, |t, cx| {
                         let grid = t.delegate_mut();
                         // Copies only if an export is still reading the rows.
+                        let fresh = grid.rs.rows() == 0;
                         Arc::make_mut(&mut grid.rs).append(chunk);
-                        if first {
+                        if first || fresh {
                             grid.fit_widths();
                             t.refresh(cx);
                         }
@@ -600,6 +618,23 @@ impl QueryView {
                 }
             }
         }
+        cx.notify();
+    }
+
+    /// Puts result `i` in the grid, and the one it showed back in `results`.
+    fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(slot) = self.results.get_mut(i).map(std::mem::take) else { return };
+        let old = self.shown;
+        self.table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let previous = std::mem::replace(&mut grid.rs, slot);
+            if let Some(back) = self.results.get_mut(old).filter(|_| old != i) {
+                *back = previous;
+            }
+            grid.fit_widths();
+            t.refresh(cx);
+        });
+        self.shown = i;
         cx.notify();
     }
 

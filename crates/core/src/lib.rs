@@ -582,35 +582,49 @@ pub fn sqlite(path: String, sql: String) -> Query {
         Err(_) => Interrupt::None,
     };
     thread::spawn(move || {
+        // Each statement in turn; like Postgres, each one with columns starts a new result.
         let result = (|| -> rusqlite::Result<u64> {
+            use rusqlite::fallible_iterator::FallibleIterator as _;
             use rusqlite::types::ValueRef::*;
             let conn = conn?;
-            let mut stmt = conn.prepare(&sql)?;
-            let n = stmt.column_count();
-            if !sink.columns(stmt.column_names().map(String::from).collect()) {
-                return Ok(0);
-            }
-            let mut rows = stmt.query([])?;
-            let mut count = 0u64;
-            while let Some(row) = rows.next()? {
-                for i in 0..n {
-                    match row.get_ref(i)? {
-                        Null => sink.chunk.push(None),
-                        Integer(v) => sink.chunk.push_fmt(v),
-                        Real(v) => sink.chunk.push_fmt(v),
-                        Text(t) => sink.chunk.push(Some(&String::from_utf8_lossy(t))),
-                        Blob(b) => sink.chunk.push_fmt(format_args!("<blob {} bytes>", b.len())),
+            let mut batch = rusqlite::Batch::new(&conn, &sql);
+            let (mut last, mut any_columns) = (0u64, false);
+            while let Some(mut stmt) = batch.next()? {
+                let n = stmt.column_count();
+                if n > 0 {
+                    any_columns = true;
+                    if !sink.columns(stmt.column_names().map(String::from).collect()) {
+                        return Ok(0);
                     }
                 }
-                count += 1;
-                if !sink.row_done() {
-                    break;
+                let mut rows = stmt.query([])?;
+                let mut count = 0u64;
+                while let Some(row) = rows.next()? {
+                    for i in 0..n {
+                        match row.get_ref(i)? {
+                            Null => sink.chunk.push(None),
+                            Integer(v) => sink.chunk.push_fmt(v),
+                            Real(v) => sink.chunk.push_fmt(v),
+                            Text(t) => sink.chunk.push(Some(&String::from_utf8_lossy(t))),
+                            Blob(b) => sink.chunk.push_fmt(format_args!("<blob {} bytes>", b.len())),
+                        }
+                    }
+                    count += 1;
+                    if !sink.row_done() {
+                        return Ok(count);
+                    }
+                }
+                if n > 0 || !any_columns {
+                    last = if n == 0 { conn.changes() } else { count };
                 }
             }
-            Ok(if n == 0 { conn.changes() } else { count })
+            Ok(last)
         })();
+        // The error's offset counts from the statement being prepared: the rest of `sql`.
         let at = match &result {
-            Err(rusqlite::Error::SqlInputError { offset, .. }) => usize::try_from(*offset).ok(),
+            Err(rusqlite::Error::SqlInputError { offset, sql: rest, .. }) => {
+                usize::try_from(*offset).ok().map(|o| sql.len().saturating_sub(rest.len()) + o)
+            }
             _ => None,
         };
         sink.finish(result.map_err(|e| e.to_string()), at);
@@ -666,6 +680,37 @@ mod tests {
         assert_eq!(run("insert into t values (1), (2), (3)"), 3);
         assert_eq!(run("update t set x = x + 1 where x > 1"), 2);
         assert_eq!(run("select * from t"), 3);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Every result set of a run, in order, and the error if it ended in one.
+    fn all_results(q: &Query) -> (Vec<ResultSet>, Option<(String, Option<usize>)>) {
+        let mut out: Vec<ResultSet> = vec![];
+        while let Ok(ev) = q.events.recv_blocking() {
+            match ev {
+                Event::Columns(c) => out.push(ResultSet::new(c)),
+                Event::Rows(chunk) => out.last_mut().unwrap().append(chunk),
+                Event::Error { message, at } => return (out, Some((message, at))),
+                _ => {}
+            }
+        }
+        (out, None)
+    }
+
+    #[test]
+    fn sqlite_runs_every_statement() {
+        let path = std::env::temp_dir().join(format!("yadbc-multi-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+        let run = |sql: &str| all_results(&sqlite(path.to_string_lossy().into(), sql.into()));
+        let (results, error) = run("insert into t values (1), (2); select x from t; select 'two' as y;");
+        assert_eq!(error, None);
+        assert_eq!(results.iter().map(|r| (r.columns.clone(), r.rows())).collect::<Vec<_>>(), [(vec!["x".to_string()], 2), (vec!["y".to_string()], 1)]);
+        let sql = "select 1;\nselect * frm t";
+        let (results, error) = run(sql);
+        assert_eq!(results.len(), 1);
+        let (_, at) = error.expect("syntax error");
+        assert_eq!(&sql[at.unwrap()..], "frm t", "points into the second statement");
         std::fs::remove_file(&path).unwrap();
     }
 
