@@ -3,6 +3,7 @@
 
 pub mod connections;
 pub mod schema;
+pub mod sql;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};

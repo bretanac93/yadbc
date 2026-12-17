@@ -5,7 +5,8 @@ edition.workspace = true
 
 [dependencies]
 yadbc-core = { path = "../core" }
-gpui-kit = "1"
+gpui-kit = { version = "1", features = ["tree-sitter-sql"] }
+lsp-types = "0.97"
 gpui-fps = "1"
 async-channel = "2"
 

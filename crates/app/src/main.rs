@@ -1,5 +1,6 @@
 extern crate gpui_kit as gpui;
 
+mod completions;
 mod connections_view;
 mod query_view;
 mod schema_tree;
@@ -118,6 +119,12 @@ fn parse_args(cx: &App) -> Start {
 fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // Ctrl+Enter runs the statement under the cursor; this runs everything.
+        cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" },
+            gpui_kit::component::input::Enter { secondary: true, shift: true },
+            Some("Input"),
+        )]);
         let start = parse_args(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),

@@ -9,6 +9,8 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
+In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Autocomplete offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
+
 Set `YADBC_FPS=1` to show the frame-time overlay.
 
 Saved connections live in `~/.config/yadbc/connections.toml`; passwords live in the OS keyring (Secret Service on Linux), never in that file.

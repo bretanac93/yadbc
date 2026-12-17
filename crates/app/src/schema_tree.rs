@@ -28,7 +28,7 @@ enum Node {
 pub struct SchemaTree {
     session: Session,
     /// `None` while loading.
-    schemas: Option<Result<Vec<Schema>, String>>,
+    pub(crate) schemas: Option<Result<Vec<Schema>, String>>,
     tree: Entity<TreeState>,
     nodes: Rc<HashMap<SharedString, Node>>,
     filter: Entity<InputState>,

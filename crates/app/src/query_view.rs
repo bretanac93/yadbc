@@ -1,18 +1,21 @@
 //! A connected session: SQL input, results grid, status bar.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
 use yadbc_core::schema::select_rows;
+use yadbc_core::sql::statement_at;
 use yadbc_core::{Event, Query, ResultSet};
 
+use crate::completions::SqlCompletions;
 use crate::schema_tree::{OpenTable, SchemaTree};
 
 /// Cells longer than this are cut for display; shaping huge text every frame
@@ -81,7 +84,7 @@ pub struct Back;
 pub struct QueryView {
     session: Session,
     name: SharedString,
-    editor: Entity<TextareaState>,
+    editor: Entity<EditorState>,
     sidebar: Entity<SchemaTree>,
     table: Entity<TableState<Grid>>,
     query: Option<Query>,
@@ -101,23 +104,25 @@ impl EventEmitter<Back> for QueryView {}
 
 impl QueryView {
     pub fn new(session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
         let editor = cx.new(|cx| {
-            let state = TextareaState::new(window, cx).rows(6).placeholder("SQL. Ctrl+Enter runs it.");
-            match &sql {
-                Some(sql) => state.default_value(sql.clone()),
-                None => state,
-            }
+            let mut state = EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
+                .default_value(sql.clone().unwrap_or_default());
+            state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions { sidebar: sidebar.downgrade() }));
+            state
         });
         let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
-            if let InputEvent::PressEnter { secondary: true, .. } = event {
-                this.run(window, cx);
+            if let InputEvent::PressEnter { secondary: true, shift } = event {
+                this.run(!shift, window, cx);
             }
         });
-        let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
             let sql = select_rows(&this.session, &ev.schema, &ev.table, 1000);
             this.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
-            this.run(window, cx);
+            this.run(false, window, cx);
         });
         let grid = Grid { rs: ResultSet::default(), widths: vec![] };
         let table = cx.new(|cx| TableState::new(grid, window, cx));
@@ -138,7 +143,7 @@ impl QueryView {
             _subscriptions: vec![run_on_ctrl_enter, open_table],
         };
         if sql.is_some() {
-            this.run(window, cx);
+            this.run(false, window, cx);
         }
         this
     }
@@ -147,8 +152,20 @@ impl QueryView {
         self.query.is_some() && self.done.is_none() && self.error.is_none() && !self.canceled
     }
 
-    fn run(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let sql = self.editor.read(cx).value().trim().to_string();
+    /// Runs the selection, or with `current` the statement under the cursor,
+    /// otherwise the whole editor.
+    fn run(&mut self, current: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let text = editor.value();
+        let selection = editor.selected_range();
+        let range = if !selection.is_empty() {
+            Some(selection)
+        } else if current {
+            statement_at(&text, editor.cursor())
+        } else {
+            Some(0..text.len())
+        };
+        let sql = range.map_or("", |r| text[r].trim()).to_string();
         if sql.is_empty() || self.running() {
             return;
         }
@@ -285,7 +302,7 @@ impl Render for QueryView {
                             .primary()
                             .small()
                             .label("Run")
-                            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
                     )
                 }
             });
@@ -295,14 +312,29 @@ impl Render for QueryView {
         let main = v_flex()
             .size_full()
             .text_sm()
+            // Esc cancels a running query; otherwise the editor gets it.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.running() {
+                    this.cancel();
+                    cx.stop_propagation();
+                }
+            }))
             .child(toolbar)
-            .child(div().p_2().child(Textarea::new(&self.editor).aria_label("SQL").font_family("monospace")))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .font_family("monospace")
-                    .child(DataTable::new(&self.table).stripe(true).bordered(true)),
+                v_resizable("editor-results")
+                    .child(
+                        resizable_panel()
+                            .size(px(200.))
+                            .size_range(px(60.)..px(2000.))
+                            .child(Editor::new(&self.editor).aria_label("SQL").size_full()),
+                    )
+                    .child(
+                        div()
+                            .size_full()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                            .into_any_element(),
+                    ),
             )
             .child(
                 div()
