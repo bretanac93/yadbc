@@ -3,9 +3,11 @@ extern crate gpui_kit as gpui;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::{Event, Receiver, ResultSet};
+use yadbc_core::{Event, Pg, Query, ResultSet};
 
 /// Cells longer than this are cut for display; shaping huge text every frame
 /// is the easiest way to drop frames.
@@ -67,8 +69,25 @@ impl TableDelegate for Grid {
     }
 }
 
+enum Source {
+    Synthetic(usize, usize),
+    Postgres { url: String, sql: String },
+    Sqlite { path: String, sql: String },
+}
+
+impl Source {
+    async fn start(self) -> Result<Query, String> {
+        Ok(match self {
+            Source::Synthetic(rows, cols) => yadbc_core::synthetic(rows, cols),
+            Source::Postgres { url, sql } => Pg::connect(url).await?.query(sql),
+            Source::Sqlite { path, sql } => yadbc_core::sqlite(path, sql),
+        })
+    }
+}
+
 struct Main {
     table: Entity<TableState<Grid>>,
+    query: Option<Query>,
     started: Instant,
     first_rows: Option<Duration>,
     done: Option<Duration>,
@@ -76,14 +95,25 @@ struct Main {
 }
 
 impl Main {
-    fn new(rx: Receiver<Event>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(source: Source, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let grid = Grid { rs: ResultSet::default(), widths: vec![] };
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         cx.spawn(async move |this, cx| {
-            while let Ok(ev) = rx.recv().await {
+            let query = match source.start().await {
+                Ok(query) => query,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| this.apply(vec![Event::Error(e)], cx));
+                    return;
+                }
+            };
+            let events = query.events.clone();
+            if this.update(cx, |this, _| this.query = Some(query)).is_err() {
+                return;
+            }
+            while let Ok(ev) = events.recv().await {
                 // Drain whatever else is queued so a burst becomes one update.
                 let mut batch = vec![ev];
-                while let Ok(ev) = rx.try_recv() {
+                while let Ok(ev) = events.try_recv() {
                     batch.push(ev);
                 }
                 if this.update(cx, |this, cx| this.apply(batch, cx)).is_err() {
@@ -92,7 +122,11 @@ impl Main {
             }
         })
         .detach();
-        Self { table, started: Instant::now(), first_rows: None, done: None, error: None }
+        Self { table, query: None, started: Instant::now(), first_rows: None, done: None, error: None }
+    }
+
+    fn running(&self) -> bool {
+        self.query.is_some() && self.done.is_none() && self.error.is_none()
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
@@ -135,6 +169,7 @@ impl Render for Main {
         let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
         let status = match &self.error {
             Some(e) => format!("Error: {e}"),
+            None if self.query.is_none() => "Connecting…".into(),
             None => format!(
                 "{} rows · first rows {} · total {} · cells {} MB · RSS {} MB",
                 rs.rows(),
@@ -150,13 +185,23 @@ impl Render for Main {
             .text_sm()
             .child(div().flex_1().min_h_0().child(DataTable::new(&self.table).stripe(true).bordered(true)))
             .child(
-                div()
+                h_flex()
                     .px_2()
                     .py_1()
+                    .gap_2()
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .text_color(cx.theme().muted_foreground)
-                    .child(status),
+                    .child(div().flex_1().child(status))
+                    .when(self.running(), |bar| {
+                        bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(
+                            |this, _, _, _| {
+                                if let Some(q) = &this.query {
+                                    q.cancel();
+                                }
+                            },
+                        )))
+                    }),
             )
             .child(gpui_fps::fps_monitor(window, cx))
     }
@@ -166,10 +211,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).cloned();
     let num = |i: usize, d: usize| arg(i).and_then(|s| s.parse().ok()).unwrap_or(d);
-    let (title, rx) = match arg(0).as_deref() {
-        Some("pg") => ("postgres", yadbc_core::postgres(arg(1).expect("url"), arg(2).expect("sql"))),
-        Some("sqlite") => ("sqlite", yadbc_core::sqlite(arg(1).expect("path"), arg(2).expect("sql"))),
-        Some("synth") | None => ("synthetic", yadbc_core::synthetic(num(1, 1_000_000), num(2, 30))),
+    let (title, source) = match arg(0).as_deref() {
+        Some("pg") => ("postgres", Source::Postgres { url: arg(1).expect("url"), sql: arg(2).expect("sql") }),
+        Some("sqlite") => ("sqlite", Source::Sqlite { path: arg(1).expect("path"), sql: arg(2).expect("sql") }),
+        Some("synth") | None => ("synthetic", Source::Synthetic(num(1, 1_000_000), num(2, 30))),
         Some(other) => {
             eprintln!("unknown source {other}\nusage: yadbc [synth ROWS COLS | pg URL SQL | sqlite PATH SQL]");
             std::process::exit(2);
@@ -184,7 +229,7 @@ fn main() {
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title(&format!("yadbc — {title}"));
-            cx.new(|cx| Main::new(rx, window, cx))
+            cx.new(|cx| Main::new(source, window, cx))
         })
         .detach_and_log_err(cx);
     });

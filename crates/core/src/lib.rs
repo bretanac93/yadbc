@@ -2,6 +2,8 @@
 //! future MCP server can all share it.
 
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -110,32 +112,89 @@ pub enum Event {
     Error(String),
 }
 
+/// One tokio runtime for all database I/O. GPUI runs its own executor, so
+/// tokio lives on its own threads and results cross over through channels.
+static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("yadbc-db")
+        .enable_all()
+        .build()
+        .expect("tokio runtime")
+});
+
+/// A running query: its events, and the means to stop it.
+pub struct Query {
+    pub events: Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    interrupt: Interrupt,
+}
+
+enum Interrupt {
+    None,
+    Pg(tokio_postgres::CancelToken),
+    Sqlite(rusqlite::InterruptHandle),
+}
+
+impl Query {
+    /// Stops the query: on the server too, not just the stream we read.
+    pub fn cancel(&self) {
+        // Producer gone: the query already finished. Sending a Postgres cancel
+        // now could hit the next query on the same connection.
+        if self.events.sender_count() == 0 {
+            return;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        match &self.interrupt {
+            Interrupt::None => {}
+            Interrupt::Pg(token) => {
+                let token = token.clone();
+                RT.spawn(async move {
+                    let _ = token.cancel_query(tls()).await;
+                });
+            }
+            Interrupt::Sqlite(handle) => handle.interrupt(),
+        }
+    }
+}
+
 /// Batches rows into chunks and ships them to the UI.
 struct Sink {
     tx: Sender<Event>,
+    stop: Arc<AtomicBool>,
     chunk: Chunk,
     last_flush: Instant,
+    started: Instant,
 }
 
 impl Sink {
-    fn new(tx: Sender<Event>) -> Self {
-        Self { tx, chunk: Chunk::default(), last_flush: Instant::now() }
+    fn new() -> (Self, Receiver<Event>, Arc<AtomicBool>) {
+        // Bounded so a fast producer can't outrun the UI by more than a few chunks.
+        let (tx, rx) = async_channel::bounded(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let now = Instant::now();
+        let sink = Self { tx, stop: stop.clone(), chunk: Chunk::default(), last_flush: now, started: now };
+        (sink, rx, stop)
     }
 
-    /// Returns false once the receiver is gone, so the producer can stop.
+    /// Returns false once canceled or the receiver is gone, so the producer stops.
     fn columns(&mut self, cols: Vec<String>) -> bool {
         self.flush();
         self.chunk = Chunk::new(cols.len());
-        self.tx.send_blocking(Event::Columns(cols)).is_ok()
+        self.tx.send_blocking(Event::Columns(cols)).is_ok() && !self.stopped()
     }
 
     /// Call after each full row.
     fn row_done(&mut self) -> bool {
         let n = self.chunk.rows();
         if n >= CHUNK_ROWS || self.last_flush.elapsed() >= FLUSH_EVERY {
-            return self.flush();
+            return self.flush() && !self.stopped();
         }
         true
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
     }
 
     fn flush(&mut self) -> bool {
@@ -154,27 +213,24 @@ impl Sink {
         self.tx.send_blocking(Event::Rows(full)).is_ok()
     }
 
-    fn finish(mut self, result: Result<u64, String>, started: Instant) {
+    fn finish(mut self, result: Result<u64, String>) {
         self.flush();
-        let _ = self.tx.send_blocking(match result {
-            Ok(rows) => Event::Done { rows, elapsed: started.elapsed() },
+        let ev = match result {
+            _ if self.stopped() => Event::Error("Query canceled".into()),
+            Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
             Err(e) => Event::Error(e),
-        });
+        };
+        let _ = self.tx.send_blocking(ev);
     }
 }
 
-/// Bounded so a fast producer can't outrun the UI by more than a few chunks.
-fn channel() -> (Sender<Event>, Receiver<Event>) {
-    async_channel::bounded(8)
-}
-
 /// Generated data, for measuring the grid without a database.
-pub fn synthetic(rows: usize, cols: usize) -> Receiver<Event> {
-    let (tx, rx) = channel();
+pub fn synthetic(rows: usize, cols: usize) -> Query {
+    let (mut sink, events, stop) = Sink::new();
     thread::spawn(move || {
-        let started = Instant::now();
-        let mut sink = Sink::new(tx);
-        sink.columns((0..cols).map(|c| format!("col_{c}")).collect());
+        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
+            return sink.finish(Ok(0));
+        }
         for r in 0..rows {
             for c in 0..cols {
                 match c % 4 {
@@ -186,68 +242,122 @@ pub fn synthetic(rows: usize, cols: usize) -> Receiver<Event> {
                 }
             }
             if !sink.row_done() {
-                return;
+                return sink.finish(Ok(r as u64 + 1));
             }
         }
-        sink.finish(Ok(rows as u64), started);
+        sink.finish(Ok(rows as u64));
     });
-    rx
+    Query { events, stop, interrupt: Interrupt::None }
 }
 
-/// Streams a query over the simple (text) protocol: cells arrive as text,
-/// ready to display, with no per-type decoding.
-pub fn postgres(url: String, sql: String) -> Receiver<Event> {
-    let (tx, rx) = channel();
-    thread::spawn(move || {
-        let started = Instant::now();
-        let mut sink = Sink::new(tx);
-        // ponytail: a runtime per query and NoTls; move to one shared runtime
-        // with pooled connections and rustls in Phase 1.
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let result = rt.block_on(async {
-            use futures_util::StreamExt;
-            use tokio_postgres::SimpleQueryMessage::*;
-            let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::spawn(conn);
-            let stream = client.simple_query_raw(&sql).await.map_err(|e| e.to_string())?;
-            futures_util::pin_mut!(stream);
-            let mut rows = 0u64;
-            while let Some(msg) = stream.next().await {
-                match msg.map_err(|e| e.to_string())? {
-                    RowDescription(cols) => {
-                        if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
-                            break;
-                        }
-                    }
-                    Row(row) => {
-                        for i in 0..row.len() {
-                            sink.chunk.push(row.get(i));
-                        }
-                        rows += 1;
-                        if !sink.row_done() {
-                            break;
-                        }
-                    }
-                    CommandComplete(_) | _ => {}
+/// rustls with Mozilla's roots. Certificates are always verified, like libpq's
+/// `verify-full`.
+// ponytail: no way yet to trust a self-signed server or a private CA; add a
+// per-connection CA file / "skip verify" option with the connection dialog.
+fn tls() -> tokio_postgres_rustls::MakeRustlsConnect {
+    static CONFIG: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("rustls protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    });
+    tokio_postgres_rustls::MakeRustlsConnect::new(CONFIG.clone())
+}
+
+/// Server errors carry severity, message, detail and hint; the plain
+/// `Display` of `tokio_postgres::Error` says only "db error".
+fn pg_err(e: tokio_postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        return db.to_string();
+    }
+    match std::error::Error::source(&e) {
+        Some(src) => format!("{e}: {src}"),
+        None => e.to_string(),
+    }
+}
+
+/// An open Postgres connection. Cheap to clone; queries run one at a time.
+#[derive(Clone)]
+pub struct Pg {
+    client: Arc<tokio_postgres::Client>,
+}
+
+impl Pg {
+    /// Connects with TLS when the server offers it (`sslmode=prefer`, the
+    /// default), or demands it with `sslmode=require`. Awaitable from any
+    /// executor.
+    pub async fn connect(url: String) -> Result<Pg, String> {
+        let task = RT.spawn(async move {
+            let (client, conn) = tokio_postgres::connect(&url, tls()).await.map_err(pg_err)?;
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    eprintln!("postgres connection closed: {e}");
                 }
-            }
-            Ok(rows)
+            });
+            Ok(Pg { client: Arc::new(client) })
         });
-        sink.finish(result, started);
-    });
-    rx
+        task.await.map_err(|e| e.to_string())?
+    }
+
+    /// Streams `sql` over the simple (text) protocol: cells arrive as text,
+    /// ready to display, with no per-type decoding.
+    pub fn query(&self, sql: String) -> Query {
+        let (mut sink, events, stop) = Sink::new();
+        let client = self.client.clone();
+        // The stream is driven by RT; this thread only blocks on the bounded
+        // channel when the UI falls behind, which a runtime worker must not do.
+        thread::spawn(move || {
+            let result = RT.block_on(async {
+                use futures_util::StreamExt;
+                use tokio_postgres::SimpleQueryMessage::*;
+                let stream = client.simple_query_raw(&sql).await.map_err(pg_err)?;
+                futures_util::pin_mut!(stream);
+                let mut rows = 0u64;
+                while let Some(msg) = stream.next().await {
+                    match msg.map_err(pg_err)? {
+                        RowDescription(cols) => {
+                            if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
+                                break;
+                            }
+                        }
+                        Row(row) => {
+                            for i in 0..row.len() {
+                                sink.chunk.push(row.get(i));
+                            }
+                            rows += 1;
+                            if !sink.row_done() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(rows)
+            });
+            sink.finish(result);
+        });
+        Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token()) }
+    }
 }
 
-pub fn sqlite(path: String, sql: String) -> Receiver<Event> {
-    let (tx, rx) = channel();
+/// Runs `sql` against the SQLite file at `path`, which must already exist.
+// ponytail: opens a connection per query; keep one per saved connection once
+// those exist.
+pub fn sqlite(path: String, sql: String) -> Query {
+    use rusqlite::OpenFlags;
+    let (mut sink, events, stop) = Sink::new();
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&path, flags);
+    let interrupt = match &conn {
+        Ok(c) => Interrupt::Sqlite(c.get_interrupt_handle()),
+        Err(_) => Interrupt::None,
+    };
     thread::spawn(move || {
-        let started = Instant::now();
-        let mut sink = Sink::new(tx);
         let result = (|| -> rusqlite::Result<u64> {
             use rusqlite::types::ValueRef::*;
-            let conn = rusqlite::Connection::open(&path)?;
+            let conn = conn?;
             let mut stmt = conn.prepare(&sql)?;
             let n = stmt.column_count();
             if !sink.columns(stmt.column_names().into_iter().map(String::from).collect()) {
@@ -272,26 +382,35 @@ pub fn sqlite(path: String, sql: String) -> Receiver<Event> {
             }
             Ok(count)
         })();
-        sink.finish(result.map_err(|e| e.to_string()), started);
+        sink.finish(result.map_err(|e| e.to_string()));
     });
-    rx
+    Query { events, stop, interrupt }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn collect(rx: Receiver<Event>) -> ResultSet {
+    fn collect(q: &Query) -> Result<ResultSet, String> {
         let mut rs = ResultSet::default();
-        while let Ok(ev) = rx.recv_blocking() {
+        while let Ok(ev) = q.events.recv_blocking() {
             match ev {
                 Event::Columns(c) => rs = ResultSet::new(c),
                 Event::Rows(chunk) => rs.append(chunk),
-                Event::Done { .. } => break,
-                Event::Error(e) => panic!("{e}"),
+                Event::Done { .. } => return Ok(rs),
+                Event::Error(e) => return Err(e),
             }
         }
-        rs
+        Err("channel closed without Done".into())
+    }
+
+    /// Cancels `q` after `after`, and returns its error and how long it took to stop.
+    fn cancel_after(q: Query, after: Duration) -> (String, Duration) {
+        thread::sleep(after);
+        let t = Instant::now();
+        q.cancel();
+        let err = collect(&q).err().expect("canceled query should end in an error");
+        (err, t.elapsed())
     }
 
     #[test]
@@ -306,18 +425,75 @@ mod tests {
 
     #[test]
     fn synthetic_spans_chunks() {
-        let rs = collect(synthetic(10_000, 4));
+        let rs = collect(&synthetic(10_000, 4)).unwrap();
         assert_eq!(rs.rows(), 10_000);
         assert_eq!(rs.get(9_999, 0), Some("9999"));
         assert_eq!(rs.get(7_000, 2), None); // 7000 % 7 == 0
     }
 
     #[test]
+    fn synthetic_cancel() {
+        let (err, took) = cancel_after(synthetic(100_000_000, 4), Duration::from_millis(50));
+        assert_eq!(err, "Query canceled");
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    #[test]
     fn sqlite_types() {
         let sql = "select 1 as i, 2.5 as f, 'x' as t, null as n, x'0102' as b union all select 2, 0, '', null, null";
-        let rs = collect(sqlite(":memory:".into(), sql.into()));
+        let rs = collect(&sqlite(":memory:".into(), sql.into())).unwrap();
         assert_eq!(rs.columns, ["i", "f", "t", "n", "b"]);
         assert_eq!((0..5).map(|c| rs.get(0, c)).collect::<Vec<_>>(), [Some("1"), Some("2.5"), Some("x"), None, Some("<blob 2 bytes>")]);
         assert_eq!(rs.get(1, 2), Some(""));
+    }
+
+    #[test]
+    fn sqlite_missing_file_is_an_error_not_a_new_db() {
+        let path = std::env::temp_dir().join("yadbc-does-not-exist.db");
+        assert!(collect(&sqlite(path.to_string_lossy().into(), "select 1".into())).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn sqlite_interrupt_stops_a_query_with_no_rows_yet() {
+        // Counts forever and yields no row until done: only interrupt() can stop it.
+        let sql = "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c";
+        let (err, took) = cancel_after(sqlite(":memory:".into(), sql.into()), Duration::from_millis(100));
+        assert_eq!(err, "Query canceled");
+        assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    /// Set YADBC_TEST_PG=postgres://... to run the Postgres tests.
+    fn pg() -> Option<Pg> {
+        let url = std::env::var("YADBC_TEST_PG").ok()?;
+        Some(RT.block_on(Pg::connect(url)).expect("connect"))
+    }
+
+    #[test]
+    fn pg_streams_and_reuses_connection() {
+        let Some(pg) = pg() else { return };
+        let rs = collect(&pg.query("select g, null::text from generate_series(1, 10000) g".into())).unwrap();
+        assert_eq!((rs.rows(), rs.get(9_999, 0), rs.get(0, 1)), (10_000, Some("10000"), None));
+        let err = collect(&pg.query("select nope".into())).err().unwrap();
+        assert!(err.contains("nope"), "{err}");
+        assert_eq!(collect(&pg.query("select 1".into())).unwrap().get(0, 0), Some("1"));
+    }
+
+    /// YADBC_TEST_PG_SELF_SIGNED=postgres://... pointing at a server with a self-signed cert.
+    #[test]
+    fn pg_tls_rejects_untrusted_cert() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG_SELF_SIGNED") else { return };
+        let err = RT.block_on(Pg::connect(url)).err().expect("self-signed cert must be rejected");
+        assert!(err.to_lowercase().contains("certificate"), "{err}");
+    }
+
+    #[test]
+    fn pg_cancel_stops_the_server() {
+        let Some(pg) = pg() else { return };
+        let (err, took) = cancel_after(pg.query("select pg_sleep(30)".into()), Duration::from_millis(200));
+        assert!(err.contains("Query canceled"), "{err}");
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        // The connection is still usable afterwards.
+        assert_eq!(collect(&pg.query("select 1".into())).unwrap().get(0, 0), Some("1"));
     }
 }

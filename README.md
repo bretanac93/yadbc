@@ -8,5 +8,5 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-- `crates/core`: drivers and chunked result storage (no UI). Test with `cargo test -p yadbc-core`.
+- `crates/core`: drivers and chunked result storage (no UI). Test with `cargo test -p yadbc-core`. The Postgres tests run only when `YADBC_TEST_PG=postgres://...` is set, and the TLS test when `YADBC_TEST_PG_SELF_SIGNED=postgres://...?sslmode=require` points at a server with a self-signed certificate.
 - `crates/app`: the GPUI app (`gpui-kit`), with an FPS overlay for measuring.
