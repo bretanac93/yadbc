@@ -5,11 +5,12 @@ mod completions;
 mod connections_view;
 mod query_view;
 mod schema_tree;
+mod workspace;
 
 use connections_view::{Connected, ConnectionsView};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
-use query_view::{Back, QueryView};
+use workspace::{Back, Workspace};
 use yadbc_core::Pg;
 use yadbc_core::connections::Session;
 
@@ -40,7 +41,7 @@ impl AssetSource for Assets {
 
 enum Screen {
     Connections(Entity<ConnectionsView>),
-    Query(Entity<QueryView>),
+    Query(Entity<Workspace>),
     /// Only while a command-line connection is being opened, or if it fails.
     Message(SharedString),
 }
@@ -62,7 +63,7 @@ impl Shell {
     }
 
     fn show_query(&mut self, session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| QueryView::new(session, name, sql, window, cx));
+        let view = cx.new(|cx| Workspace::new(session, name, sql, window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
             this.show_connections(window, cx);
         }));
@@ -127,6 +128,7 @@ fn main() {
             Some("Input"),
         )]);
         // The editor has no default shortcut for suggestions.
+        workspace::bind_keys(cx);
         cx.bind_keys([KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor"))]);
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },

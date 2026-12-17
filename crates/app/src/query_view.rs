@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
-use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -19,7 +19,7 @@ use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
 use crate::completions::SqlCompletions;
-use crate::schema_tree::{OpenTable, SchemaTree};
+use crate::schema_tree::SchemaTree;
 
 /// Cells longer than this are cut for display; shaping huge text every frame
 /// is the easiest way to drop frames.
@@ -142,9 +142,6 @@ impl TableDelegate for Grid {
     }
 }
 
-/// Asks the shell to go back to the connections screen.
-pub struct Back;
-
 pub struct QueryView {
     session: Session,
     name: SharedString,
@@ -181,7 +178,6 @@ pub struct QueryView {
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<Back> for QueryView {}
 
 #[derive(Clone, Copy)]
 enum Run {
@@ -192,14 +188,14 @@ enum Run {
 }
 
 impl QueryView {
-    pub fn new(session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
+    /// `sidebar` is shared by the workspace's tabs: completions and primary keys come from it.
+    pub fn new(session: Session, sidebar: Entity<SchemaTree>, name: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
                 .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
-                .default_value(sql.clone().unwrap_or_default());
+                ;
             state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions { sidebar: sidebar.downgrade() }));
             state
         });
@@ -208,14 +204,6 @@ impl QueryView {
             // The underline would drift once the text changes.
             InputEvent::Change => this.clear_error_mark(cx),
             _ => {}
-        });
-        let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
-            if this.unsaved(cx) {
-                return;
-            }
-            this.browse = Some(Browse::new(&ev.schema, &ev.table));
-            this.filter.update(cx, |f, cx| f.set_value("", window, cx));
-            this.run(Run::Browse, window, cx);
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("where …  (Enter applies)"));
         let apply_filter = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
@@ -248,7 +236,7 @@ impl QueryView {
                 this.start_edit(*row, *col, window, cx);
             }
         });
-        let mut this = Self {
+        Self {
             session,
             name,
             editor,
@@ -272,12 +260,36 @@ impl QueryView {
             _saving: None,
             changes_schema: false,
             _reader: None,
-            _subscriptions: vec![run_on_ctrl_enter, open_table, apply_filter, edit_on_double_click],
-        };
-        if sql.is_some() {
-            this.run(Run::Editor { current: false }, window, cx);
+            _subscriptions: vec![run_on_ctrl_enter, apply_filter, edit_on_double_click],
         }
-        this
+    }
+
+    /// Puts `sql` in the editor and runs all of it.
+    pub fn run_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+        self.run(Run::Editor { current: false }, window, cx);
+    }
+
+    pub fn open_table(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.unsaved(cx) {
+            return;
+        }
+        self.browse = Some(Browse::new(schema, table));
+        self.name = table.to_string().into();
+        self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+        self.run(Run::Browse, window, cx);
+    }
+
+    pub fn browses(&self, schema: &str, table: &str) -> bool {
+        self.browse.as_ref().is_some_and(|b| b.schema == schema && b.table == table)
+    }
+
+    pub fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+
+    pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
+        self.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 
     fn running(&self) -> bool {
@@ -432,7 +444,7 @@ impl QueryView {
     }
 
     /// True, with a note in the status bar, when staged edits would be lost.
-    fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
         let unsaved = self.has_changes(cx);
         if unsaved {
             self.notice = Some(Err("Save or discard your changes first.".into()));
@@ -451,7 +463,11 @@ impl QueryView {
         }
         let value = grid.value(row, col).flatten().unwrap_or("").to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
-        input.update(cx, |i, cx| i.focus(window, cx));
+        // Typing replaces the value, as in a spreadsheet.
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all_from_edit_menu(window, cx);
+        });
         // Enter or clicking away keeps the edit; Esc (in the key handler) drops it.
         self._edit = Some(cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
@@ -803,15 +819,7 @@ impl Render for QueryView {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                Button::new("back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .label("Connections")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Back))),
-            )
-            .child(div().flex_1().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .child(div().flex_1())
             .map(|bar| {
                 if running {
                     bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
@@ -828,7 +836,7 @@ impl Render for QueryView {
         let error = self.error.is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
         let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
-        let main = v_flex()
+        v_flex()
             .size_full()
             .text_sm()
             // Esc cancels a running query; otherwise the editor gets it.
@@ -895,9 +903,6 @@ impl Render for QueryView {
                         )
                     }),
             )
-            .children(fps);
-        h_resizable("query-layout")
-            .child(resizable_panel().size(px(280.)).size_range(px(160.)..px(600.)).child(self.sidebar.clone()))
-            .child(main.into_any_element())
+            .children(fps)
     }
 }

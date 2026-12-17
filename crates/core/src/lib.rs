@@ -407,13 +407,23 @@ fn pg_err(e: tokio_postgres::Error) -> String {
 pub struct Pg {
     client: Arc<tokio_postgres::Client>,
     tls: Tls,
+    /// Kept to open more connections like this one (password included, in memory only).
+    config: Arc<tokio_postgres::Config>,
 }
 
 impl Pg {
     /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
     /// default, or `require`). Awaitable from any executor.
     pub async fn connect(config: tokio_postgres::Config, trust: &Trust) -> Result<Pg, String> {
-        let tls = tls(trust)?;
+        Self::connect_with(Arc::new(config), tls(trust)?).await
+    }
+
+    /// Another connection to the same server, as the same user.
+    pub async fn reconnect(&self) -> Result<Pg, String> {
+        Self::connect_with(self.config.clone(), self.tls.clone()).await
+    }
+
+    async fn connect_with(config: Arc<tokio_postgres::Config>, tls: Tls) -> Result<Pg, String> {
         let task = RT.spawn(async move {
             let (client, conn) = config.connect(tls.clone()).await.map_err(pg_err)?;
             tokio::spawn(async move {
@@ -421,7 +431,7 @@ impl Pg {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client), tls })
+            Ok(Pg { client: Arc::new(client), tls, config })
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -654,6 +664,20 @@ mod tests {
     fn pg() -> Option<Pg> {
         let url = std::env::var("YADBC_TEST_PG").ok()?;
         Some(RT.block_on(Pg::connect_url(&url)).expect("connect"))
+    }
+
+    #[test]
+    fn pg_reconnect_opens_an_independent_connection() {
+        let Some(pg) = pg() else { return };
+        let other = RT.block_on(pg.reconnect()).unwrap();
+        // The original is busy; the new connection answers anyway.
+        let slow = pg.query("select pg_sleep(1)".into());
+        let started = Instant::now();
+        let pid = |p: &Pg| collect(&p.query("select pg_backend_pid()".into())).unwrap().get(0, 0).unwrap().to_string();
+        let other_pid = pid(&other);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        collect(&slow).unwrap();
+        assert_ne!(pid(&pg), other_pid);
     }
 
     #[test]

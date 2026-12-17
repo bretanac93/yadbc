@@ -132,6 +132,15 @@ pub enum Session {
 }
 
 impl Session {
+    /// A separate session to the same database, so its queries and cancels don't
+    /// interfere with this one's. A Postgres connection runs one query at a time.
+    pub async fn fork(&self) -> Result<Session, String> {
+        Ok(match self {
+            Session::Pg(pg) => Session::Pg(pg.reconnect().await?),
+            other => other.clone(),
+        })
+    }
+
     /// Connects, or for SQLite checks that the file is a database. Awaitable
     /// from any executor.
     pub async fn open(conn: &Connection, password: Option<String>) -> Result<Session, String> {
