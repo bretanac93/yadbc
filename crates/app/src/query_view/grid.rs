@@ -1,5 +1,7 @@
 //! The results grid: what the table shows per cell.
 
+use std::ops::RangeInclusive;
+
 use super::*;
 
 /// Cells longer than this are cut for display; shaping huge text every frame
@@ -19,6 +21,12 @@ pub(super) struct Grid {
     pub(super) changes: Changes,
     /// The cell being edited in place, and its input.
     pub(super) editing: Option<(usize, usize, Entity<InputState>)>,
+    /// The next cell selection comes from Shift+arrows: grow the range.
+    pub(super) extending: bool,
+    /// The cell a Shift+click or Shift+arrow range starts from: the last one picked without Shift.
+    pub(super) anchor: Option<(usize, usize)>,
+    /// Selected cells, both corners included: (rows, columns).
+    pub(super) range: Option<(RangeInclusive<usize>, RangeInclusive<usize>)>,
 }
 
 impl Grid {
@@ -106,6 +114,9 @@ impl TableDelegate for Grid {
                 div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
             }
         };
+        if self.range.as_ref().is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&col)) {
+            return cell.w_full().bg(theme.selection);
+        }
         if self.changes.deleted.contains(&row) {
             cell.w_full().line_through().text_color(theme.danger)
         } else if edited {

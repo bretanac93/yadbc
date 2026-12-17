@@ -155,6 +155,12 @@ fn main() {
             query_view::CopySelection,
             Some("DataTable"),
         )]);
+        cx.bind_keys([
+            KeyBinding::new("shift-up", query_view::ExtendUp, Some("DataTable")),
+            KeyBinding::new("shift-down", query_view::ExtendDown, Some("DataTable")),
+            KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
+            KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
+        ]);
         let start = parse_args(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),

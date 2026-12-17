@@ -40,7 +40,7 @@ pub use params::ParamStore;
 /// holding the rest, because nothing reads the stream until then.
 const ROW_CAP: usize = 50_000;
 
-actions!(yadbc, [CopySelection]);
+actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight]);
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
@@ -173,12 +173,31 @@ impl QueryView {
             on_sort: Some(on_sort),
             changes: Changes::default(),
             editing: None,
+            extending: false,
+            anchor: None,
+            range: None,
         };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
-        let edit_on_double_click = cx.subscribe_in(&table, window, |this, _, ev: &TableEvent, window, cx| {
-            if let TableEvent::DoubleClickedCell(row, col) = ev {
-                this.start_edit(*row, *col, window, cx);
+        let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
+            TableEvent::DoubleClickedCell(row, col) => this.start_edit(*row, *col, window, cx),
+            // With Shift held (click or arrows), the range grows from the anchor to this cell.
+            TableEvent::SelectCell(row, col) => {
+                table.update(cx, |t, cx| {
+                    let grid = t.delegate_mut();
+                    let shift = std::mem::take(&mut grid.extending) || window.modifiers().shift;
+                    match grid.anchor.filter(|_| shift) {
+                        Some((r, c)) => grid.range = Some((r.min(*row)..=r.max(*row), c.min(*col)..=c.max(*col))),
+                        None => (grid.anchor, grid.range) = (Some((*row, *col)), None),
+                    }
+                    cx.notify();
+                });
             }
+            TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => table.update(cx, |t, cx| {
+                let grid = t.delegate_mut();
+                (grid.anchor, grid.range) = (None, None);
+                cx.notify();
+            }),
+            _ => {}
         });
         Self {
             session,
@@ -399,7 +418,7 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             (grid.rs, grid.sortable, grid.sort) = (Arc::default(), sortable, sort);
-            (grid.changes, grid.editing) = (Changes::default(), None);
+            (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
             t.refresh(cx);
         });
         self.read(Some(ROW_CAP), window, cx);
@@ -512,9 +531,13 @@ impl QueryView {
         let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.rs.columns.len());
         let cell = |r, c| grid.value(r, c).flatten().unwrap_or("").to_string();
         let text = match table.selection() {
+            TableSelection::Cell(..) if grid.range.is_some() => {
+                let (rows, cols) = grid.range.clone().unwrap_or((0..=0, 0..=0));
+                tsv(rows, cols, cell)
+            }
             TableSelection::Cell(r, c) => cell(r, c),
-            TableSelection::Row(r) => (0..cols).map(|c| cell(r, c)).collect::<Vec<_>>().join("\t"),
-            TableSelection::Column(c) => (0..rows).map(|r| cell(r, c)).collect::<Vec<_>>().join("\n"),
+            TableSelection::Row(r) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
+            TableSelection::Column(c) => tsv(0..=rows.saturating_sub(1), c..=c, cell),
             TableSelection::None => return,
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -621,6 +644,20 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Shift+arrow: moves the selected cell by (`rows`, `cols`), growing the range from the anchor.
+    pub(super) fn extend(&mut self, rows: isize, cols: isize, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let Some((r, c)) = t.selected_cell() else { return };
+            let grid = t.delegate();
+            let (last_row, last_col) = ((grid.rs.rows() + grid.changes.added.len()).saturating_sub(1), grid.rs.columns.len().saturating_sub(1));
+            let row = r.saturating_add_signed(rows).min(last_row);
+            let col = c.saturating_add_signed(cols).min(last_col);
+            t.delegate_mut().extending = true;
+            t.set_selected_cell(row, col, cx);
+            t.scroll_to_row(row, cx);
+        });
+    }
+
     /// Puts result `i` in the grid, and the one it showed back in `results`.
     fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(slot) = self.results.get_mut(i).map(std::mem::take) else { return };
@@ -628,6 +665,7 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             let previous = std::mem::replace(&mut grid.rs, slot);
+            (grid.anchor, grid.range) = (None, None);
             if let Some(back) = self.results.get_mut(old).filter(|_| old != i) {
                 *back = previous;
             }
@@ -670,6 +708,12 @@ impl QueryView {
     }
 }
 
+/// Cells as tab-separated lines, the way spreadsheets paste them.
+// ponytail: a value holding a tab or newline isn't quoted; quote like CSV if that bites.
+fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usize>, cell: impl Fn(usize, usize) -> String) -> String {
+    rows.map(|r| cols.clone().map(|c| cell(r, c)).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
+}
+
 /// 50000 -> "50,000".
 fn fmt_count(n: usize) -> String {
     let s = n.to_string();
@@ -699,3 +743,12 @@ fn rss_mb() -> Option<u64> {
     Some(pages * 4096 / 1_048_576)
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tsv_is_rows_of_tabbed_cells() {
+        let cell = |r: usize, c: usize| format!("{r}{c}");
+        assert_eq!(super::tsv(1..=2, 0..=2, cell), "10\t11\t12\n20\t21\t22");
+        assert_eq!(super::tsv(3..=3, 1..=1, cell), "31");
+    }
+}

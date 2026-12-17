@@ -66,6 +66,10 @@ impl Render for QueryView {
                                     .min_h_0()
                                     .font_family(cx.theme().mono_font_family.clone())
                                     .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+                                    .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend(-1, 0, cx)))
+                                    .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(1, 0, cx)))
+                                    .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(0, -1, cx)))
+                                    .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(0, 1, cx)))
                                     .child(DataTable::new(&self.table).stripe(true).bordered(true))
                                     .into_any_element(),
                             })
