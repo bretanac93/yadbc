@@ -11,7 +11,12 @@ use gpui_kit::*;
 use yadbc_core::connections::Session;
 
 use crate::history_panel::{HistoryPanel, OpenSql, Recorder};
-use crate::query_view::{QueryView, Recorded};
+use std::path::PathBuf;
+
+use yadbc_core::scripts;
+
+use crate::query_view::{QueryView, TabEvent};
+use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
 use crate::schema_tree::{OpenTable, SchemaTree};
 
 actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab]);
@@ -33,11 +38,18 @@ pub struct Back;
 
 /// What a new tab starts with.
 enum Opening {
-    /// Runs it, if any.
-    Sql(Option<String>),
-    /// Shown in the editor, not run.
-    Draft(String),
+    /// A new query tab, in a new script when there's a scripts folder. Runs the SQL if `run`.
+    Query { sql: String, run: bool },
+    /// An existing script, not run.
+    Script(PathBuf),
     Table { schema: String, table: String },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Schema,
+    History,
+    Scripts,
 }
 
 pub struct Workspace {
@@ -47,8 +59,9 @@ pub struct Workspace {
     sidebar: Entity<SchemaTree>,
     history: Option<Entity<HistoryPanel>>,
     recorder: Option<Recorder>,
-    /// The sidebar shows the history rather than the schema.
-    showing_history: bool,
+    /// This connection's scratch files; `None` for a connection that isn't saved.
+    scripts: Option<(PathBuf, Entity<ScriptsPanel>)>,
+    side: Side,
     tabs: Vec<Entity<QueryView>>,
     active: usize,
     /// Tabs numbered "Query 1", "Query 2"…
@@ -66,6 +79,7 @@ impl Workspace {
         session: Session,
         name: SharedString,
         sql: Option<String>,
+        connection: Option<String>,
         recorder: Option<Recorder>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -75,23 +89,30 @@ impl Workspace {
             // A table already open in a tab: go there.
             match this.tabs.iter().position(|t| t.read(cx).browses(&ev.schema, &ev.table)) {
                 Some(i) => this.activate(i, window, cx),
-                None => this.open(Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }, window, cx),
+                None => this.open(vec![Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }], window, cx),
             }
         });
         let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
         let mut subscriptions = vec![open_table];
         if let Some(history) = &history {
             subscriptions.push(cx.subscribe_in(history, window, |this, _, ev: &OpenSql, window, cx| {
-                this.open(Opening::Draft(ev.0.clone()), window, cx);
+                this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
             }));
         }
+        let scripts = connection.map(|c| {
+            let dir = scripts::dir(&c);
+            let panel = cx.new(|_| ScriptsPanel::new(dir.clone()));
+            subscriptions.push(cx.subscribe_in(&panel, window, Self::on_script_event));
+            (dir, panel)
+        });
         let mut this = Self {
             session,
             name,
             sidebar,
             history,
             recorder,
-            showing_history: false,
+            scripts,
+            side: Side::Schema,
             tabs: vec![],
             active: 0,
             queries_opened: 0,
@@ -99,55 +120,157 @@ impl Workspace {
             _opening: vec![],
             _subscriptions: subscriptions,
         };
-        this.open(Opening::Sql(sql), window, cx);
+        // The script tabs open last time come back; else one new tab.
+        let restored: Vec<Opening> = match (&sql, &this.scripts) {
+            (None, Some((dir, _))) => scripts::open_tabs(dir).into_iter().map(Opening::Script).collect(),
+            _ => vec![],
+        };
+        if restored.is_empty() {
+            this.open(vec![Opening::Query { run: sql.is_some(), sql: sql.unwrap_or_default() }], window, cx);
+        } else {
+            this.open(restored, window, cx);
+        }
         this
     }
 
-    /// Opens a tab once its connection is ready.
-    fn open(&mut self, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens tabs, in order, each once its own connection is ready; the last one is shown.
+    fn open(&mut self, what: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
-            let session = session.fork().await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                let session = match session {
-                    Ok(session) => session,
+            for what in what {
+                let session = session.fork().await;
+                let opened = this.update_in(cx, |this, window, cx| match session {
+                    Ok(session) => this.add_tab(session, what, window, cx),
                     Err(e) => {
                         this.error = Some(format!("Couldn't open a tab: {e}"));
-                        return cx.notify();
+                        cx.notify();
                     }
-                };
-                let sidebar = this.sidebar.clone();
-                let title = match &what {
-                    Opening::Table { table, .. } => table.clone(),
-                    Opening::Sql(_) | Opening::Draft(_) => {
-                        this.queries_opened += 1;
-                        format!("Query {}", this.queries_opened)
-                    }
-                };
-                let tab = cx.new(|cx| {
-                    let mut view = QueryView::new(session, sidebar, title.into(), this.recorder.clone(), window, cx);
-                    match what {
-                        Opening::Sql(Some(sql)) => view.run_sql(sql, window, cx),
-                        Opening::Draft(sql) => view.set_sql(sql, window, cx),
-                        Opening::Sql(None) => {}
-                        Opening::Table { schema, table } => view.open_table(&schema, &table, window, cx),
-                    }
-                    view
                 });
-                // Tab titles follow what the tab shows.
-                this._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
-                this._subscriptions.push(cx.subscribe(&tab, |this, _, _: &Recorded, cx| {
-                    if let Some(history) = &this.history {
-                        history.update(cx, |h, cx| h.reload(cx));
-                    }
-                }));
-                this.tabs.push(tab);
-                this.error = None;
-                this.activate(this.tabs.len() - 1, window, cx);
-            });
+                if opened.is_err() {
+                    return;
+                }
+            }
         });
         self._opening.retain(|t| !t.is_ready());
         self._opening.push(task);
+    }
+
+    fn add_tab(&mut self, session: Session, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        // A query tab's SQL goes in a file: an existing script, or a new one.
+        let script = match &what {
+            Opening::Script(path) => match std::fs::read_to_string(path) {
+                Ok(text) => Some((path.clone(), text)),
+                Err(e) => {
+                    self.error = Some(format!("Couldn't open {}: {e}", path.display()));
+                    return cx.notify();
+                }
+            },
+            Opening::Query { sql, .. } => self.scripts.as_ref().and_then(|(dir, _)| {
+                let path = scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|_| p));
+                path.map_err(|e| self.error = Some(format!("Couldn't create a script: {e}"))).ok().map(|p| (p, sql.clone()))
+            }),
+            Opening::Table { .. } => None,
+        };
+        let title = match &what {
+            Opening::Table { table, .. } => table.clone(),
+            _ => {
+                self.queries_opened += 1;
+                format!("Query {}", self.queries_opened)
+            }
+        };
+        let (sidebar, recorder) = (self.sidebar.clone(), self.recorder.clone());
+        let tab = cx.new(|cx| {
+            let mut view = QueryView::new(session, sidebar, title.into(), recorder, window, cx);
+            if let Some((_, text)) = &script {
+                view.set_sql(text.clone(), window, cx);
+            }
+            match what {
+                Opening::Query { sql, run: true } => view.run_sql(sql, window, cx),
+                Opening::Table { schema, table } => view.open_table(&schema, &table, window, cx),
+                _ => {}
+            }
+            if let Some((path, text)) = script {
+                view.attach_script(path, text, cx);
+            }
+            view
+        });
+        // Tab titles follow what the tab shows.
+        self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
+        self._subscriptions.push(cx.subscribe(&tab, |this, _, ev: &TabEvent, cx| match ev {
+            TabEvent::Recorded => {
+                if let Some(history) = &this.history {
+                    history.update(cx, |h, cx| h.reload(cx));
+                }
+            }
+            TabEvent::Saved => this.reload_scripts(cx),
+        }));
+        self.tabs.push(tab);
+        self.error = None;
+        self.remember_tabs(cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Notes which scripts have tabs, to reopen them next time.
+    fn remember_tabs(&mut self, cx: &mut Context<Self>) {
+        let Some((dir, _)) = &self.scripts else { return };
+        let open: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.read(cx).script().map(PathBuf::from)).collect();
+        if let Err(e) = scripts::set_open_tabs(dir, &open) {
+            eprintln!("couldn't note the open scripts: {e}");
+        }
+        self.reload_scripts(cx);
+    }
+
+    fn reload_scripts(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, panel)) = &self.scripts {
+            panel.update(cx, |p, cx| p.reload(cx));
+        }
+    }
+
+    fn tab_with_script(&self, path: &std::path::Path, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|t| t.read(cx).script() == Some(path))
+    }
+
+    fn on_script_event(&mut self, panel: &Entity<ScriptsPanel>, ev: &ScriptEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ScriptEvent::New => self.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx),
+            ScriptEvent::Open(path) => match self.tab_with_script(path, cx) {
+                Some(i) => self.activate(i, window, cx),
+                None => self.open(vec![Opening::Script(path.clone())], window, cx),
+            },
+            ScriptEvent::Rename(path, name) => {
+                // Write what's typed first, so the file that moves is current.
+                let tab = self.tab_with_script(path, cx).map(|i| self.tabs[i].clone());
+                if let Some(tab) = &tab {
+                    tab.update(cx, |t, cx| t.save_script(cx));
+                }
+                match scripts::rename(path, name) {
+                    Ok(new) => {
+                        if let Some(tab) = tab {
+                            tab.update(cx, |t, cx| {
+                                let text = t.sql(cx);
+                                t.attach_script(new, text, cx);
+                            });
+                        }
+                        panel.update(cx, |p, _| p.error = None);
+                        self.remember_tabs(cx);
+                    }
+                    Err(e) => panel.update(cx, |p, cx| {
+                        p.error = Some(e);
+                        cx.notify();
+                    }),
+                }
+            }
+            ScriptEvent::Delete(path) => {
+                if let Some(i) = self.tab_with_script(path, cx) {
+                    self.tabs[i].update(cx, |t, _| t.detach_script());
+                    self.close(i, window, cx);
+                }
+                if let Err(e) = std::fs::remove_file(path) {
+                    panel.update(cx, |p, _| p.error = Some(format!("Couldn't delete it: {e}")));
+                }
+                self.remember_tabs(cx);
+            }
+        }
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,10 +287,19 @@ impl Workspace {
         if tab.update(cx, |t, cx| t.unsaved(cx)) {
             return self.activate(ix, window, cx);
         }
-        // Dropping the tab closes its connection.
-        self.tabs.remove(ix);
+        // Dropping the tab closes its connection. An empty script goes with it.
+        let tab = self.tabs.remove(ix);
+        tab.update(cx, |t, cx| {
+            t.save_script(cx);
+            if t.sql(cx).trim().is_empty()
+                && let Some(path) = t.detach_script()
+            {
+                let _ = std::fs::remove_file(path);
+            }
+        });
+        self.remember_tabs(cx);
         if self.tabs.is_empty() {
-            self.open(Opening::Sql(None), window, cx);
+            self.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx);
         }
         let next = if ix < self.active || self.active >= self.tabs.len() { self.active.saturating_sub(1) } else { self.active };
         self.activate(next, window, cx);
@@ -182,26 +314,39 @@ impl Workspace {
 }
 
 impl Workspace {
-    /// Schema or History, with a switch between them when there is a history.
+    /// Schema, History and Scripts, with a switch when there's more than the schema.
     fn render_side(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(history) = &self.history else { return self.sidebar.clone().into_any_element() };
+        let mut sides = vec![(Side::Schema, "Schema", self.sidebar.clone().into_any_element())];
+        if let Some(history) = &self.history {
+            sides.push((Side::History, "History", history.clone().into_any_element()));
+        }
+        if let Some((_, scripts)) = &self.scripts {
+            sides.push((Side::Scripts, "Scripts", scripts.clone().into_any_element()));
+        }
+        if sides.len() == 1 {
+            return sides.pop().unwrap().2;
+        }
+        let selected = sides.iter().position(|(s, ..)| *s == self.side).unwrap_or(0);
+        let kinds: Vec<Side> = sides.iter().map(|(s, ..)| *s).collect();
         let switch = TabBar::new("side")
             .segmented()
             .small()
             .w_full()
-            .selected_index(self.showing_history as usize)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.showing_history = *ix == 1;
+            .selected_index(selected)
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
+                this.side = kinds[*ix];
+                // Fresh modification times when the list shows.
+                if this.side == Side::Scripts {
+                    this.reload_scripts(cx);
+                }
                 cx.notify();
             }))
-            .child(Tab::new().label("Schema").flex_1())
-            .child(Tab::new().label("History").flex_1());
+            .children(sides.iter().map(|(_, label, _)| Tab::new().label(*label).flex_1()));
+        let body = sides.into_iter().nth(selected).map(|(.., el)| el);
         v_flex()
             .size_full()
             .child(div().px_2().pt_2().child(switch))
-            .child(div().flex_1().min_h_0().map(|el| {
-                if self.showing_history { el.child(history.clone()) } else { el.child(self.sidebar.clone()) }
-            }))
+            .child(div().flex_1().min_h_0().children(body))
             .into_any_element()
     }
 }
@@ -243,7 +388,7 @@ impl Render for Workspace {
                     .small()
                     .icon(IconName::Plus)
                     .accessibility_label("New tab")
-                    .on_click(cx.listener(|this, _, window, cx| this.open(Opening::Sql(None), window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx))),
             );
         let body = match self.tabs.get(self.active) {
             Some(tab) => tab.clone().into_any_element(),
@@ -263,7 +408,7 @@ impl Render for Workspace {
         div()
             .size_full()
             .key_context(CONTEXT)
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open(Opening::Sql(None), window, cx)))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))

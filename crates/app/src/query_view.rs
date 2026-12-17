@@ -1,5 +1,6 @@
 //! A connected session: SQL input, results grid, status bar.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -144,12 +145,22 @@ impl TableDelegate for Grid {
     }
 }
 
-/// The tab wrote a finished query to the history.
-pub struct Recorded;
+pub enum TabEvent {
+    /// A finished query went into the history.
+    Recorded,
+    /// The tab's script was written to disk.
+    Saved,
+}
+
+/// How long typing pauses before the script is written.
+const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
 
 pub struct QueryView {
     session: Session,
     recorder: Option<Recorder>,
+    /// The scratch file this tab's SQL is kept in, and what it holds now.
+    script: Option<(PathBuf, String)>,
+    _autosave: Option<Task<()>>,
     /// The editor SQL being run, to record once it ends; browsing isn't recorded.
     ran: Option<String>,
     name: SharedString,
@@ -195,7 +206,7 @@ enum Run {
     Browse,
 }
 
-impl EventEmitter<Recorded> for QueryView {}
+impl EventEmitter<TabEvent> for QueryView {}
 
 impl QueryView {
     /// `sidebar` is shared by the workspace's tabs: completions and primary keys come from it.
@@ -219,7 +230,10 @@ impl QueryView {
         let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary: true, shift } => this.run(Run::Editor { current: !shift }, window, cx),
             // The underline would drift once the text changes.
-            InputEvent::Change => this.clear_error_mark(cx),
+            InputEvent::Change => {
+                this.clear_error_mark(cx);
+                this.autosave(cx);
+            }
             _ => {}
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("where …  (Enter applies)"));
@@ -256,6 +270,8 @@ impl QueryView {
         Self {
             session,
             recorder,
+            script: None,
+            _autosave: None,
             ran: None,
             name,
             editor,
@@ -279,7 +295,19 @@ impl QueryView {
             _saving: None,
             changes_schema: false,
             _reader: None,
-            _subscriptions: vec![run_on_ctrl_enter, apply_filter, edit_on_double_click],
+            _subscriptions: vec![
+                run_on_ctrl_enter,
+                apply_filter,
+                edit_on_double_click,
+                // Whatever typing hasn't been written yet, when the tab closes or the app quits.
+                cx.on_release(|this, cx| {
+                    this.save_script(cx);
+                }),
+                cx.on_app_quit(|this, cx| {
+                    this.save_script(cx);
+                    async {}
+                }),
+            ],
         }
     }
 
@@ -293,13 +321,68 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
     }
 
+    /// Keeps this tab's SQL in `path`, which holds `text` now.
+    pub fn attach_script(&mut self, path: PathBuf, text: String, cx: &mut Context<Self>) {
+        self.name = yadbc_core::scripts::name(&path).into();
+        self.script = Some((path, text));
+        cx.notify();
+    }
+
+    /// Stops writing to the script, as when it's about to be deleted.
+    pub fn detach_script(&mut self) -> Option<PathBuf> {
+        self._autosave = None;
+        self.script.take().map(|(p, _)| p)
+    }
+
+    pub fn script(&self) -> Option<&Path> {
+        self.script.as_ref().map(|(p, _)| p.as_path())
+    }
+
+    pub fn sql(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    fn autosave(&mut self, cx: &mut Context<Self>) {
+        if self.script.is_none() {
+            return;
+        }
+        self._autosave = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE_AFTER).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_script(cx) {
+                    cx.emit(TabEvent::Saved);
+                }
+            });
+        }));
+    }
+
+    /// Writes the script if the text changed; true if it wrote.
+    // ponytail: a synchronous write on the UI thread; scripts are small. Move to a background task if that shows up.
+    pub fn save_script(&mut self, cx: &mut App) -> bool {
+        let text = self.editor.read(cx).value().to_string();
+        let Some((path, saved)) = &mut self.script else { return false };
+        if *saved == text {
+            return false;
+        }
+        match std::fs::write(&*path, &text) {
+            Ok(()) => {
+                *saved = text;
+                true
+            }
+            Err(e) => {
+                self.notice = Some(Err(format!("Couldn't save {}: {e}", path.display())));
+                false
+            }
+        }
+    }
+
     /// Writes the query that just ended to the history.
     fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
         let elapsed = self.done.map_or_else(|| self.started.elapsed(), |(d, _)| d);
         let ran_at = history::now().saturating_sub(elapsed.as_secs());
         recorder.record(&Entry { sql, ran_at, elapsed, rows, error });
-        cx.emit(Recorded);
+        cx.emit(TabEvent::Recorded);
     }
 
     pub fn open_table(&mut self, schema: &str, table: &str, window: &mut Window, cx: &mut Context<Self>) {

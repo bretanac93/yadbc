@@ -117,7 +117,7 @@ impl Render for HistoryPanel {
     }
 }
 
-fn ago(secs: u64) -> String {
+pub fn ago(secs: u64) -> String {
     match secs {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", secs / 60),

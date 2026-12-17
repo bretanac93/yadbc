@@ -6,6 +6,7 @@ mod connections_view;
 mod history_panel;
 mod query_view;
 mod schema_tree;
+mod scripts_panel;
 mod workspace;
 
 use connections_view::{Connected, ConnectionsView};
@@ -63,8 +64,7 @@ impl Shell {
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| ConnectionsView::new(window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
-            let recorder = this.history.clone().map(|h| Recorder { history: h, connection: ev.id.clone() });
-            this.show_query(ev.session.clone(), ev.name.clone(), None, recorder, window, cx);
+            this.show_query(ev.session.clone(), ev.name.clone(), None, Some(ev.id.clone()), window, cx);
         }));
         self.screen = Screen::Connections(view);
         cx.notify();
@@ -75,11 +75,13 @@ impl Shell {
         session: Session,
         name: SharedString,
         sql: Option<String>,
-        recorder: Option<Recorder>,
+        connection: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| Workspace::new(session, name, sql, recorder, window, cx));
+        // History and scripts belong to a saved connection.
+        let recorder = connection.clone().zip(self.history.clone()).map(|(connection, history)| Recorder { history, connection });
+        let view = cx.new(|cx| Workspace::new(session, name, sql, connection, recorder, window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
             this.show_connections(window, cx);
         }));

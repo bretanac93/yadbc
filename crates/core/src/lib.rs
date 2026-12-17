@@ -5,6 +5,7 @@ pub mod connections;
 pub mod edit;
 pub mod history;
 pub mod schema;
+pub mod scripts;
 pub mod sql;
 
 use std::fmt::Write as _;
