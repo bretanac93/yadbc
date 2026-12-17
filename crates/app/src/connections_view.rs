@@ -10,7 +10,7 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::Trust;
+use yadbc_core::{ClientCert, Trust};
 use yadbc_core::connections::{self, Connection, Kind, PgSettings, Session, SslMode};
 use yadbc_core::ssh::SshSettings;
 
@@ -23,6 +23,8 @@ const TRUST_FILE: &str = "Certificate file";
 const TRUST_NONE: &str = "Don't verify (insecure)";
 const DIRECT: &str = "Direct";
 const THROUGH_SSH: &str = "Through SSH";
+const PW_SAVED: &str = "Saved password";
+const PW_COMMAND: &str = "A command's output";
 
 type Choice = Entity<SelectState<Vec<&'static str>>>;
 
@@ -49,6 +51,10 @@ pub struct ConnectionsView {
     ssl_mode: Choice,
     trust: Choice,
     ca_file: Entity<InputState>,
+    client_cert: Entity<InputState>,
+    client_key: Entity<InputState>,
+    password_from: Choice,
+    password_command: Entity<InputState>,
     sqlite_path: Entity<InputState>,
     route: Choice,
     ssh_host: Entity<InputState>,
@@ -84,6 +90,8 @@ impl ConnectionsView {
         );
         let (ssh_host, ssh_port, ssh_user, ssh_key) =
             (input("bastion.example.com"), input("22"), input("Your SSH user"), input("Empty: the SSH agent, then ~/.ssh keys"));
+        let (client_cert, client_key) = (input("Empty: none"), input("/path/to/client.key"));
+        let password_command = input("aws rds generate-db-auth-token --hostname … --port 5432 --username …");
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let ssh_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("If the key or server needs one"));
         let mut choice = |items: Vec<&'static str>| {
@@ -93,6 +101,7 @@ impl ConnectionsView {
         let ssl_mode = choice(SSL_MODES.iter().map(|(label, _)| *label).collect());
         let trust = choice(vec![TRUST_SYSTEM, TRUST_FILE, TRUST_NONE]);
         let route = choice(vec![DIRECT, THROUGH_SSH]);
+        let password_from = choice(vec![PW_SAVED, PW_COMMAND]);
         // The form shows different fields per driver and trust choice.
         let rerender = |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, _: &mut Window, cx: &mut Context<Self>| {
             this.status = None;
@@ -102,6 +111,8 @@ impl ConnectionsView {
             cx.subscribe_in(&driver, window, rerender),
             cx.subscribe_in(&trust, window, rerender),
             cx.subscribe_in(&route, window, rerender),
+            cx.subscribe_in(&password_from, window, rerender),
+            cx.subscribe_in(&ssl_mode, window, rerender),
         ];
         let mut this = Self {
             file,
@@ -117,6 +128,10 @@ impl ConnectionsView {
             ssl_mode,
             trust,
             ca_file,
+            client_cert,
+            client_key,
+            password_from,
+            password_command,
             sqlite_path,
             route,
             ssh_host,
@@ -212,6 +227,11 @@ impl ConnectionsView {
         };
         Self::choose(&self.trust, trust, window, cx);
         set(&self.ca_file, ca, window, cx);
+        let cert = pg.client_cert.unwrap_or(ClientCert { cert: String::new(), key: String::new() });
+        set(&self.client_cert, cert.cert, window, cx);
+        set(&self.client_key, cert.key, window, cx);
+        Self::choose(&self.password_from, if pg.password_command.is_some() { PW_COMMAND } else { PW_SAVED }, window, cx);
+        set(&self.password_command, pg.password_command.unwrap_or_default(), window, cx);
         Self::choose(&self.route, if pg.ssh.is_some() { THROUGH_SSH } else { DIRECT }, window, cx);
         let ssh = pg.ssh.unwrap_or(SshSettings { host: String::new(), port: 22, user: String::new(), key: String::new() });
         set(&self.ssh_host, ssh.host, window, cx);
@@ -262,6 +282,19 @@ impl ConnectionsView {
             } else {
                 None
             };
+            let client_cert = match (text(&self.client_cert), text(&self.client_key)) {
+                _ if ssl_mode == SslMode::Disable => None,
+                (cert, key) if cert.is_empty() && key.is_empty() => None,
+                (cert, key) if cert.is_empty() || key.is_empty() => return Err("A client certificate needs both its file and its key file.".into()),
+                (cert, key) => Some(ClientCert { cert, key }),
+            };
+            let password_command = match Self::chosen(&self.password_from, cx) {
+                PW_COMMAND => match text(&self.password_command) {
+                    command if command.is_empty() => return Err("Enter the command that prints the password.".into()),
+                    command => Some(command),
+                },
+                _ => None,
+            };
             Kind::Postgres(PgSettings {
                 host: or(text(&self.host), "localhost"),
                 port,
@@ -270,6 +303,8 @@ impl ConnectionsView {
                 ssl_mode,
                 trust,
                 ssh,
+                client_cert,
+                password_command,
             })
         };
         let mut name = text(&self.name);
@@ -302,7 +337,11 @@ impl ConnectionsView {
         self.saved = saved;
         self.selected = Some(conn.id.clone());
         self.set_status(Ok(format!("Saved “{}”.", conn.name)), cx);
-        let password = self.password.read(cx).value().to_string();
+        // With a password command nothing is kept: the command gives a fresh one each time.
+        let password = match &conn.kind {
+            Kind::Postgres(pg) if pg.password_command.is_some() => String::new(),
+            _ => self.password.read(cx).value().to_string(),
+        };
         let ssh_secret = self.ssh_secret.read(cx).value().to_string();
         let store = cx.background_spawn(async move {
             connections::set_password(&conn.id, &password)?;
@@ -429,6 +468,8 @@ impl Render for ConnectionsView {
         let trust_file = Self::chosen(&self.trust, cx) == TRUST_FILE;
         let insecure = Self::chosen(&self.trust, cx) == TRUST_NONE;
         let ssh = Self::chosen(&self.route, cx) == THROUGH_SSH;
+        let command = Self::chosen(&self.password_from, cx) == PW_COMMAND;
+        let tls = Self::chosen(&self.ssl_mode, cx) != "Disable";
         let busy = self.busy;
         let mut form = Form::new()
             .child(Field::new().label("Name").child(Input::new(&self.name).aria_label("Name")))
@@ -439,11 +480,34 @@ impl Render for ConnectionsView {
             form.child(Field::new().label("Host").child(Input::new(&self.host).aria_label("Host")))
                 .child(Field::new().label("Port").child(Input::new(&self.port).aria_label("Port")))
                 .child(Field::new().label("User").child(Input::new(&self.user).aria_label("User")))
-                .child(Field::new().label("Password").child(Input::new(&self.password).aria_label("Password").mask_toggle()))
+                .child(Field::new().label("Password from").child(Select::new(&self.password_from).accessibility_label("Password from")))
+                .map(|form| match command {
+                    true => form.child(
+                        Field::new()
+                            .label("Password command")
+                            .description("Runs at each connect and prints the password: AWS RDS IAM, Cloud SQL or Azure AD tokens, a password manager.")
+                            .child(Input::new(&self.password_command).aria_label("Password command")),
+                    ),
+                    false => form.child(
+                        Field::new()
+                            .label("Password")
+                            .description("Empty: ~/.pgpass, if a line matches.")
+                            .child(Input::new(&self.password).aria_label("Password").mask_toggle()),
+                    ),
+                })
                 .child(Field::new().label("Database").child(Input::new(&self.database).aria_label("Database")))
                 .child(Field::new().label("TLS").child(Select::new(&self.ssl_mode).accessibility_label("TLS")))
                 .child(Field::new().label("Server certificate").child(Select::new(&self.trust).accessibility_label("Server certificate")))
                 .when(trust_file, |form| form.child(Field::new().label("Certificate file").child(Input::new(&self.ca_file).aria_label("Certificate file"))))
+                .when(tls, |form| {
+                    form.child(
+                        Field::new()
+                            .label("Client certificate")
+                            .description("For servers that ask for one. PEM files; the key unencrypted.")
+                            .child(Input::new(&self.client_cert).aria_label("Client certificate")),
+                    )
+                    .child(Field::new().label("Client key").child(Input::new(&self.client_key).aria_label("Client key")))
+                })
                 .child(
                     Field::new()
                         .label("Connection")

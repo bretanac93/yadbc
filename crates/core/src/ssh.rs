@@ -182,7 +182,7 @@ async fn authenticate(handle: &mut client::Handle<Client>, ssh: &SshSettings, se
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Event, Pg, Trust};
 
@@ -202,7 +202,7 @@ mod tests {
         config
     }
 
-    fn one_value(pg: &Pg, sql: &str) -> Result<String, String> {
+    pub(crate) fn one_value(pg: &Pg, sql: &str) -> Result<String, String> {
         let q = pg.query(sql.into());
         let mut value = None;
         while let Ok(ev) = q.events.recv_blocking() {
@@ -226,7 +226,7 @@ mod tests {
         assert!(unknown.contains("isn't in") && unknown.contains("SHA256:"), "{unknown}");
 
         let tunnel = open(&ssh, None, dir.join("known_hosts")).unwrap();
-        let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, tunnel)).unwrap();
+        let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, None, tunnel)).unwrap();
         assert_eq!(one_value(&pg, "select 40 + 2").unwrap(), "42");
         // Another connection, as a new tab opens, and a cancel, both through the tunnel.
         let other = RT.block_on(pg.reconnect()).unwrap();
@@ -239,7 +239,7 @@ mod tests {
 
         let by_password = SshSettings { key: String::new(), ..ssh.clone() };
         let tunnel = open(&by_password, Some("sshpass"), dir.join("known_hosts")).unwrap();
-        let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, tunnel)).unwrap();
+        let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, None, tunnel)).unwrap();
         assert_eq!(one_value(&pg, "select current_user").unwrap(), "postgres");
         assert!(open(&by_password, Some("wrong"), dir.join("known_hosts")).is_err());
     }

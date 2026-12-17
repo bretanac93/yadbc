@@ -1,6 +1,7 @@
 //! Query execution and result storage. No UI here, so the app, benches and a
 //! future MCP server can all share it.
 
+pub mod auth;
 pub mod connections;
 pub mod csv;
 pub mod edit;
@@ -282,14 +283,44 @@ pub enum Trust {
 
 type Tls = tokio_postgres_rustls::MakeRustlsConnect;
 
-fn tls(trust: &Trust) -> Result<Tls, String> {
+/// A client certificate for servers that ask for one (libpq's `sslcert`/`sslkey`): PEM files.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClientCert {
+    pub cert: String,
+    pub key: String,
+}
+
+impl ClientCert {
+    fn load(&self) -> Result<(Vec<rustls::pki_types::CertificateDer<'static>>, rustls::pki_types::PrivateKeyDer<'static>), String> {
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+        let certs = CertificateDer::pem_file_iter(&self.cert)
+            .and_then(|certs| certs.collect::<Result<Vec<_>, _>>())
+            .map_err(|e| format!("Client certificate {}: {e}", self.cert))?;
+        if certs.is_empty() {
+            return Err(format!("Client certificate {}: no certificate found", self.cert));
+        }
+        // PKCS#8, PKCS#1 or SEC1; an encrypted key isn't supported.
+        let key = PrivateKeyDer::from_pem_file(&self.key).map_err(|e| format!("Client key {}: {e}", self.key))?;
+        Ok((certs, key))
+    }
+}
+
+fn tls(trust: &Trust, client: Option<&ClientCert>) -> Result<Tls, String> {
     use rustls::pki_types::{CertificateDer, pem::PemObject};
     static SYSTEM: LazyLock<Tls> = LazyLock::new(|| {
         let config = config_builder().expect("rustls config").with_root_certificates(system_roots());
         Tls::new(config.with_no_client_auth())
     });
+    let with_client = |config: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>| match client {
+        None => Ok(config.with_no_client_auth()),
+        Some(client) => {
+            let (certs, key) = client.load()?;
+            config.with_client_auth_cert(certs, key).map_err(|e| format!("Client certificate: {e}"))
+        }
+    };
     let verifier = match trust {
-        Trust::System => return Ok(SYSTEM.clone()),
+        Trust::System if client.is_none() => return Ok(SYSTEM.clone()),
+        Trust::System => return Ok(Tls::new(with_client(config_builder()?.with_root_certificates(system_roots()))?)),
         Trust::Insecure => CertVerifier { webpki: None, pinned: vec![], provider: provider() },
         Trust::CaFile(path) => {
             let read_err = |e: rustls::pki_types::pem::Error| format!("CA file {path}: {e}");
@@ -309,7 +340,7 @@ fn tls(trust: &Trust) -> Result<Tls, String> {
         }
     };
     let config = config_builder()?.dangerous().with_custom_certificate_verifier(Arc::new(verifier));
-    Ok(Tls::new(config.with_no_client_auth()))
+    Ok(Tls::new(with_client(config)?))
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -417,27 +448,56 @@ pub struct Pg {
     config: Arc<tokio_postgres::Config>,
     /// The SSH forwarding the connections go through, kept open while any use it.
     tunnel: Option<Arc<ssh::Tunnel>>,
+    password_command: Option<String>,
 }
 
 impl Pg {
     /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
     /// default, or `require`). Awaitable from any executor.
     pub async fn connect(config: tokio_postgres::Config, trust: &Trust) -> Result<Pg, String> {
-        Self::connect_with(Arc::new(config), tls(trust)?).await
+        Self::connect_tls(config, trust, None).await
+    }
+
+    /// Like [`Pg::connect`], presenting `client` when the server asks for a certificate.
+    pub async fn connect_tls(config: tokio_postgres::Config, trust: &Trust, client: Option<&ClientCert>) -> Result<Pg, String> {
+        Self::connect_with(Arc::new(config), tls(trust, client)?).await
+    }
+
+    /// Runs `command` for the password of each later connection (new tabs): tokens
+    /// such as cloud IAM ones expire, so the first one can't be reused.
+    pub fn with_password_command(mut self, command: Option<String>) -> Self {
+        self.password_command = command;
+        self
     }
 
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Pg, String> {
-        let mut pg = Self::connect_with(self.config.clone(), self.tls.clone()).await?;
+        let config = match &self.password_command {
+            None => self.config.clone(),
+            Some(command) => {
+                let command = command.clone();
+                let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
+                let mut config = (*self.config).clone();
+                config.password(password);
+                Arc::new(config)
+            }
+        };
+        let mut pg = Self::connect_with(config, self.tls.clone()).await?;
         pg.tunnel = self.tunnel.clone();
+        pg.password_command = self.password_command.clone();
         Ok(pg)
     }
 
     /// Connects through `tunnel`: TCP to its local port, TLS still checked against the config's host.
     /// `config` must have no port: `port()` adds to a list, so it would hold two.
-    pub async fn connect_via(mut config: tokio_postgres::Config, trust: &Trust, tunnel: ssh::Tunnel) -> Result<Pg, String> {
+    pub async fn connect_via(
+        mut config: tokio_postgres::Config,
+        trust: &Trust,
+        client: Option<&ClientCert>,
+        tunnel: ssh::Tunnel,
+    ) -> Result<Pg, String> {
         config.hostaddr(std::net::Ipv4Addr::LOCALHOST.into()).port(tunnel.port);
-        let mut pg = Self::connect(config, trust).await?;
+        let mut pg = Self::connect_tls(config, trust, client).await?;
         pg.tunnel = Some(Arc::new(tunnel));
         Ok(pg)
     }
@@ -450,7 +510,7 @@ impl Pg {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None })
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None })
         });
         task.await.map_err(|e| e.to_string())?
     }

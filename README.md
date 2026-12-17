@@ -21,6 +21,12 @@ Export CSV (below the grid) writes the rows in the grid to a file you pick: a he
 
 PostgreSQL connections can go through an SSH tunnel (Connection: Through SSH). Host and port are then as the SSH server sees the database, often `localhost`. Login tries the key file if one is set, otherwise the SSH agent and `~/.ssh/id_*`, then the password; the passphrase or password is kept in the keyring. The server's key must already be in `~/.ssh/known_hosts` (connect once with `ssh`), so a changed or unknown key is refused. Every connection the session opens, cancel requests included, goes through the tunnel.
 
+Signing in to PostgreSQL:
+- **Password**, kept in the OS keyring. Left empty, it's looked up in `~/.pgpass` (or `$PGPASSFILE`) as libpq does, and the file is ignored if others can read it.
+- **A command's output**, run at every connect (new tabs too, since tokens expire), with nothing stored. Use it for AWS RDS IAM (`aws rds generate-db-auth-token --hostname … --port 5432 --username …`), Cloud SQL IAM (`gcloud sql generate-login-token`), Azure AD (`az account get-access-token --resource-type oss-rdbms --query accessToken -o tsv`) or a password manager (`op read …`, `pass show …`). Cloud tokens need TLS set to Require.
+- **Client certificate** (`sslcert`/`sslkey`): PEM files, an unencrypted key, for servers whose `pg_hba.conf` says `cert` or `clientcert=verify-full`. It can be combined with either password source.
+- Kerberos/GSSAPI isn't supported: the Postgres driver (tokio-postgres) doesn't implement it.
+
 Themes: the palette button (on the connections screen and next to the tabs) lists System, which follows the desktop's light or dark setting, plus the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. The choice is kept in `~/.config/yadbc/settings.toml`. Theme files (GPUI Kit's JSON format) in `~/.config/yadbc/themes/` are added to the list and reload when they change.
 
 Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
