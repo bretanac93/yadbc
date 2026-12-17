@@ -407,13 +407,14 @@ impl ConnectionsView {
                     .children(items),
             )
             .child(
-                div().p_2().border_t_1().border_color(cx.theme().border).child(
+                h_flex().gap_1().p_2().border_t_1().border_color(cx.theme().border).child(
                     Button::new("new-connection")
-                        .w_full()
+                        .flex_1()
                         .icon(IconName::Plus)
                         .label("New connection")
                         .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
-                ),
+                )
+                .child(crate::theme::picker("theme-connections")),
             )
     }
 }

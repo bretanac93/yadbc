@@ -392,7 +392,8 @@ impl Render for Workspace {
                     .icon(IconName::Plus)
                     .accessibility_label("New tab")
                     .on_click(cx.listener(|this, _, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx))),
-            );
+            )
+            .child(crate::theme::picker("theme-workspace"));
         let body = match self.tabs.get(self.active) {
             Some(tab) => tab.clone().into_any_element(),
             None => div()

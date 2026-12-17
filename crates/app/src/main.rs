@@ -7,6 +7,7 @@ mod history_panel;
 mod query_view;
 mod schema_tree;
 mod scripts_panel;
+mod theme;
 mod workspace;
 
 use connections_view::{Connected, ConnectionsView};
@@ -139,6 +140,7 @@ fn parse_args(cx: &App) -> Start {
 fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        theme::init(cx);
         // Ctrl+Enter runs the statement under the cursor; this runs everything.
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" },
@@ -165,6 +167,13 @@ fn main() {
                     .map_err(|e| eprintln!("query history is off: {e}"))
                     .ok()
                     .map(Arc::new);
+                // "System" follows the desktop switching between light and dark.
+                cx.observe_window_appearance(window, |_, window, cx| {
+                    if theme::follows_system(cx) {
+                        gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                    }
+                })
+                .detach();
                 let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None };
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
