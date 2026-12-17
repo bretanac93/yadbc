@@ -223,6 +223,21 @@ impl Session {
             Session::Synthetic { rows, cols } => crate::synthetic(*rows, *cols),
         }
     }
+
+    /// Runs `sql` without letting it change the database. Postgres takes one
+    /// statement; see [`Pg::query_read_only`].
+    pub fn query_read_only(&self, sql: String) -> Query {
+        match self {
+            Session::Pg(pg) => pg.query_read_only(sql),
+            Session::Sqlite(path) => crate::sqlite_query(path.clone(), sql, true),
+            Session::Synthetic { .. } => self.query(sql),
+        }
+    }
+
+    /// Whether the server closed the connection, so queries need a new session.
+    pub fn is_closed(&self) -> bool {
+        matches!(self, Session::Pg(pg) if pg.is_closed())
+    }
 }
 
 #[cfg(test)]

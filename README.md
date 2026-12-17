@@ -39,10 +39,22 @@ Saved connections live in `~/.config/yadbc/connections.toml`; passwords live in 
 
 Server certificates are always checked. A connection can instead trust a certificate file (a private CA, or the server's own self-signed certificate), or skip the check (insecure).
 
+## MCP server
+
+`yadbc-mcp` lets an AI assistant read the connections saved in the app, over MCP (stdio). It uses the same saved passwords, password commands and SSH tunnels. Tools: `list_connections`, `list_tables`, `run_query` (JSON rows, 100 by default, `max_rows` up to 5000).
+
+Queries can't change anything: on Postgres each is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee connect as a read-only role.
+
+```sh
+cargo build --release -p yadbc-mcp
+claude mcp add yadbc -- "$PWD/target/release/yadbc-mcp"
+```
+
 ## Layout
 
 - `crates/core`: drivers, chunked result storage, saved connections. No UI.
-- `crates/sql`: SQL text understanding: statements, `:name` parameters, autocomplete (tree-sitter for the tables a statement uses). No UI, so the MCP server can use it.
+- `crates/sql`: SQL text understanding: statements, `:name` parameters, autocomplete (tree-sitter for the tables a statement uses). No UI.
+- `crates/mcp`: the MCP server, on top of core.
 - `crates/app`: the GPUI app (`gpui-kit`). `query_view/` holds a tab: grid, parameters, editing, rendering.
 
 ## Tests

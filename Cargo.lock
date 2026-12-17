@@ -10223,6 +10223,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "yadbc-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+ "yadbc-core",
+]
+
+[[package]]
 name = "yadbc-sql"
 version = "0.1.0"
 dependencies = [

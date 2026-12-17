@@ -1,0 +1,10 @@
+[package]
+name = "yadbc-mcp"
+version = "0.1.0"
+edition.workspace = true
+
+# An MCP server (stdio) that lets an AI assistant read the databases saved in yadbc.
+[dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
+yadbc-core = { path = "../core" }

@@ -523,6 +523,23 @@ impl Pg {
     /// Streams `sql` over the simple (text) protocol: cells arrive as text,
     /// ready to display, with no per-type decoding.
     pub fn query(&self, sql: String) -> Query {
+        self.run(sql, false)
+    }
+
+    /// Like [`Pg::query`], for one statement that can't change anything: it runs
+    /// in a read-only transaction that is always rolled back. More than one
+    /// statement is refused, so none of them can end that transaction early.
+    // ponytail: a function that opens its own connection (dblink) still writes;
+    // a read-only database role is the real guarantee.
+    pub fn query_read_only(&self, sql: String) -> Query {
+        self.run(sql, true)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    fn run(&self, sql: String, read_only: bool) -> Query {
         let (mut sink, events, stop) = Sink::new();
         let client = self.client.clone();
         // The stream is driven by RT; this thread only blocks on the bounded
@@ -531,31 +548,44 @@ impl Pg {
             let result = RT.block_on(async {
                 use futures_util::StreamExt;
                 use tokio_postgres::SimpleQueryMessage::*;
-                let stream = client.simple_query_raw(&sql).await?;
-                futures_util::pin_mut!(stream);
-                let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
-                while let Some(msg) = stream.next().await {
-                    match msg? {
-                        CommandComplete(n) => affected = n,
-                        RowDescription(cols) => {
-                            has_columns = true;
-                            if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
-                                break;
-                            }
-                        }
-                        Row(row) => {
-                            for i in 0..row.len() {
-                                sink.chunk.push(row.get(i));
-                            }
-                            rows += 1;
-                            if !sink.row_done() {
-                                break;
-                            }
-                        }
-                        _ => {}
-                    }
+                if read_only {
+                    // Preparing refuses more than one statement. The `select 1` takes the
+                    // snapshot, after which `set transaction read write` is an error.
+                    client.prepare(&sql).await?;
+                    client.batch_execute("begin transaction read only; select 1").await?;
                 }
-                Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
+                let result = async {
+                    let stream = client.simple_query_raw(&sql).await?;
+                    futures_util::pin_mut!(stream);
+                    let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
+                    while let Some(msg) = stream.next().await {
+                        match msg? {
+                            CommandComplete(n) => affected = n,
+                            RowDescription(cols) => {
+                                has_columns = true;
+                                if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
+                                    break;
+                                }
+                            }
+                            Row(row) => {
+                                for i in 0..row.len() {
+                                    sink.chunk.push(row.get(i));
+                                }
+                                rows += 1;
+                                if !sink.row_done() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
+                }
+                .await;
+                if read_only {
+                    let _ = client.batch_execute("rollback").await;
+                }
+                result
             });
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
             sink.finish(result.map_err(pg_err), at);
@@ -565,18 +595,23 @@ impl Pg {
 }
 
 /// Opens an existing SQLite file; never creates one.
-fn sqlite_open(path: &str) -> rusqlite::Result<rusqlite::Connection> {
+/// Read-only also covers databases it attaches.
+fn sqlite_open(path: &str, read_only: bool) -> rusqlite::Result<rusqlite::Connection> {
     use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    rusqlite::Connection::open_with_flags(path, flags)
+    let mode = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
+    rusqlite::Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
 }
 
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
 // ponytail: opens a connection per query; keep one per saved connection once
 // those exist.
 pub fn sqlite(path: String, sql: String) -> Query {
+    sqlite_query(path, sql, false)
+}
+
+fn sqlite_query(path: String, sql: String, read_only: bool) -> Query {
     let (mut sink, events, stop) = Sink::new();
-    let conn = sqlite_open(&path);
+    let conn = sqlite_open(&path, read_only);
     let interrupt = match &conn {
         Ok(c) => Interrupt::Sqlite(c.get_interrupt_handle()),
         Err(_) => Interrupt::None,
@@ -787,6 +822,40 @@ mod tests {
     fn pg() -> Option<Pg> {
         let url = std::env::var("YADBC_TEST_PG").ok()?;
         Some(RT.block_on(Pg::connect_url(&url)).expect("connect"))
+    }
+
+    #[test]
+    fn pg_read_only_query_cannot_write() {
+        let Some(pg) = pg() else { return };
+        let table = format!("yadbc_ro_{}", std::process::id());
+        collect(&pg.query(format!("create table {table} (x int)"))).unwrap();
+        let ro = |sql: String| collect(&pg.query_read_only(sql));
+        assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("0"));
+        for sql in [
+            format!("insert into {table} values (1)"),
+            format!("commit; insert into {table} values (1)"),
+            format!("set transaction read write; insert into {table} values (1)"),
+            "set transaction read write".into(),
+        ] {
+            assert!(ro(sql.clone()).is_err(), "{sql} should be refused");
+        }
+        // A SET is rolled back with the rest, and the connection still works for writes.
+        ro("set default_transaction_read_only = off".into()).unwrap();
+        collect(&pg.query(format!("insert into {table} values (1)"))).unwrap();
+        assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("1"));
+        collect(&pg.query(format!("drop table {table}"))).unwrap();
+    }
+
+    #[test]
+    fn sqlite_read_only_query_cannot_write() {
+        let path = std::env::temp_dir().join(format!("yadbc-ro-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+        let ro = |sql: &str| collect(&sqlite_query(path.to_string_lossy().into(), sql.into(), true));
+        assert!(ro("insert into t values (1)").is_err());
+        assert!(ro("pragma query_only = off; insert into t values (1)").is_err());
+        assert_eq!(ro("select count(*) from t").unwrap().get(0, 0), Some("0"));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

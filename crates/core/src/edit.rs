@@ -62,7 +62,7 @@ impl Session {
             Session::Sqlite(path) => {
                 let path = path.clone();
                 RT.spawn_blocking(move || -> rusqlite::Result<()> {
-                    let mut conn = crate::sqlite_open(&path)?;
+                    let mut conn = crate::sqlite_open(&path, false)?;
                     let tx = conn.transaction()?;
                     tx.execute_batch(&sql)?;
                     tx.commit()
