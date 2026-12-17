@@ -1,0 +1,10 @@
+[package]
+name = "yadbc"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+yadbc-core = { path = "../core" }
+gpui-kit = "1"
+gpui-fps = "1"
+async-channel = "2"

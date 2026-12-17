@@ -1,0 +1,11 @@
+[package]
+name = "yadbc-core"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+async-channel = "2"
+tokio = { version = "1", features = ["rt"] }
+tokio-postgres = "0.7"
+futures-util = "0.3"
+rusqlite = { version = "0.44", features = ["bundled"] }
