@@ -31,7 +31,7 @@ Themes: the palette button (on the connections screen and next to the tabs) list
 
 Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
 
-Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column; Shift+click or Shift+arrows select a range of cells, copied as tab-separated rows that paste into a spreadsheet.
+Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard; closing the tab or going back to Connections waits until then. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column; Shift+click or Shift+arrows select a range of cells, copied as tab-separated rows that paste into a spreadsheet.
 
 Set `YADBC_FPS=1` to show the frame-time overlay.
 

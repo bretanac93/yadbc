@@ -150,7 +150,7 @@ impl QueryView {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .map(|bar| match &self.pk {
                     None if finished => bar.child(
                         div().text_color(cx.theme().muted_foreground).child("Read-only: no primary key"),
@@ -181,25 +181,29 @@ impl QueryView {
                             })
                     }
                 })
+                // The pager wraps as one piece.
                 .child(
-                    Button::new("prev-page")
-                        .small()
-                        .ghost()
-                        .icon(IconName::ChevronLeft)
-                        .accessibility_label("Previous page")
-                        .disabled(browse.page == 0)
-                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
-                )
-                .child(div().text_color(cx.theme().muted_foreground).child(range))
-                .child(
-                    Button::new("next-page")
-                        .small()
-                        .ghost()
-                        .icon(IconName::ChevronRight)
-                        .accessibility_label("Next page")
-                        // A full page probably means more; an exactly full last page shows an empty next one.
-                        .disabled(!finished || rows < Browse::PAGE_ROWS)
-                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
+                    h_flex()
+                        .child(
+                            Button::new("prev-page")
+                                .small()
+                                .ghost()
+                                .icon(IconName::ChevronLeft)
+                                .accessibility_label("Previous page")
+                                .disabled(browse.page == 0)
+                                .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
+                        )
+                        .child(div().text_color(cx.theme().muted_foreground).child(range))
+                        .child(
+                            Button::new("next-page")
+                                .small()
+                                .ghost()
+                                .icon(IconName::ChevronRight)
+                                .accessibility_label("Next page")
+                                // A full page probably means more; an exactly full last page shows an empty next one.
+                                .disabled(!finished || rows < Browse::PAGE_ROWS)
+                                .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
+                        ),
                 ),
         )
     }

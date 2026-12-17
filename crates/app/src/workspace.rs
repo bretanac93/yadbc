@@ -284,6 +284,14 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Back to the connections screen, unless a tab has unsaved edits: that tab shows instead.
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
+            Some(ix) => self.activate(ix, window, cx),
+            None => cx.emit(Back),
+        }
+    }
+
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
         // A tab with unsaved edits stays open and says why.
@@ -381,7 +389,7 @@ impl Render for Workspace {
                     .small()
                     .icon(IconName::ArrowLeft)
                     .label("Connections")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Back))),
+                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
             .child(div().text_color(cx.theme().muted_foreground).child(self.name.clone()))
             .child(div().flex_1().min_w_0().overflow_x_hidden().child(tab_bar))
