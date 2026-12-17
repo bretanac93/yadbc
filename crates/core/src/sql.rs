@@ -8,7 +8,7 @@ use std::ops::Range;
 pub fn statements(sql: &str) -> Vec<Range<usize>> {
     let b = sql.as_bytes();
     let mut out = vec![];
-    let (mut start, mut i) = (0, 0);
+    let mut start = 0;
     let mut push = |s: usize, e: usize| {
         let text = &sql[s..e];
         let lead = text.len() - text.trim_start().len();
@@ -17,26 +17,120 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
             out.push(s + lead..s + lead + body.len());
         }
     };
-    while i < b.len() {
-        match b[i] {
-            b';' => {
-                push(start, i);
-                start = i + 1;
-                i += 1;
-            }
-            q @ (b'\'' | b'"' | b'`') => i = skip_quoted(b, i + 1, q),
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                i = b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1)
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2)
-            }
-            b'$' => i = skip_dollar_quote(sql, i),
-            _ => i += 1,
+    scan(sql, |i| {
+        if b[i] == b';' {
+            push(start, i);
+            start = i + 1;
         }
-    }
+        i + 1
+    });
     push(start, b.len());
     out
+}
+
+/// Calls `code` with the index of each byte outside quotes, comments and dollar
+/// quotes; it returns where to continue.
+fn scan(sql: &str, mut code: impl FnMut(usize) -> usize) {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        i = match b[i] {
+            q @ (b'\'' | b'"' | b'`') => skip_quoted(b, i + 1, q),
+            b'-' if b.get(i + 1) == Some(&b'-') => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1),
+            b'/' if b.get(i + 1) == Some(&b'*') => sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2),
+            b'$' => skip_dollar_quote(sql, i),
+            _ => code(i),
+        };
+    }
+}
+
+/// `:name` parameters: byte range of each (colon included) and the name.
+/// `::type` casts and anything in strings or comments are not parameters.
+// ponytail: `arr[a:b]` slices with a name after the colon read as a parameter; rare enough.
+pub fn parameters(sql: &str) -> Vec<(Range<usize>, String)> {
+    let b = sql.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut out = vec![];
+    scan(sql, |i| {
+        if b[i] != b':' {
+            return i + 1;
+        }
+        if b.get(i + 1) == Some(&b':') {
+            return i + 2; // a cast
+        }
+        let starts = b.get(i + 1).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_' || c >= 0x80);
+        if !starts || (i > 0 && ident(b[i - 1])) {
+            return i + 1;
+        }
+        let end = b[i + 1..].iter().position(|&c| !ident(c)).map_or(b.len(), |n| i + 1 + n);
+        out.push((i..end, sql[i + 1..end].to_string()));
+        end
+    });
+    out
+}
+
+/// SQL with each `:name` replaced by its value's text, as typed (so `'text'` needs its quotes).
+pub struct Bound {
+    pub sql: String,
+    /// For each replacement: its range in `sql` and the `:name` range in the original.
+    spans: Vec<(Range<usize>, Range<usize>)>,
+}
+
+impl Bound {
+    /// Maps a byte offset in the bound SQL back to the original text;
+    /// inside a value, to its `:name`.
+    pub fn original_offset(&self, at: usize) -> usize {
+        let mut mapped = at;
+        for (bound, orig) in &self.spans {
+            if at < bound.start {
+                break;
+            }
+            if at < bound.end {
+                return orig.start;
+            }
+            mapped = at - bound.end + orig.end;
+        }
+        mapped
+    }
+}
+
+/// How a parameter value goes into SQL: as text, quoted, unless it's a number,
+/// `true`/`false`/`null`, already quoted, or an expression in parentheses.
+pub fn param_literal(value: &str) -> String {
+    let v = value.trim();
+    let keyword = ["true", "false", "null"].iter().any(|k| v.eq_ignore_ascii_case(k));
+    let number = v.parse::<f64>().is_ok_and(f64::is_finite) && !v.ends_with('.') && !v.starts_with('.');
+    let quoted = v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'');
+    let expression = v.starts_with('(') && v.ends_with(')');
+    if keyword || number || quoted || expression {
+        v.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "''"))
+    }
+}
+
+/// Fills in `:name` parameters from `value`; the names without a value are the error.
+pub fn bind(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<Bound, Vec<String>> {
+    let mut out = String::with_capacity(sql.len());
+    let (mut spans, mut missing, mut last) = (vec![], vec![], 0);
+    for (range, name) in parameters(sql) {
+        let Some(v) = value(&name) else {
+            if !missing.contains(&name) {
+                missing.push(name);
+            }
+            continue;
+        };
+        out.push_str(&sql[last..range.start]);
+        let start = out.len();
+        out.push_str(&param_literal(&v));
+        spans.push((start..out.len(), range.clone()));
+        last = range.end;
+    }
+    if !missing.is_empty() {
+        return Err(missing);
+    }
+    out.push_str(&sql[last..]);
+    Ok(Bound { sql: out, spans })
 }
 
 /// The statement the cursor at byte `offset` is in, or right after.
@@ -77,6 +171,54 @@ fn skip_dollar_quote(sql: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameters_skip_casts_strings_and_comments() {
+        let sql = "select :a::int, ':no', \"x:no\", x:y, $$ :no $$ -- :no\n/* :no */ from t where c = :cat_2 and d = :é";
+        let names: Vec<_> = parameters(sql).into_iter().map(|(r, n)| (sql[r].to_string(), n)).collect();
+        assert_eq!(names, [(":a".into(), "a".into()), (":cat_2".into(), "cat_2".into()), (":é".into(), "é".into())]);
+        assert!(parameters("select 1::text, now()::date, a[1:2]").is_empty());
+    }
+
+    #[test]
+    fn bind_fills_values_and_maps_offsets_back() {
+        let sql = "select * from m where c = :cat and n > :n and :cat <> ''";
+        let values = |name: &str| match name {
+            "cat" => Some("'magnets'".to_string()),
+            "n" => Some("10".to_string()),
+            _ => None,
+        };
+        let b = bind(sql, values).unwrap();
+        assert_eq!(b.sql, "select * from m where c = 'magnets' and n > 10 and 'magnets' <> ''");
+        // Before any value, in a value, and after values.
+        assert_eq!(b.original_offset(7), 7);
+        assert_eq!(b.original_offset(b.sql.find("magnets").unwrap()), sql.find(":cat").unwrap());
+        assert_eq!(b.original_offset(b.sql.find("and n").unwrap()), sql.find("and n").unwrap());
+        assert_eq!(b.original_offset(b.sql.find("<>").unwrap()), sql.find("<>").unwrap());
+        assert_eq!(bind("select :x, :y, :x", |_| None).err().unwrap(), ["x", "y"]);
+        assert_eq!(bind("select :c", |_| Some("magnets".into())).unwrap().sql, "select 'magnets'");
+    }
+
+    #[test]
+    fn parameter_values_are_text_unless_clearly_not() {
+        for (value, sql) in [
+            ("magnets", "'magnets'"),
+            ("it's", "'it''s'"),
+            (" 42 ", "42"),
+            ("-1.5e3", "-1.5e3"),
+            ("1.", "'1.'"),
+            ("inf", "'inf'"),
+            ("NULL", "NULL"),
+            ("true", "true"),
+            ("'already'", "'already'"),
+            ("(now() - interval '1 day')", "(now() - interval '1 day')"),
+            ("2024-01-01", "'2024-01-01'"),
+            ("", "''"),
+        ] {
+            assert_eq!(param_literal(value), sql, "{value:?}");
+        }
+        assert_eq!(bind("select 1", |_| None).unwrap().sql, "select 1");
+    }
 
     fn texts(sql: &str) -> Vec<&str> {
         statements(sql).into_iter().map(|r| &sql[r]).collect()

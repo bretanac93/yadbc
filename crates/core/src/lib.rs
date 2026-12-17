@@ -4,6 +4,7 @@
 pub mod connections;
 pub mod edit;
 pub mod history;
+pub mod params;
 pub mod schema;
 pub mod scripts;
 pub mod sql;

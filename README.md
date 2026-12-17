@@ -15,6 +15,8 @@ Double-clicking a table in the sidebar browses it 1,000 rows a page: a filter ba
 
 Each query tab is a scratch file, `~/.local/share/yadbc/scripts/<connection>/Script-N.sql`, written half a second after typing stops; there is nothing to save. Reconnecting reopens the scripts that had tabs. The sidebar's Scripts view lists them to open, rename or delete; closing a tab keeps its script unless it's empty.
 
+Query parameters: write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already in quotes, or an expression in parentheses (`(now() - interval '1 day')`). `::casts` and anything in strings or comments are left alone. History records the SQL with the values filled in.
+
 Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
 
 Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column.

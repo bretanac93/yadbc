@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use yadbc_core::scripts;
 
-use crate::query_view::{QueryView, TabEvent};
+use crate::query_view::{ParamStore, QueryView, TabEvent};
 use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
 use crate::schema_tree::{OpenTable, SchemaTree};
 
@@ -61,6 +61,7 @@ pub struct Workspace {
     recorder: Option<Recorder>,
     /// This connection's scratch files; `None` for a connection that isn't saved.
     scripts: Option<(PathBuf, Entity<ScriptsPanel>)>,
+    params: Entity<ParamStore>,
     side: Side,
     tabs: Vec<Entity<QueryView>>,
     active: usize,
@@ -99,6 +100,7 @@ impl Workspace {
                 this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
             }));
         }
+        let params = cx.new(|_| ParamStore::new(connection.as_deref().map(yadbc_core::params::path)));
         let scripts = connection.map(|c| {
             let dir = scripts::dir(&c);
             let panel = cx.new(|_| ScriptsPanel::new(dir.clone()));
@@ -112,6 +114,7 @@ impl Workspace {
             history,
             recorder,
             scripts,
+            params,
             side: Side::Schema,
             tabs: vec![],
             active: 0,
@@ -178,9 +181,9 @@ impl Workspace {
                 format!("Query {}", self.queries_opened)
             }
         };
-        let (sidebar, recorder) = (self.sidebar.clone(), self.recorder.clone());
+        let (sidebar, recorder, params) = (self.sidebar.clone(), self.recorder.clone(), self.params.clone());
         let tab = cx.new(|cx| {
-            let mut view = QueryView::new(session, sidebar, title.into(), recorder, window, cx);
+            let mut view = QueryView::new(session, sidebar, title.into(), recorder, params, window, cx);
             if let Some((_, text)) = &script {
                 view.set_sql(text.clone(), window, cx);
             }

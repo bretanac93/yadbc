@@ -16,7 +16,9 @@ use yadbc_core::connections::Session;
 use yadbc_core::edit::change_sql;
 use yadbc_core::history::{self, Entry};
 use yadbc_core::schema::{Browse, TableKind};
-use yadbc_core::sql::statement_at;
+use std::collections::BTreeMap;
+
+use yadbc_core::sql::{Bound, bind, parameters, statement_at};
 use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
@@ -145,6 +147,37 @@ impl TableDelegate for Grid {
     }
 }
 
+/// Values for `:name` parameters, shared by a connection's tabs and kept on disk.
+pub struct ParamStore {
+    /// `None` keeps them in memory only.
+    path: Option<PathBuf>,
+    values: BTreeMap<String, String>,
+}
+
+impl ParamStore {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let values = path.as_deref().map(yadbc_core::params::load).unwrap_or_default();
+        Self { path, values }
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        self.values.get(name).filter(|v| !v.trim().is_empty()).cloned()
+    }
+
+    fn set(&mut self, name: &str, value: String) {
+        if self.values.get(name) == Some(&value) {
+            return;
+        }
+        self.values.insert(name.to_string(), value);
+        // ponytail: rewrites the small file on each keystroke; debounce if it ever shows.
+        if let Some(path) = &self.path
+            && let Err(e) = yadbc_core::params::save(path, &self.values)
+        {
+            eprintln!("couldn't save parameter values: {e}");
+        }
+    }
+}
+
 pub enum TabEvent {
     /// A finished query went into the history.
     Recorded,
@@ -158,6 +191,14 @@ const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
 pub struct QueryView {
     session: Session,
     recorder: Option<Recorder>,
+    params: Entity<ParamStore>,
+    /// Inputs for the `:name` parameters of the last SQL run from the editor.
+    param_inputs: Vec<(String, Entity<InputState>)>,
+    _param_subscriptions: Vec<Subscription>,
+    /// How the running SQL was bound, to map error positions back.
+    bound: Option<Bound>,
+    /// Enter in a parameter input runs this again.
+    last_run: Run,
     /// The scratch file this tab's SQL is kept in, and what it holds now.
     script: Option<(PathBuf, String)>,
     _autosave: Option<Task<()>>,
@@ -215,6 +256,7 @@ impl QueryView {
         sidebar: Entity<SchemaTree>,
         name: SharedString,
         recorder: Option<Recorder>,
+        params: Entity<ParamStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -270,6 +312,11 @@ impl QueryView {
         Self {
             session,
             recorder,
+            params,
+            param_inputs: vec![],
+            _param_subscriptions: vec![],
+            bound: None,
+            last_run: Run::Editor { current: true },
             script: None,
             _autosave: None,
             ran: None,
@@ -376,6 +423,66 @@ impl QueryView {
         }
     }
 
+    /// Fills in `:name` parameters from the shared values, showing an input for each.
+    /// `None` when one has no value yet: its input gets the focus instead.
+    fn bind_parameters(&mut self, sql: String, browsing: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<String> {
+        self.bound = None;
+        if browsing {
+            self.param_inputs.clear();
+            return Some(sql);
+        }
+        let mut names: Vec<String> = vec![];
+        for (_, name) in parameters(&sql) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if !self.param_inputs.iter().map(|(n, _)| n).eq(names.iter()) {
+            self.make_param_inputs(names, window, cx);
+        }
+        if self.param_inputs.is_empty() {
+            return Some(sql);
+        }
+        let store = self.params.read(cx);
+        match bind(&sql, |name| store.get(name)) {
+            Ok(bound) => {
+                let sql = bound.sql.clone();
+                self.bound = Some(bound);
+                Some(sql)
+            }
+            Err(missing) => {
+                let list = missing.iter().map(|n| format!(":{n}")).collect::<Vec<_>>().join(", ");
+                self.notice = Some(Err(format!("Give {list} a value, then run again.")));
+                if let Some((_, input)) = self.param_inputs.iter().find(|(n, _)| *n == missing[0]) {
+                    input.update(cx, |i, cx| i.focus(window, cx));
+                }
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    fn make_param_inputs(&mut self, names: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self._param_subscriptions.clear();
+        self.param_inputs = names
+            .into_iter()
+            .map(|name| {
+                let value = self.params.read(cx).values.get(&name).cloned().unwrap_or_default();
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("text, 42, null, (expression)").default_value(value));
+                let key = name.clone();
+                self._param_subscriptions.push(cx.subscribe_in(&input, window, move |this, input, ev, window, cx| match ev {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        this.params.update(cx, |p, _| p.set(&key, value));
+                    }
+                    InputEvent::PressEnter { .. } => this.run(this.last_run, window, cx),
+                    _ => {}
+                }));
+                (name, input)
+            })
+            .collect();
+    }
+
     /// Writes the query that just ended to the history.
     fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
@@ -455,6 +562,12 @@ impl QueryView {
                 self.sql_start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
                 sql
             }
+        };
+        self.last_run = what;
+        self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
+        let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
+            Some(sql) => sql,
+            None => return,
         };
         self.ran = browse.is_none().then(|| sql.clone());
         self.browse = browse;
@@ -757,7 +870,8 @@ impl QueryView {
                     self.done = Some((self.started.elapsed(), 0));
                     self.record(None, Some(message.clone()), cx);
                     self.error = Some(message);
-                    self.error_at = at.map(|at| self.sql_start + at);
+                    let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
+                    self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {
                         self.mark_error(at, cx);
                     }
@@ -875,6 +989,30 @@ impl QueryView {
         )
     }
 
+    /// One input per `:name` parameter of the SQL last run from the editor.
+    fn render_params(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.param_inputs.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_x_3()
+                .gap_y_1()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(theme.border)
+                .children(self.param_inputs.iter().map(|(name, input)| {
+                    h_flex()
+                        .gap_1()
+                        .child(div().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(format!(":{name}")))
+                        .child(div().w(px(180.)).child(Input::new(input).small().aria_label(format!("Value of :{name}"))))
+                })),
+        )
+    }
+
     fn render_error(&self, message: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let place = self.error_at.map(|at| {
             let pos = self.editor.read(cx).text().offset_to_position(at);
@@ -988,6 +1126,7 @@ impl Render for QueryView {
                         v_flex()
                             .size_full()
                             .children(self.render_browse_bar(cx))
+                            .children(self.render_params(cx))
                             .child(match &self.error {
                                 Some(message) => self.render_error(message, cx).into_any_element(),
                                 None => div()
