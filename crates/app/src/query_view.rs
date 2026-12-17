@@ -1,0 +1,282 @@
+//! A connected session: SQL input, results grid, status bar.
+
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use yadbc_core::connections::Session;
+use yadbc_core::{Event, Query, ResultSet};
+
+/// Cells longer than this are cut for display; shaping huge text every frame
+/// is the easiest way to drop frames.
+const MAX_CELL_CHARS: usize = 200;
+
+struct Grid {
+    rs: ResultSet,
+    widths: Vec<Pixels>,
+}
+
+impl Grid {
+    /// Estimate widths from the first rows instead of measuring every cell.
+    fn fit_widths(&mut self) {
+        let sample = self.rs.rows().min(200);
+        self.widths = (0..self.rs.columns.len())
+            .map(|c| {
+                let longest = (0..sample)
+                    .map(|r| self.rs.get(r, c).map_or(4, |s| s.chars().take(60).count()))
+                    .chain([self.rs.columns[c].len() + 2])
+                    .max()
+                    .unwrap_or(8);
+                // ponytail: assumes ~8.5px per char; measure with the text system if it looks off.
+                px((longest as f32 * 8.5 + 24.).clamp(60., 420.))
+            })
+            .collect();
+    }
+}
+
+impl TableDelegate for Grid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.rs.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rs.rows()
+    }
+
+    fn column(&self, ix: usize, _: &App) -> Column {
+        let name = self.rs.columns[ix].clone();
+        let width = self.widths.get(ix).copied().unwrap_or(px(120.));
+        Column::new(SharedString::from(format!("{ix}")), name).width(width)
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        match self.rs.get(row, col) {
+            None => div().text_color(cx.theme().muted_foreground).child("NULL"),
+            Some(s) => {
+                let line = s.lines().next().unwrap_or("");
+                let text: String = line.chars().take(MAX_CELL_CHARS).collect();
+                div().child(text)
+            }
+        }
+    }
+}
+
+/// Asks the shell to go back to the connections screen.
+pub struct Back;
+
+pub struct QueryView {
+    session: Session,
+    name: SharedString,
+    editor: Entity<TextareaState>,
+    table: Entity<TableState<Grid>>,
+    query: Option<Query>,
+    started: Instant,
+    first_rows: Option<Duration>,
+    done: Option<Duration>,
+    error: Option<String>,
+    canceled: bool,
+    _reader: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<Back> for QueryView {}
+
+impl QueryView {
+    pub fn new(session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editor = cx.new(|cx| {
+            let state = TextareaState::new(window, cx).rows(6).placeholder("SQL. Ctrl+Enter runs it.");
+            match &sql {
+                Some(sql) => state.default_value(sql.clone()),
+                None => state,
+            }
+        });
+        let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { secondary: true, .. } = event {
+                this.run(window, cx);
+            }
+        });
+        let grid = Grid { rs: ResultSet::default(), widths: vec![] };
+        let table = cx.new(|cx| TableState::new(grid, window, cx));
+        let mut this = Self {
+            session,
+            name,
+            editor,
+            table,
+            query: None,
+            started: Instant::now(),
+            first_rows: None,
+            done: None,
+            error: None,
+            canceled: false,
+            _reader: None,
+            _subscriptions: vec![run_on_ctrl_enter],
+        };
+        if sql.is_some() {
+            this.run(window, cx);
+        }
+        this
+    }
+
+    fn running(&self) -> bool {
+        self.query.is_some() && self.done.is_none() && self.error.is_none() && !self.canceled
+    }
+
+    fn run(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let sql = self.editor.read(cx).value().trim().to_string();
+        if sql.is_empty() || self.running() {
+            return;
+        }
+        let query = self.session.query(sql);
+        let events = query.events.clone();
+        self.query = Some(query);
+        self.started = Instant::now();
+        (self.first_rows, self.done, self.error, self.canceled) = (None, None, None, false);
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().rs = ResultSet::default();
+            t.refresh(cx);
+        });
+        // Replacing the task drops the previous reader, if any.
+        self._reader = Some(cx.spawn(async move |this, cx| {
+            while let Ok(ev) = events.recv().await {
+                // Drain whatever else is queued so a burst becomes one update.
+                let mut batch = vec![ev];
+                while let Ok(ev) = events.try_recv() {
+                    batch.push(ev);
+                }
+                if this.update(cx, |this, cx| this.apply(batch, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn cancel(&mut self) {
+        if let Some(q) = &self.query {
+            q.cancel();
+        }
+    }
+
+    fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
+        for ev in batch {
+            match ev {
+                Event::Columns(cols) => self.table.update(cx, |t, cx| {
+                    let grid = t.delegate_mut();
+                    grid.rs = ResultSet::new(cols);
+                    grid.fit_widths(); // headers only for now; again once rows arrive
+                    t.refresh(cx);
+                }),
+                Event::Rows(chunk) => {
+                    let first = self.first_rows.is_none();
+                    self.first_rows.get_or_insert(self.started.elapsed());
+                    self.table.update(cx, |t, cx| {
+                        let grid = t.delegate_mut();
+                        grid.rs.append(chunk);
+                        if first {
+                            grid.fit_widths();
+                            t.refresh(cx);
+                        }
+                        cx.notify();
+                    });
+                }
+                Event::Done { elapsed, .. } => self.done = Some(elapsed),
+                Event::Error(e) => self.error = Some(e),
+                Event::Canceled => self.canceled = true,
+            }
+        }
+        cx.notify();
+    }
+
+    fn status(&self, cx: &App) -> String {
+        let rs = &self.table.read(cx).delegate().rs;
+        let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
+        match &self.error {
+            Some(e) => format!("Error: {e}"),
+            None if self.query.is_none() => "Ready".into(),
+            None if self.canceled => format!("Canceled · {} rows kept", rs.rows()),
+            None => format!(
+                "{} rows · first rows {} · total {} · cells {} MB · RSS {} MB",
+                rs.rows(),
+                ms(self.first_rows),
+                ms(self.done),
+                rs.heap_bytes() / 1_048_576,
+                rss_mb().map_or("?".into(), |m| m.to_string()),
+            ),
+        }
+    }
+}
+
+fn rss_mb() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages * 4096 / 1_048_576)
+}
+
+impl Render for QueryView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.running();
+        let toolbar = h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                Button::new("back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .label("Connections")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Back))),
+            )
+            .child(div().flex_1().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .map(|bar| {
+                if running {
+                    bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
+                } else {
+                    bar.child(
+                        Button::new("run")
+                            .primary()
+                            .small()
+                            .label("Run")
+                            .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
+                    )
+                }
+            });
+        let error = self.error.is_some();
+        // Frame-time overlay for performance checks: YADBC_FPS=1.
+        let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
+        v_flex()
+            .size_full()
+            .text_sm()
+            .child(toolbar)
+            .child(div().p_2().child(Textarea::new(&self.editor).aria_label("SQL").font_family("monospace")))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .font_family("monospace")
+                    .child(DataTable::new(&self.table).stripe(true).bordered(true)),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_color(if error { cx.theme().danger } else { cx.theme().muted_foreground })
+                    .child(self.status(cx)),
+            )
+            .children(fps)
+    }
+}

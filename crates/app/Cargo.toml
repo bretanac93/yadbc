@@ -8,3 +8,7 @@ yadbc-core = { path = "../core" }
 gpui-kit = "1"
 gpui-fps = "1"
 async-channel = "2"
+
+[features]
+# Lets scripts click and screenshot the running app (debug builds only).
+driver = ["gpui-kit/driver"]

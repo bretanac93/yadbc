@@ -1,12 +1,31 @@
 # yadbc
 
-A native SQL client (PostgreSQL, SQLite) in Rust with GPUI. The current code is the Phase 0 spike: a virtual grid fed by streamed query results.
+A native SQL client (PostgreSQL, SQLite) in Rust with GPUI.
 
 ```sh
-cargo run --release -- synth 1000000 30                    # generated data
+cargo run --release                                          # saved connections screen
+cargo run --release -- synth 1000000 30                      # benchmark: generated rows
 cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-- `crates/core`: drivers and chunked result storage (no UI). Test with `cargo test -p yadbc-core`. The Postgres tests run only when `YADBC_TEST_PG=postgres://...` is set, and the TLS test when `YADBC_TEST_PG_SELF_SIGNED=postgres://...?sslmode=require` points at a server with a self-signed certificate.
-- `crates/app`: the GPUI app (`gpui-kit`), with an FPS overlay for measuring.
+Set `YADBC_FPS=1` to show the frame-time overlay.
+
+Saved connections live in `~/.config/yadbc/connections.toml`; passwords live in the OS keyring (Secret Service on Linux), never in that file.
+
+Server certificates are always checked. A connection can instead trust a certificate file (a private CA, or the server's own self-signed certificate), or skip the check (insecure).
+
+## Layout
+
+- `crates/core`: drivers, chunked result storage, saved connections. No UI.
+- `crates/app`: the GPUI app (`gpui-kit`).
+
+## Tests
+
+`cargo test -p yadbc-core`. These environment variables turn on the database tests:
+
+- `YADBC_TEST_PG=postgres://...`: streaming, errors, cancel.
+- `YADBC_TEST_PG_SELF_SIGNED=postgres://...?sslmode=require`: a server with a self-signed certificate.
+- `YADBC_TEST_PG_CA=path/to/that/cert.pem`: tests trusting that certificate.
+
+The app has a `driver` feature (debug builds) that lets a script click through the real window; see gpui-kit's driver docs.

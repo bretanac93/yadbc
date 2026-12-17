@@ -1,6 +1,8 @@
 //! Query execution and result storage. No UI here, so the app, benches and a
 //! future MCP server can all share it.
 
+pub mod connections;
+
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
@@ -30,7 +32,7 @@ impl Chunk {
     }
 
     pub fn rows(&self) -> usize {
-        if self.cols == 0 { 0 } else { self.ends.len() / self.cols }
+        self.ends.len().checked_div(self.cols).unwrap_or(0)
     }
 
     pub fn push(&mut self, v: Option<&str>) {
@@ -110,6 +112,8 @@ pub enum Event {
     Rows(Chunk),
     Done { rows: u64, elapsed: Duration },
     Error(String),
+    /// Stopped by `Query::cancel`. Rows sent before it are kept.
+    Canceled,
 }
 
 /// One tokio runtime for all database I/O. GPUI runs its own executor, so
@@ -132,7 +136,7 @@ pub struct Query {
 
 enum Interrupt {
     None,
-    Pg(tokio_postgres::CancelToken),
+    Pg(tokio_postgres::CancelToken, Tls),
     Sqlite(rusqlite::InterruptHandle),
 }
 
@@ -147,10 +151,10 @@ impl Query {
         self.stop.store(true, Ordering::Relaxed);
         match &self.interrupt {
             Interrupt::None => {}
-            Interrupt::Pg(token) => {
-                let token = token.clone();
+            Interrupt::Pg(token, tls) => {
+                let (token, tls) = (token.clone(), tls.clone());
                 RT.spawn(async move {
-                    let _ = token.cancel_query(tls()).await;
+                    let _ = token.cancel_query(tls).await;
                 });
             }
             Interrupt::Sqlite(handle) => handle.interrupt(),
@@ -216,7 +220,7 @@ impl Sink {
     fn finish(mut self, result: Result<u64, String>) {
         self.flush();
         let ev = match result {
-            _ if self.stopped() => Event::Error("Query canceled".into()),
+            _ if self.stopped() => Event::Canceled,
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
             Err(e) => Event::Error(e),
         };
@@ -250,20 +254,119 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
     Query { events, stop, interrupt: Interrupt::None }
 }
 
-/// rustls with Mozilla's roots. Certificates are always verified, like libpq's
-/// `verify-full`.
-// ponytail: no way yet to trust a self-signed server or a private CA; add a
-// per-connection CA file / "skip verify" option with the connection dialog.
-fn tls() -> tokio_postgres_rustls::MakeRustlsConnect {
-    static CONFIG: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
-        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("rustls protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth()
+/// Which server certificates a TLS connection accepts.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trust {
+    /// Mozilla's root CAs, checked like libpq's `verify-full`.
+    #[default]
+    System,
+    /// Also trust the certificates in this PEM file: a private CA, or the
+    /// server's own self-signed certificate.
+    CaFile(String),
+    /// Encrypt but accept any certificate. Open to man-in-the-middle attacks.
+    Insecure,
+}
+
+type Tls = tokio_postgres_rustls::MakeRustlsConnect;
+
+fn tls(trust: &Trust) -> Result<Tls, String> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    static SYSTEM: LazyLock<Tls> = LazyLock::new(|| {
+        let config = config_builder().expect("rustls config").with_root_certificates(system_roots());
+        Tls::new(config.with_no_client_auth())
     });
-    tokio_postgres_rustls::MakeRustlsConnect::new(CONFIG.clone())
+    let verifier = match trust {
+        Trust::System => return Ok(SYSTEM.clone()),
+        Trust::Insecure => CertVerifier { webpki: None, pinned: vec![], provider: provider() },
+        Trust::CaFile(path) => {
+            let read_err = |e: rustls::pki_types::pem::Error| format!("CA file {path}: {e}");
+            let pinned = CertificateDer::pem_file_iter(path)
+                .map_err(read_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(read_err)?;
+            if pinned.is_empty() {
+                return Err(format!("CA file {path}: no certificates found"));
+            }
+            let mut roots = system_roots();
+            roots.add_parsable_certificates(pinned.iter().cloned());
+            let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider())
+                .build()
+                .map_err(|e| e.to_string())?;
+            CertVerifier { webpki: Some(webpki), pinned, provider: provider() }
+        }
+    };
+    let config = config_builder()?.dangerous().with_custom_certificate_verifier(Arc::new(verifier));
+    Ok(Tls::new(config.with_no_client_auth()))
+}
+
+fn provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+fn config_builder() -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
+    rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())
+}
+
+fn system_roots() -> rustls::RootCertStore {
+    rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
+}
+
+/// Verifier for `Trust::CaFile` and `Trust::Insecure`.
+///
+/// A server presenting one of the `pinned` certificates is accepted as is:
+/// that covers the common self-signed server cert, which is marked as a CA and
+/// so is refused as a server cert by normal chain checks even when trusted.
+/// Anything else goes through `webpki`; with no `webpki` (Insecure) every
+/// certificate is accepted. Handshake signatures are always checked.
+#[derive(Debug)]
+struct CertVerifier {
+    webpki: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    pinned: Vec<rustls::pki_types::CertificateDer<'static>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for CertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if self.pinned.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        match &self.webpki {
+            Some(v) => v.verify_server_cert(end_entity, intermediates, server_name, ocsp, now),
+            None => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 /// Server errors carry severity, message, detail and hint; the plain
@@ -272,33 +375,47 @@ fn pg_err(e: tokio_postgres::Error) -> String {
     if let Some(db) = e.as_db_error() {
         return db.to_string();
     }
-    match std::error::Error::source(&e) {
+    let msg = match std::error::Error::source(&e) {
         Some(src) => format!("{e}: {src}"),
         None => e.to_string(),
+    };
+    if msg.contains("invalid peer certificate") {
+        return format!(
+            "{msg}\nThe server's certificate isn't trusted. Under Server certificate, choose \
+             its certificate file, or turn off certificate checks."
+        );
     }
+    msg
 }
 
 /// An open Postgres connection. Cheap to clone; queries run one at a time.
 #[derive(Clone)]
 pub struct Pg {
     client: Arc<tokio_postgres::Client>,
+    tls: Tls,
 }
 
 impl Pg {
-    /// Connects with TLS when the server offers it (`sslmode=prefer`, the
-    /// default), or demands it with `sslmode=require`. Awaitable from any
-    /// executor.
-    pub async fn connect(url: String) -> Result<Pg, String> {
+    /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
+    /// default, or `require`). Awaitable from any executor.
+    pub async fn connect(config: tokio_postgres::Config, trust: &Trust) -> Result<Pg, String> {
+        let tls = tls(trust)?;
         let task = RT.spawn(async move {
-            let (client, conn) = tokio_postgres::connect(&url, tls()).await.map_err(pg_err)?;
+            let (client, conn) = config.connect(tls.clone()).await.map_err(pg_err)?;
             tokio::spawn(async move {
                 if let Err(e) = conn.await {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client) })
+            Ok(Pg { client: Arc::new(client), tls })
         });
         task.await.map_err(|e| e.to_string())?
+    }
+
+    /// Connects with a `postgres://` URL and the system's trusted CAs.
+    pub async fn connect_url(url: &str) -> Result<Pg, String> {
+        let config = url.parse().map_err(pg_err)?;
+        Self::connect(config, &Trust::System).await
     }
 
     /// Streams `sql` over the simple (text) protocol: cells arrive as text,
@@ -338,7 +455,7 @@ impl Pg {
             });
             sink.finish(result);
         });
-        Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token()) }
+        Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token(), self.tls.clone()) }
     }
 }
 
@@ -360,7 +477,7 @@ pub fn sqlite(path: String, sql: String) -> Query {
             let conn = conn?;
             let mut stmt = conn.prepare(&sql)?;
             let n = stmt.column_count();
-            if !sink.columns(stmt.column_names().into_iter().map(String::from).collect()) {
+            if !sink.columns(stmt.column_names().map(String::from).collect()) {
                 return Ok(0);
             }
             let mut rows = stmt.query([])?;
@@ -399,6 +516,7 @@ mod tests {
                 Event::Rows(chunk) => rs.append(chunk),
                 Event::Done { .. } => return Ok(rs),
                 Event::Error(e) => return Err(e),
+                Event::Canceled => return Err("canceled".into()),
             }
         }
         Err("channel closed without Done".into())
@@ -434,7 +552,7 @@ mod tests {
     #[test]
     fn synthetic_cancel() {
         let (err, took) = cancel_after(synthetic(100_000_000, 4), Duration::from_millis(50));
-        assert_eq!(err, "Query canceled");
+        assert_eq!(err, "canceled");
         assert!(took < Duration::from_millis(200), "{took:?}");
     }
 
@@ -459,14 +577,14 @@ mod tests {
         // Counts forever and yields no row until done: only interrupt() can stop it.
         let sql = "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c";
         let (err, took) = cancel_after(sqlite(":memory:".into(), sql.into()), Duration::from_millis(100));
-        assert_eq!(err, "Query canceled");
+        assert_eq!(err, "canceled");
         assert!(took < Duration::from_millis(200), "{took:?}");
     }
 
     /// Set YADBC_TEST_PG=postgres://... to run the Postgres tests.
     fn pg() -> Option<Pg> {
         let url = std::env::var("YADBC_TEST_PG").ok()?;
-        Some(RT.block_on(Pg::connect(url)).expect("connect"))
+        Some(RT.block_on(Pg::connect_url(&url)).expect("connect"))
     }
 
     #[test]
@@ -483,7 +601,7 @@ mod tests {
     #[test]
     fn pg_tls_rejects_untrusted_cert() {
         let Ok(url) = std::env::var("YADBC_TEST_PG_SELF_SIGNED") else { return };
-        let err = RT.block_on(Pg::connect(url)).err().expect("self-signed cert must be rejected");
+        let err = RT.block_on(Pg::connect_url(&url)).err().expect("self-signed cert must be rejected");
         assert!(err.to_lowercase().contains("certificate"), "{err}");
     }
 
@@ -491,7 +609,7 @@ mod tests {
     fn pg_cancel_stops_the_server() {
         let Some(pg) = pg() else { return };
         let (err, took) = cancel_after(pg.query("select pg_sleep(30)".into()), Duration::from_millis(200));
-        assert!(err.contains("Query canceled"), "{err}");
+        assert_eq!(err, "canceled");
         assert!(took < Duration::from_millis(500), "{took:?}");
         // The connection is still usable afterwards.
         assert_eq!(collect(&pg.query("select 1".into())).unwrap().get(0, 0), Some("1"));

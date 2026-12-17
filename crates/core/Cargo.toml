@@ -12,3 +12,7 @@ rustls = "0.23"
 webpki-roots = "1"
 futures-util = "0.3"
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+dirs = "7"
+keyring = "4"
