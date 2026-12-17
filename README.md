@@ -9,7 +9,7 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Ctrl+Space opens autocomplete, which also pops up as you type. It offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
+In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Ctrl+Space opens autocomplete, which also pops up as you type. It offers keywords and the loaded tables and columns, the statement's own tables first. `alias.` lists that table's columns (aliases, `schema.table` and `with` names are read with a tree-sitter SQL parse of the statement).
 
 Double-clicking a table in the sidebar browses it 1,000 rows a page: a filter bar takes a WHERE condition, header clicks sort on the server, and the generated SQL shows in the editor. Each query or table opens in its own tab, with its own connection, so a slow query in one tab doesn't hold up the others (Ctrl+T new tab, Ctrl+W close, Ctrl+Tab / Ctrl+Shift+Tab to switch). Opening a table that's already in a tab switches to it.
 
@@ -42,7 +42,8 @@ Server certificates are always checked. A connection can instead trust a certifi
 ## Layout
 
 - `crates/core`: drivers, chunked result storage, saved connections. No UI.
-- `crates/app`: the GPUI app (`gpui-kit`).
+- `crates/sql`: SQL text understanding: statements, `:name` parameters, autocomplete (tree-sitter for the tables a statement uses). No UI, so the MCP server can use it.
+- `crates/app`: the GPUI app (`gpui-kit`). `query_view/` holds a tab: grid, parameters, editing, rendering.
 
 ## Tests
 

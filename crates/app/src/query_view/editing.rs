@@ -1,0 +1,139 @@
+//! Editing a browsed table: staged cell changes, new and deleted rows, saving.
+
+use super::*;
+
+impl QueryView {
+    /// The primary key of a plain table, from the sidebar's schema; `None` if it has none.
+    pub(super) fn primary_key(&self, schema: &str, table: &str, cx: &App) -> Option<Vec<String>> {
+        let schemas = self.sidebar.read(cx).schemas.as_ref()?.as_ref().ok()?;
+        let t = schemas.iter().find(|s| s.name == schema)?.tables.iter().find(|t| t.name == table)?;
+        let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+        (t.kind == TableKind::Table && !pk.is_empty()).then_some(pk)
+    }
+
+    pub(super) fn has_changes(&self, cx: &App) -> bool {
+        !self.table.read(cx).delegate().changes.is_empty()
+    }
+
+    /// True, with a note in the status bar, when staged edits would be lost.
+    pub fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.has_changes(cx);
+        if unsaved {
+            self.notice = Some(Err("Save or discard your changes first.".into()));
+            cx.notify();
+        }
+        unsaved
+    }
+
+    pub(super) fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pk.is_none() || self.running() {
+            return;
+        }
+        let grid = self.table.read(cx).delegate();
+        if grid.changes.deleted.contains(&row) {
+            return;
+        }
+        let value = grid.value(row, col).flatten().unwrap_or("").to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        // Typing replaces the value, as in a spreadsheet.
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all_from_edit_menu(window, cx);
+        });
+        // Enter or clicking away keeps the edit; Esc (in the key handler) drops it.
+        self._edit = Some(cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.finish_edit(true, window, cx);
+            }
+        }));
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().editing = Some((row, col, input));
+            cx.notify();
+        });
+    }
+
+    pub(super) fn finish_edit(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self._edit = None;
+        let table = self.table.clone();
+        table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let Some((row, col, input)) = grid.editing.take() else { return };
+            let value = input.read(cx).value().to_string();
+            // Leaving a NULL cell empty keeps it NULL; "Set NULL" is the way to clear a value.
+            let unchanged = grid.value(row, col).map(|v| v.unwrap_or("")) == Some(value.as_str());
+            if keep && !unchanged {
+                grid.changes.set(&grid.rs, row, col, Some(value));
+            }
+            cx.notify();
+        });
+        self.table.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Applies `f` to the staged changes with the selected row, if any.
+    pub(super) fn change_selected(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Grid, usize, Option<usize>)) {
+        self.table.update(cx, |t, cx| {
+            let selection = t.selection();
+            let col = match selection {
+                TableSelection::Cell(_, c) => Some(c),
+                _ => None,
+            };
+            if let Some(row) = Grid::selected_row(selection) {
+                f(t.delegate_mut(), row, col);
+                t.refresh(cx);
+            }
+        });
+        cx.notify();
+    }
+
+    pub(super) fn add_row(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let cols = grid.rs.columns.len();
+            grid.changes.add_row(cols);
+            let last = grid.rs.rows() + grid.changes.added.len() - 1;
+            t.refresh(cx);
+            t.set_selection(TableSelection::Row(last), cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(browse), Some(pk)) = (self.browse.clone(), self.pk.clone()) else { return };
+        let grid = self.table.read(cx).delegate();
+        let statements = match grid.changes.to_changes(&grid.rs, &pk) {
+            Ok(changes) => changes.iter().map(|c| change_sql(&self.session, &browse.schema, &browse.table, c)).collect::<Vec<_>>(),
+            Err(e) => return self.notice = Some(Err(e)),
+        };
+        let count = grid.changes.count();
+        let session = self.session.clone();
+        self.notice = Some(Ok("Saving…".into()));
+        self._saving = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = session.apply(statements).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
+                    this.run(Run::Browse, window, cx);
+                    this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
+                }
+                // Nothing was applied; the edits stay staged to fix or discard.
+                Err(e) => {
+                    this.notice = Some(Err(format!("Nothing saved: {e}")));
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    pub(super) fn discard(&mut self, cx: &mut Context<Self>) {
+        self._edit = None;
+        self.table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            (grid.changes, grid.editing) = (Changes::default(), None);
+            t.refresh(cx);
+        });
+        self.notice = None;
+        cx.notify();
+    }
+}

@@ -10200,6 +10200,7 @@ dependencies = [
  "gpui-kit",
  "lsp-types",
  "yadbc-core",
+ "yadbc-sql",
 ]
 
 [[package]]
@@ -10219,6 +10220,15 @@ dependencies = [
  "tokio-postgres-rustls",
  "toml 1.2.3+spec-1.1.0",
  "webpki-roots",
+]
+
+[[package]]
+name = "yadbc-sql"
+version = "0.1.0"
+dependencies = [
+ "tree-sitter",
+ "tree-sitter-sequel",
+ "yadbc-core",
 ]
 
 [[package]]

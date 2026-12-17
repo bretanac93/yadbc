@@ -10,7 +10,6 @@ pub mod params;
 pub mod schema;
 pub mod scripts;
 pub mod settings;
-pub mod sql;
 pub mod ssh;
 
 use std::fmt::Write as _;

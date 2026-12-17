@@ -1,0 +1,117 @@
+//! The results grid: what the table shows per cell.
+
+use super::*;
+
+/// Cells longer than this are cut for display; shaping huge text every frame
+/// is the easiest way to drop frames.
+const MAX_CELL_CHARS: usize = 200;
+
+pub(super) struct Grid {
+    /// Shared with an export in progress, so it needn't copy the rows.
+    pub(super) rs: Arc<ResultSet>,
+    pub(super) widths: Vec<Pixels>,
+    /// Header clicks sort on the server; only while browsing a table.
+    pub(super) sortable: bool,
+    /// Sorted column name, and whether descending.
+    pub(super) sort: Option<(String, bool)>,
+    pub(super) on_sort: Option<OnSort>,
+    /// Edits waiting for Save; only while browsing a table with a primary key.
+    pub(super) changes: Changes,
+    /// The cell being edited in place, and its input.
+    pub(super) editing: Option<(usize, usize, Entity<InputState>)>,
+}
+
+impl Grid {
+    /// What a cell shows, staged edits included. `None` means "default" (a new row's untouched cell).
+    pub(super) fn value(&self, row: usize, col: usize) -> Option<Option<&str>> {
+        self.changes.value(&self.rs, row, col)
+    }
+
+    /// A row index from the selection, whether a row or a cell is selected.
+    pub(super) fn selected_row(selection: TableSelection) -> Option<usize> {
+        match selection {
+            TableSelection::Row(r) | TableSelection::Cell(r, _) => Some(r),
+            _ => None,
+        }
+    }
+    /// Estimate widths from the first rows instead of measuring every cell.
+    pub(super) fn fit_widths(&mut self) {
+        let sample = self.rs.rows().min(200);
+        self.widths = (0..self.rs.columns.len())
+            .map(|c| {
+                let longest = (0..sample)
+                    .map(|r| self.rs.get(r, c).map_or(4, |s| s.chars().take(60).count()))
+                    .chain([self.rs.columns[c].len() + 2])
+                    .max()
+                    .unwrap_or(8);
+                // ponytail: assumes ~8.5px per char; measure with the text system if it looks off.
+                px((longest as f32 * 8.5 + 24.).clamp(60., 420.))
+            })
+            .collect();
+    }
+}
+
+impl TableDelegate for Grid {
+    fn columns_count(&self, _: &App) -> usize {
+        self.rs.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rs.rows() + self.changes.added.len()
+    }
+
+    fn column(&self, ix: usize, _: &App) -> Column {
+        let name = self.rs.columns[ix].clone();
+        let width = self.widths.get(ix).copied().unwrap_or(px(120.));
+        let sort = match &self.sort {
+            Some((col, desc)) if *col == name => if *desc { ColumnSort::Descending } else { ColumnSort::Ascending },
+            _ => ColumnSort::Default,
+        };
+        let column = Column::new(SharedString::from(format!("{ix}")), name).width(width);
+        if self.sortable { column.sort(sort) } else { column }
+    }
+
+    fn perform_sort(&mut self, col: usize, sort: ColumnSort, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let (Some(on_sort), Some(name)) = (self.on_sort.clone(), self.rs.columns.get(col).cloned()) else { return };
+        // The view re-queries, which updates this table: not while it's mid-update.
+        window.defer(cx, move |window, cx| on_sort(name, sort, window, cx));
+    }
+
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        Some(match self.value(row, col) {
+            None => "DEFAULT".into(),
+            Some(None) => "NULL".into(),
+            Some(Some(s)) => s.chars().take(MAX_CELL_CHARS).collect::<String>().into(),
+        })
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        if let Some((_, _, input)) = self.editing.as_ref().filter(|(r, c, _)| (*r, *c) == (row, col)) {
+            return div().child(Input::new(input).xsmall().aria_label("Cell value"));
+        }
+        let theme = cx.theme();
+        let new_row = row >= self.rs.rows();
+        let edited = new_row || self.changes.edits.contains_key(&(row, col));
+        let cell = match self.value(row, col) {
+            None => div().text_color(theme.muted_foreground).child("DEFAULT"),
+            Some(None) => div().text_color(theme.muted_foreground).child("NULL"),
+            Some(Some(s)) => {
+                let line = s.lines().next().unwrap_or("");
+                div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
+            }
+        };
+        if self.changes.deleted.contains(&row) {
+            cell.w_full().line_through().text_color(theme.danger)
+        } else if edited {
+            cell.w_full().bg(if new_row { theme.success } else { theme.warning }.opacity(0.18))
+        } else {
+            cell
+        }
+    }
+}

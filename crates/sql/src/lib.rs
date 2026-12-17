@@ -1,4 +1,7 @@
-//! Small SQL text helpers that don't need a parser.
+//! SQL text understanding: statements, `:name` parameters, and (in `complete`)
+//! what fits at the cursor. No UI types, so the MCP server can use it too.
+
+pub mod complete;
 
 use std::ops::Range;
 

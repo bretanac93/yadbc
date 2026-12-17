@@ -1,0 +1,211 @@
+//! Drawing the query view.
+
+use super::*;
+
+impl Render for QueryView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.running();
+        let toolbar = h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(div().flex_1())
+            .map(|bar| {
+                if running {
+                    bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
+                } else {
+                    bar.child(
+                        Button::new("run")
+                            .primary()
+                            .small()
+                            .label("Run")
+                            .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
+                    )
+                }
+            });
+        let error = self.error.is_some();
+        // Frame-time overlay for performance checks: YADBC_FPS=1.
+        let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
+        v_flex()
+            .size_full()
+            .text_sm()
+            // Esc cancels a running query; otherwise the editor gets it.
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                if this.table.read(cx).delegate().editing.is_some() {
+                    this.finish_edit(false, window, cx);
+                    cx.stop_propagation();
+                } else if this.running() {
+                    this.cancel();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(toolbar)
+            .child(
+                v_resizable("editor-results")
+                    .child(
+                        resizable_panel()
+                            .size(px(200.))
+                            .size_range(px(60.)..px(2000.))
+                            .child(Editor::new(&self.editor).aria_label("SQL").size_full()),
+                    )
+                    .child(
+                        v_flex()
+                            .size_full()
+                            .children(self.render_browse_bar(cx))
+                            .children(self.render_params(cx))
+                            .child(match &self.error {
+                                Some(message) => self.render_error(message, cx).into_any_element(),
+                                None => div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+                                    .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                                    .into_any_element(),
+                            })
+                            .into_any_element(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .text_color(if error || matches!(self.notice, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
+                    .child(div().flex_1().child(self.status(cx)))
+                    .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
+                        bar.child(
+                            Button::new("export-csv")
+                                .xsmall()
+                                .ghost()
+                                .label("Export CSV")
+                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
+                        )
+                    })
+                    .when(self.paused, |bar| {
+                        bar.child(
+                            Button::new("load-more")
+                                .xsmall()
+                                .label(format!("Load {} more", fmt_count(ROW_CAP)))
+                                .on_click(cx.listener(|this, _, window, cx| this.load_more(false, window, cx))),
+                        )
+                        .child(
+                            Button::new("load-all")
+                                .xsmall()
+                                .ghost()
+                                .label("Load all")
+                                .on_click(cx.listener(|this, _, window, cx| this.load_more(true, window, cx))),
+                        )
+                    }),
+            )
+            .children(fps)
+    }
+}
+
+impl QueryView {
+    /// Filter and page controls while browsing a table.
+    pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let browse = self.browse.as_ref()?;
+        let rows = self.table.read(cx).delegate().rs.rows();
+        let first = browse.page * Browse::PAGE_ROWS;
+        let finished = self.done.is_some() && self.error.is_none();
+        let range = if rows == 0 { "No rows".to_string() } else {
+            format!("Rows {}–{}", fmt_count(first + 1), fmt_count(first + rows))
+        };
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .map(|bar| match &self.pk {
+                    None if finished => bar.child(
+                        div().text_color(cx.theme().muted_foreground).child("Read-only: no primary key"),
+                    ),
+                    None => bar,
+                    Some(_) => {
+                        let changes = self.table.read(cx).delegate().changes.count();
+                        bar.child(Button::new("add-row").small().ghost().label("Add row").on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
+                            .child(Button::new("delete-row").small().ghost().label("Delete row").on_click(cx.listener(|this, _, _, cx| {
+                                this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
+                            })))
+                            .child(Button::new("set-null").small().ghost().label("Set NULL").on_click(cx.listener(|this, _, _, cx| {
+                                this.change_selected(cx, |g, row, col| {
+                                    if let Some(col) = col.filter(|_| !g.changes.deleted.contains(&row)) {
+                                        g.changes.set(&g.rs, row, col, None);
+                                    }
+                                })
+                            })))
+                            .when(changes > 0, |bar| {
+                                bar.child(Button::new("discard").small().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
+                                    .child(
+                                        Button::new("save")
+                                            .small()
+                                            .primary()
+                                            .label(format!("Save {changes} {}", if changes == 1 { "row" } else { "rows" }))
+                                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                                    )
+                            })
+                    }
+                })
+                .child(
+                    Button::new("prev-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .accessibility_label("Previous page")
+                        .disabled(browse.page == 0)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
+                )
+                .child(div().text_color(cx.theme().muted_foreground).child(range))
+                .child(
+                    Button::new("next-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronRight)
+                        .accessibility_label("Next page")
+                        // A full page probably means more; an exactly full last page shows an empty next one.
+                        .disabled(!finished || rows < Browse::PAGE_ROWS)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
+                ),
+        )
+    }
+
+    pub(super) fn render_error(&self, message: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let place = self.error_at.map(|at| {
+            let pos = self.editor.read(cx).text().offset_to_position(at);
+            format!("Line {}, column {}", pos.line + 1, pos.character + 1)
+        });
+        let mut lines = message.lines();
+        v_flex()
+            .id("error")
+            .size_full()
+            .overflow_y_scroll()
+            .gap_2()
+            .p_3()
+            .child(div().text_color(cx.theme().danger).child(lines.next().unwrap_or("").to_string()))
+            .children(lines.map(|l| div().child(l.to_string())))
+            .children(place.map(|place| {
+                h_flex()
+                    .gap_2()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(place)
+                    .child(
+                        Button::new("go-to-error")
+                            .xsmall()
+                            .label("Go to error")
+                            .on_click(cx.listener(|this, _, window, cx| this.go_to_error(window, cx))),
+                    )
+            }))
+    }
+}
