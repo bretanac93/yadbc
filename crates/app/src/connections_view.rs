@@ -288,6 +288,8 @@ impl ConnectionsView {
                 this.busy = false;
                 match result {
                     Ok(session) if then_connect => {
+                        // A connection that worked is worth keeping, password included.
+                        this.save(cx);
                         this.status = None;
                         cx.emit(Connected { session, name: conn.name.into() });
                     }
@@ -376,8 +378,9 @@ impl Render for ConnectionsView {
                 .child(Field::new().label("Server certificate").child(Select::new(&self.trust).accessibility_label("Server certificate")))
                 .when(trust_file, |form| form.child(Field::new().label("Certificate file").child(Input::new(&self.ca_file).aria_label("Certificate file"))))
         };
-        let form = form.footer(
-            h_flex()
+        // Pinned below the scrolling form, so Connect is reachable in a short window.
+        let buttons = h_flex()
+                .max_w(px(560.))
                 .gap_2()
                 .when(self.selected.is_some(), |row| {
                     row.child(
@@ -397,8 +400,7 @@ impl Render for ConnectionsView {
                         .label("Connect")
                         .disabled(busy)
                         .on_click(cx.listener(|this, _, _, cx| this.open(true, cx))),
-                ),
-        );
+                );
         let status = self.status.clone().map(|status| {
             let (color, text) = match status {
                 Ok(text) => (cx.theme().muted_foreground, text),
@@ -413,23 +415,29 @@ impl Render for ConnectionsView {
             .child(self.render_list(cx))
             .child(
                 v_flex()
-                    .id("connection-form")
                     .flex_1()
                     .h_full()
-                    .overflow_y_scroll()
-                    .p_6()
-                    .gap_4()
-                    .child(div().max_w(px(560.)).child(form))
-                    .when(insecure && !sqlite, |col| {
-                        col.child(
-                            div()
-                                .max_w(px(560.))
-                                .text_sm()
-                                .text_color(cx.theme().warning)
-                                .child("The connection is encrypted, but anyone on the network path could pose as the server."),
-                        )
-                    })
-                    .children(status.map(|s| div().max_w(px(560.)).child(s))),
+                    .child(
+                        v_flex()
+                            .id("connection-form")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_6()
+                            .gap_4()
+                            .child(div().max_w(px(560.)).child(form))
+                            .when(insecure && !sqlite, |col| {
+                                col.child(
+                                    div()
+                                        .max_w(px(560.))
+                                        .text_sm()
+                                        .text_color(cx.theme().warning)
+                                        .child("The connection is encrypted, but anyone on the network path could pose as the server."),
+                                )
+                            })
+                            .children(status.map(|s| div().max_w(px(560.)).child(s))),
+                    )
+                    .child(div().px_6().py_3().border_t_1().border_color(cx.theme().border).child(buttons)),
             )
     }
 }
