@@ -9280,6 +9280,7 @@ name = "yadbc"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "dirs 7.0.0",
  "gpui-fps",
  "gpui-kit",
  "lsp-types",

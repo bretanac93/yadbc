@@ -2,6 +2,7 @@
 //! future MCP server can all share it.
 
 pub mod connections;
+pub mod csv;
 pub mod edit;
 pub mod history;
 pub mod params;
@@ -25,7 +26,7 @@ const FLUSH_EVERY: Duration = Duration::from_millis(30);
 /// A block of rows. All cell text lives in one `String`; `ends[i]` is where
 /// cell `i` (row-major) ends, with the top bit marking NULL. No per-cell heap
 /// allocation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Chunk {
     cols: usize,
     text: String,
@@ -78,7 +79,7 @@ impl Chunk {
 }
 
 /// A query result, filled chunk by chunk while the query streams.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
     chunks: Vec<Chunk>,

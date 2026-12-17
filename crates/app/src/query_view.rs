@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -39,7 +40,8 @@ actions!(yadbc, [CopySelection]);
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
 struct Grid {
-    rs: ResultSet,
+    /// Shared with an export in progress, so it needn't copy the rows.
+    rs: Arc<ResultSet>,
     widths: Vec<Pixels>,
     /// Header clicks sort on the server; only while browsing a table.
     sortable: bool,
@@ -202,6 +204,7 @@ pub struct QueryView {
     /// The scratch file this tab's SQL is kept in, and what it holds now.
     script: Option<(PathBuf, String)>,
     _autosave: Option<Task<()>>,
+    _export: Option<Task<()>>,
     /// The editor SQL being run, to record once it ends; browsing isn't recorded.
     ran: Option<String>,
     name: SharedString,
@@ -295,7 +298,7 @@ impl QueryView {
             let _ = weak.update(cx, |this, cx| this.sort_by(col, sort, window, cx));
         });
         let grid = Grid {
-            rs: ResultSet::default(),
+            rs: Arc::default(),
             widths: vec![],
             sortable: false,
             sort: None,
@@ -319,6 +322,7 @@ impl QueryView {
             last_run: Run::Editor { current: true },
             script: None,
             _autosave: None,
+            _export: None,
             ran: None,
             name,
             editor,
@@ -583,7 +587,7 @@ impl QueryView {
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            (grid.rs, grid.sortable, grid.sort) = (ResultSet::default(), sortable, sort);
+            (grid.rs, grid.sortable, grid.sort) = (Arc::default(), sortable, sort);
             (grid.changes, grid.editing) = (Changes::default(), None);
             t.refresh(cx);
         });
@@ -621,6 +625,51 @@ impl QueryView {
             });
         }));
         cx.notify();
+    }
+
+    /// Writes the rows in the grid to a CSV file the user picks.
+    fn export_csv(&mut self, cx: &mut Context<Self>) {
+        let rs = self.table.read(cx).delegate().rs.clone();
+        if rs.columns.is_empty() {
+            return;
+        }
+        let partial = self.paused || self.canceled;
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+        let name: String = self.name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
+        let chosen = cx.prompt_for_new_path(&dir, Some(&format!("{name}.csv")));
+        self._export = Some(cx.spawn(async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(path))) => path,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(Err(format!("Couldn't open the save dialog: {e}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+                _ => return, // canceled
+            };
+            let rows = rs.rows();
+            let written = cx
+                .background_executor()
+                .spawn({
+                    let path = path.clone();
+                    async move { std::fs::File::create(&path).and_then(|f| yadbc_core::csv::write(&rs, f)) }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.notice = Some(match written {
+                    Ok(()) if partial => Ok(format!(
+                        "Exported the {} rows loaded to {} (Load all first for the rest).",
+                        fmt_count(rows),
+                        path.display()
+                    )),
+                    Ok(()) => Ok(format!("Exported {} rows to {}.", fmt_count(rows), path.display())),
+                    Err(e) => Err(format!("Couldn't write {}: {e}", path.display())),
+                });
+                cx.notify();
+            });
+        }));
     }
 
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,7 +889,7 @@ impl QueryView {
             match ev {
                 Event::Columns(cols) => self.table.update(cx, |t, cx| {
                     let grid = t.delegate_mut();
-                    grid.rs = ResultSet::new(cols);
+                    grid.rs = Arc::new(ResultSet::new(cols));
                     grid.fit_widths(); // headers only for now; again once rows arrive
                     t.refresh(cx);
                 }),
@@ -849,7 +898,8 @@ impl QueryView {
                     self.first_rows.get_or_insert(self.started.elapsed());
                     self.table.update(cx, |t, cx| {
                         let grid = t.delegate_mut();
-                        grid.rs.append(chunk);
+                        // Copies only if an export is still reading the rows.
+                        Arc::make_mut(&mut grid.rs).append(chunk);
                         if first {
                             grid.fit_widths();
                             t.refresh(cx);
@@ -1149,6 +1199,15 @@ impl Render for QueryView {
                     .border_color(cx.theme().border)
                     .text_color(if error || matches!(self.notice, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
                     .child(div().flex_1().child(self.status(cx)))
+                    .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
+                        bar.child(
+                            Button::new("export-csv")
+                                .xsmall()
+                                .ghost()
+                                .label("Export CSV")
+                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
+                        )
+                    })
                     .when(self.paused, |bar| {
                         bar.child(
                             Button::new("load-more")

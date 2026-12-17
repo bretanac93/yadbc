@@ -17,6 +17,8 @@ Each query tab is a scratch file, `~/.local/share/yadbc/scripts/<connection>/Scr
 
 Query parameters: write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already in quotes, or an expression in parentheses (`(now() - interval '1 day')`). `::casts` and anything in strings or comments are left alone. History records the SQL with the values filled in.
 
+Export CSV (below the grid) writes the rows in the grid to a file you pick: a header row, RFC 4180 quoting, NULL as an empty field and an empty string as `""`. It writes in the background and never reruns the query; for a paused result, Load all first to get every row.
+
 Every statement run from the editor is kept in a per-connection history (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection): the sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
 
 Tables with a primary key can be edited while browsing: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard. Ctrl+C in the grid copies the selected cell, row (tab-separated) or column.
