@@ -9,7 +9,7 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Autocomplete offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
+In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything, Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Autocomplete offers keywords and the loaded tables and columns (`alias.` lists that table's columns).
 
 Set `YADBC_FPS=1` to show the frame-time overlay.
 

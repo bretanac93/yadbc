@@ -115,7 +115,8 @@ pub enum Event {
     /// `rows`: rows returned, or for a statement with no result columns
     /// (INSERT, UPDATE, DDL…) the rows it affected.
     Done { rows: u64, elapsed: Duration },
-    Error(String),
+    /// `at`: byte offset in the SQL the error points at, when the database says.
+    Error { message: String, at: Option<usize> },
     /// Stopped by `Query::cancel`. Rows sent before it are kept.
     Canceled,
 }
@@ -221,12 +222,12 @@ impl Sink {
         self.tx.send_blocking(Event::Rows(full)).is_ok()
     }
 
-    fn finish(mut self, result: Result<u64, String>) {
+    fn finish(mut self, result: Result<u64, String>, at: Option<usize>) {
         self.flush();
         let ev = match result {
             _ if self.stopped() => Event::Canceled,
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
-            Err(e) => Event::Error(e),
+            Err(message) => Event::Error { message, at },
         };
         let _ = self.tx.send_blocking(ev);
     }
@@ -237,7 +238,7 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, stop) = Sink::new();
     thread::spawn(move || {
         if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
-            return sink.finish(Ok(0));
+            return sink.finish(Ok(0), None);
         }
         for r in 0..rows {
             for c in 0..cols {
@@ -250,10 +251,10 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
                 }
             }
             if !sink.row_done() {
-                return sink.finish(Ok(r as u64 + 1));
+                return sink.finish(Ok(r as u64 + 1), None);
             }
         }
-        sink.finish(Ok(rows as u64));
+        sink.finish(Ok(rows as u64), None);
     });
     Query { events, stop, interrupt: Interrupt::None }
 }
@@ -375,6 +376,14 @@ impl rustls::client::danger::ServerCertVerifier for CertVerifier {
 
 /// Server errors carry severity, message, detail and hint; the plain
 /// `Display` of `tokio_postgres::Error` says only "db error".
+/// Postgres reports a 1-based character position; turn it into a byte offset.
+fn pg_position(e: &tokio_postgres::Error, sql: &str) -> Option<usize> {
+    use tokio_postgres::error::ErrorPosition;
+    let Some(ErrorPosition::Original(n)) = e.as_db_error()?.position() else { return None };
+    let n = (*n as usize).checked_sub(1)?;
+    sql.char_indices().map(|(i, _)| i).chain([sql.len()]).nth(n)
+}
+
 fn pg_err(e: tokio_postgres::Error) -> String {
     if let Some(db) = e.as_db_error() {
         return db.to_string();
@@ -433,11 +442,11 @@ impl Pg {
             let result = RT.block_on(async {
                 use futures_util::StreamExt;
                 use tokio_postgres::SimpleQueryMessage::*;
-                let stream = client.simple_query_raw(&sql).await.map_err(pg_err)?;
+                let stream = client.simple_query_raw(&sql).await?;
                 futures_util::pin_mut!(stream);
                 let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
                 while let Some(msg) = stream.next().await {
-                    match msg.map_err(pg_err)? {
+                    match msg? {
                         CommandComplete(n) => affected = n,
                         RowDescription(cols) => {
                             has_columns = true;
@@ -457,9 +466,10 @@ impl Pg {
                         _ => {}
                     }
                 }
-                Ok(if has_columns { rows } else { affected })
+                Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
             });
-            sink.finish(result);
+            let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
+            sink.finish(result.map_err(pg_err), at);
         });
         Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token(), self.tls.clone()) }
     }
@@ -505,7 +515,11 @@ pub fn sqlite(path: String, sql: String) -> Query {
             }
             Ok(if n == 0 { conn.changes() } else { count })
         })();
-        sink.finish(result.map_err(|e| e.to_string()));
+        let at = match &result {
+            Err(rusqlite::Error::SqlInputError { offset, .. }) => usize::try_from(*offset).ok(),
+            _ => None,
+        };
+        sink.finish(result.map_err(|e| e.to_string()), at);
     });
     Query { events, stop, interrupt }
 }
@@ -521,7 +535,7 @@ mod tests {
                 Event::Columns(c) => rs = ResultSet::new(c),
                 Event::Rows(chunk) => rs.append(chunk),
                 Event::Done { .. } => return Ok(rs),
-                Event::Error(e) => return Err(e),
+                Event::Error { message, .. } => return Err(message),
                 Event::Canceled => return Err("canceled".into()),
             }
         }
@@ -542,7 +556,7 @@ mod tests {
         while let Ok(ev) = q.events.recv_blocking() {
             match ev {
                 Event::Done { rows, .. } => return rows,
-                Event::Error(e) => panic!("{e}"),
+                Event::Error { message, .. } => panic!("{message}"),
                 _ => {}
             }
         }
@@ -609,6 +623,25 @@ mod tests {
         let (err, took) = cancel_after(sqlite(":memory:".into(), sql.into()), Duration::from_millis(100));
         assert_eq!(err, "canceled");
         assert!(took < Duration::from_millis(200), "{took:?}");
+    }
+
+    /// The byte offset an error points at, if any.
+    fn error_at(q: &Query) -> Option<usize> {
+        while let Ok(ev) = q.events.recv_blocking() {
+            if let Event::Error { at, .. } = ev {
+                return at;
+            }
+        }
+        panic!("no error")
+    }
+
+    #[test]
+    fn errors_point_into_the_sql() {
+        let sql = "select 'é', nope from (select 1) t";
+        assert_eq!(error_at(&sqlite(":memory:".into(), sql.into())), sql.find("nope"));
+        if let Some(pg) = pg() {
+            assert_eq!(error_at(&pg.query(sql.into())), sql.find("nope"));
+        }
     }
 
     /// Set YADBC_TEST_PG=postgres://... to run the Postgres tests.

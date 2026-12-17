@@ -154,7 +154,7 @@ impl Session {
             Kind::Sqlite { path } => {
                 let query = crate::sqlite(path.clone(), "select count(*) from sqlite_master".into());
                 while let Ok(ev) = query.events.recv().await {
-                    if let Event::Error(e) = ev {
+                    if let Event::Error { message: e, .. } = ev {
                         return Err(e);
                     }
                 }

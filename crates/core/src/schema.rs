@@ -79,7 +79,7 @@ pub async fn collect(query: Query) -> Result<ResultSet, String> {
             Event::Columns(cols) => rs = ResultSet::new(cols),
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
-            Event::Error(e) => return Err(e),
+            Event::Error { message, .. } => return Err(message),
             Event::Canceled => return Err("canceled".into()),
         }
     }
