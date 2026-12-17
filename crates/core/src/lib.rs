@@ -2,6 +2,7 @@
 //! future MCP server can all share it.
 
 pub mod connections;
+pub mod schema;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,6 +111,8 @@ pub enum Event {
     /// A new result begins. Later `Rows` belong to it.
     Columns(Vec<String>),
     Rows(Chunk),
+    /// `rows`: rows returned, or for a statement with no result columns
+    /// (INSERT, UPDATE, DDL…) the rows it affected.
     Done { rows: u64, elapsed: Duration },
     Error(String),
     /// Stopped by `Query::cancel`. Rows sent before it are kept.
@@ -431,10 +434,12 @@ impl Pg {
                 use tokio_postgres::SimpleQueryMessage::*;
                 let stream = client.simple_query_raw(&sql).await.map_err(pg_err)?;
                 futures_util::pin_mut!(stream);
-                let mut rows = 0u64;
+                let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
                 while let Some(msg) = stream.next().await {
                     match msg.map_err(pg_err)? {
+                        CommandComplete(n) => affected = n,
                         RowDescription(cols) => {
+                            has_columns = true;
                             if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
                                 break;
                             }
@@ -451,7 +456,7 @@ impl Pg {
                         _ => {}
                     }
                 }
-                Ok(rows)
+                Ok(if has_columns { rows } else { affected })
             });
             sink.finish(result);
         });
@@ -497,7 +502,7 @@ pub fn sqlite(path: String, sql: String) -> Query {
                     break;
                 }
             }
-            Ok(count)
+            Ok(if n == 0 { conn.changes() } else { count })
         })();
         sink.finish(result.map_err(|e| e.to_string()));
     });
@@ -529,6 +534,30 @@ mod tests {
         q.cancel();
         let err = collect(&q).err().expect("canceled query should end in an error");
         (err, t.elapsed())
+    }
+
+    /// The `rows` of the final `Done` event.
+    fn done_rows(q: &Query) -> u64 {
+        while let Ok(ev) = q.events.recv_blocking() {
+            match ev {
+                Event::Done { rows, .. } => return rows,
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        panic!("no Done event")
+    }
+
+    #[test]
+    fn sqlite_reports_affected_rows() {
+        let path = std::env::temp_dir().join(format!("yadbc-affected-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+        let run = |sql: &str| done_rows(&sqlite(path.to_string_lossy().into(), sql.into()));
+        assert_eq!(run("insert into t values (1), (2), (3)"), 3);
+        assert_eq!(run("update t set x = x + 1 where x > 1"), 2);
+        assert_eq!(run("select * from t"), 3);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
@@ -595,6 +624,9 @@ mod tests {
         let err = collect(&pg.query("select nope".into())).err().unwrap();
         assert!(err.contains("nope"), "{err}");
         assert_eq!(collect(&pg.query("select 1".into())).unwrap().get(0, 0), Some("1"));
+        assert_eq!(done_rows(&pg.query("create temp table t as select generate_series(1, 5) x".into())), 5);
+        assert_eq!(done_rows(&pg.query("update t set x = 0 where x > 2".into())), 3);
+        assert_eq!(done_rows(&pg.query("select * from t".into())), 5);
     }
 
     /// YADBC_TEST_PG_SELF_SIGNED=postgres://... pointing at a server with a self-signed cert.

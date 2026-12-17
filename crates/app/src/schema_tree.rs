@@ -1,0 +1,196 @@
+//! Sidebar: the database's schemas, tables and columns, with a filter.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::list::ListItem;
+use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::*;
+use gpui_kit::*;
+use yadbc_core::connections::Session;
+use yadbc_core::schema::{Schema, TableKind};
+
+/// A table was double-clicked: show its rows.
+pub struct OpenTable {
+    pub schema: String,
+    pub table: String,
+}
+
+/// What a tree row stands for, looked up by the row's id while drawing it.
+enum Node {
+    Schema,
+    Table { schema: String, table: String, kind: TableKind },
+    Column { data_type: SharedString, primary_key: bool },
+}
+
+pub struct SchemaTree {
+    session: Session,
+    /// `None` while loading.
+    schemas: Option<Result<Vec<Schema>, String>>,
+    tree: Entity<TreeState>,
+    nodes: Rc<HashMap<SharedString, Node>>,
+    filter: Entity<InputState>,
+    _load: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<OpenTable> for SchemaTree {}
+
+impl SchemaTree {
+    pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables"));
+        let refilter = cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.rebuild(cx);
+            }
+        });
+        let mut this = Self {
+            session,
+            schemas: None,
+            tree: cx.new(|cx| TreeState::new(cx)),
+            nodes: Rc::default(),
+            filter,
+            _load: None,
+            _subscriptions: vec![refilter],
+        };
+        this.reload(cx);
+        this
+    }
+
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.schemas = None;
+        let session = self.session.clone();
+        self._load = Some(cx.spawn(async move |this, cx| {
+            let result = session.schema().await;
+            let _ = this.update(cx, |this, cx| {
+                this.schemas = Some(result);
+                this.rebuild(cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Rebuilds the tree from the loaded schemas and the filter text.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(schemas)) = &self.schemas else {
+            self.tree.update(cx, |t, cx| t.set_items(vec![], cx));
+            return cx.notify();
+        };
+        let needle = self.filter.read(cx).value().trim().to_lowercase();
+        let mut nodes = HashMap::new();
+        // One schema (SQLite's "main", or only "public") needs no level of its own.
+        let flat = schemas.len() == 1;
+        let mut top = vec![];
+        for schema in schemas {
+            let tables: Vec<TreeItem> = schema
+                .tables
+                .iter()
+                .filter(|t| needle.is_empty() || t.name.to_lowercase().contains(&needle))
+                .map(|t| {
+                    let id = SharedString::from(format!("t\u{1f}{}\u{1f}{}", schema.name, t.name));
+                    let columns = t.columns.iter().map(|c| {
+                        let col_id = SharedString::from(format!("{id}\u{1f}{}", c.name));
+                        nodes.insert(
+                            col_id.clone(),
+                            Node::Column { data_type: c.data_type.clone().into(), primary_key: c.primary_key },
+                        );
+                        TreeItem::new(col_id, c.name.clone())
+                    });
+                    let item = TreeItem::new(id.clone(), t.name.clone()).children(columns.collect::<Vec<_>>());
+                    nodes.insert(id, Node::Table { schema: schema.name.clone(), table: t.name.clone(), kind: t.kind });
+                    item
+                })
+                .collect();
+            if flat {
+                top = tables;
+            } else if !tables.is_empty() {
+                let id = SharedString::from(format!("s\u{1f}{}", schema.name));
+                nodes.insert(id.clone(), Node::Schema);
+                // Expand "public", and everything while filtering.
+                let expanded = !needle.is_empty() || schema.name == "public";
+                top.push(TreeItem::new(id, schema.name.clone()).expanded(expanded).children(tables));
+            }
+        }
+        self.nodes = Rc::new(nodes);
+        self.tree.update(cx, |t, cx| t.set_items(top, cx));
+        cx.notify();
+    }
+}
+
+impl Render for SchemaTree {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = h_flex()
+            .gap_1()
+            .p_2()
+            .child(div().flex_1().child(Input::new(&self.filter).small().aria_label("Filter tables").cleanable(true)))
+            .child(
+                Button::new("reload-schema")
+                    .ghost()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("Reload")
+                    .accessibility_label("Reload schema")
+                    .disabled(self.schemas.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            );
+        let muted = cx.theme().muted_foreground;
+        let body = match &self.schemas {
+            None => div().p_3().text_color(muted).child("Loading…").into_any_element(),
+            Some(Err(e)) => div().p_3().text_color(cx.theme().danger).child(format!("Couldn't load the schema: {e}")).into_any_element(),
+            Some(Ok(schemas)) if schemas.iter().all(|s| s.tables.is_empty()) => {
+                div().p_3().text_color(muted).child("No tables.").into_any_element()
+            }
+            Some(Ok(_)) => {
+                let nodes = self.nodes.clone();
+                let view = cx.entity().downgrade();
+                tree(&self.tree, move |ix, entry, selected, _, cx| {
+                    let item = entry.item();
+                    let node = nodes.get(&item.id);
+                    // Lucide icons bundled with gpui-kit's assets, by file name.
+                    let icon = match node {
+                        Some(Node::Schema) if entry.is_expanded() => "folder-open",
+                        Some(Node::Schema) => "folder",
+                        Some(Node::Table { kind: TableKind::View, .. }) => "eye",
+                        Some(Node::Table { kind: TableKind::MaterializedView, .. }) => "layers",
+                        Some(Node::Table { kind: TableKind::ForeignTable, .. }) => "server",
+                        Some(Node::Table { .. }) => "table",
+                        Some(Node::Column { primary_key: true, .. }) => "key-round",
+                        _ => "dot",
+                    };
+                    let icon = Icon::empty().path(format!("icons/{icon}.svg"));
+                    let data_type = match node {
+                        Some(Node::Column { data_type, .. }) => Some(data_type.clone()),
+                        _ => None,
+                    };
+                    let open = match node {
+                        Some(Node::Table { schema, table, .. }) => Some((schema.clone(), table.clone())),
+                        _ => None,
+                    };
+                    let view = view.clone();
+                    ListItem::new(ix)
+                        .selected(selected)
+                        .accessibility_label(item.label.clone())
+                        .pl(px(8.) + px(14.) * entry.depth())
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .overflow_hidden()
+                                .child(icon.small().text_color(cx.theme().muted_foreground))
+                                .child(div().truncate().child(item.label.clone()))
+                                .children(data_type.map(|t| div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(t))),
+                        )
+                        .on_click(move |event, _, cx| {
+                            if let (Some((schema, table)), 2) = (&open, event.click_count()) {
+                                let (schema, table) = (schema.clone(), table.clone());
+                                let _ = view.update(cx, |_, cx| cx.emit(OpenTable { schema, table }));
+                            }
+                        })
+                })
+                .into_any_element()
+            }
+        };
+        v_flex().size_full().text_sm().child(header).child(div().flex_1().min_h_0().child(body))
+    }
+}

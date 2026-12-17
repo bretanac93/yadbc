@@ -4,12 +4,16 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
+use yadbc_core::schema::select_rows;
 use yadbc_core::{Event, Query, ResultSet};
+
+use crate::schema_tree::{OpenTable, SchemaTree};
 
 /// Cells longer than this are cut for display; shaping huge text every frame
 /// is the easiest way to drop frames.
@@ -78,13 +82,17 @@ pub struct QueryView {
     session: Session,
     name: SharedString,
     editor: Entity<TextareaState>,
+    sidebar: Entity<SchemaTree>,
     table: Entity<TableState<Grid>>,
     query: Option<Query>,
     started: Instant,
     first_rows: Option<Duration>,
-    done: Option<Duration>,
+    /// Time taken, and rows returned (or affected, for a statement with no result).
+    done: Option<(Duration, u64)>,
     error: Option<String>,
     canceled: bool,
+    /// The running statement changes the schema, so reload the sidebar after it.
+    changes_schema: bool,
     _reader: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -105,12 +113,19 @@ impl QueryView {
                 this.run(window, cx);
             }
         });
+        let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
+        let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
+            let sql = select_rows(&this.session, &ev.schema, &ev.table, 1000);
+            this.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
+            this.run(window, cx);
+        });
         let grid = Grid { rs: ResultSet::default(), widths: vec![] };
         let table = cx.new(|cx| TableState::new(grid, window, cx));
         let mut this = Self {
             session,
             name,
             editor,
+            sidebar,
             table,
             query: None,
             started: Instant::now(),
@@ -118,8 +133,9 @@ impl QueryView {
             done: None,
             error: None,
             canceled: false,
+            changes_schema: false,
             _reader: None,
-            _subscriptions: vec![run_on_ctrl_enter],
+            _subscriptions: vec![run_on_ctrl_enter, open_table],
         };
         if sql.is_some() {
             this.run(window, cx);
@@ -136,6 +152,7 @@ impl QueryView {
         if sql.is_empty() || self.running() {
             return;
         }
+        self.changes_schema = changes_schema(&sql);
         let query = self.session.query(sql);
         let events = query.events.clone();
         self.query = Some(query);
@@ -189,7 +206,12 @@ impl QueryView {
                         cx.notify();
                     });
                 }
-                Event::Done { elapsed, .. } => self.done = Some(elapsed),
+                Event::Done { elapsed, rows } => {
+                    self.done = Some((elapsed, rows));
+                    if self.changes_schema {
+                        self.sidebar.update(cx, |s, cx| s.reload(cx));
+                    }
+                }
                 Event::Error(e) => self.error = Some(e),
                 Event::Canceled => self.canceled = true,
             }
@@ -204,16 +226,30 @@ impl QueryView {
             Some(e) => format!("Error: {e}"),
             None if self.query.is_none() => "Ready".into(),
             None if self.canceled => format!("Canceled · {} rows kept", rs.rows()),
+            None if rs.columns.is_empty() && self.done.is_some() => {
+                let (elapsed, affected) = self.done.unwrap();
+                format!("Done in {} ms · {affected} rows affected", elapsed.as_millis())
+            }
             None => format!(
                 "{} rows · first rows {} · total {} · cells {} MB · RSS {} MB",
                 rs.rows(),
                 ms(self.first_rows),
-                ms(self.done),
+                ms(self.done.map(|(d, _)| d)),
                 rs.heap_bytes() / 1_048_576,
                 rss_mb().map_or("?".into(), |m| m.to_string()),
             ),
         }
     }
+}
+
+/// Whether `sql` may add, remove or rename tables or columns.
+// ponytail: looks at the first word of each statement; good enough to keep the
+// sidebar fresh, the Reload button covers the rest.
+fn changes_schema(sql: &str) -> bool {
+    sql.split(';').any(|stmt| {
+        let word = stmt.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        matches!(word.as_str(), "create" | "drop" | "alter" | "truncate" | "comment" | "import")
+    })
 }
 
 fn rss_mb() -> Option<u64> {
@@ -256,7 +292,7 @@ impl Render for QueryView {
         let error = self.error.is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
         let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
-        v_flex()
+        let main = v_flex()
             .size_full()
             .text_sm()
             .child(toolbar)
@@ -277,6 +313,9 @@ impl Render for QueryView {
                     .text_color(if error { cx.theme().danger } else { cx.theme().muted_foreground })
                     .child(self.status(cx)),
             )
-            .children(fps)
+            .children(fps);
+        h_resizable("query-layout")
+            .child(resizable_panel().size(px(280.)).size_range(px(160.)..px(600.)).child(self.sidebar.clone()))
+            .child(main.into_any_element())
     }
 }

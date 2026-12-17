@@ -2,6 +2,7 @@ extern crate gpui_kit as gpui;
 
 mod connections_view;
 mod query_view;
+mod schema_tree;
 
 use connections_view::{Connected, ConnectionsView};
 use gpui_kit::component::ActiveTheme as _;
@@ -9,6 +10,31 @@ use gpui_kit::*;
 use query_view::{Back, QueryView};
 use yadbc_core::Pg;
 use yadbc_core::connections::Session;
+
+/// gpui-kit's assets, plus the few Lucide icons it doesn't embed.
+struct Assets;
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        let ours: Option<&'static [u8]> = match path {
+            "icons/table.svg" => Some(include_bytes!("../assets/icons/table.svg")),
+            "icons/eye.svg" => Some(include_bytes!("../assets/icons/eye.svg")),
+            "icons/layers.svg" => Some(include_bytes!("../assets/icons/layers.svg")),
+            "icons/server.svg" => Some(include_bytes!("../assets/icons/server.svg")),
+            "icons/key-round.svg" => Some(include_bytes!("../assets/icons/key-round.svg")),
+            "icons/dot.svg" => Some(include_bytes!("../assets/icons/dot.svg")),
+            _ => None,
+        };
+        match ours {
+            Some(bytes) => Ok(Some(bytes.into())),
+            None => gpui_kit::assets::Assets.load(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        gpui_kit::assets::Assets.list(path)
+    }
+}
 
 enum Screen {
     Connections(Entity<ConnectionsView>),
@@ -90,7 +116,7 @@ fn parse_args(cx: &App) -> Start {
 }
 
 fn main() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         let start = parse_args(cx);
         let options = WindowOptions {
