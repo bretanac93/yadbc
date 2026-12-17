@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{Editor, EditorState, InputEvent, RopeExt as _};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableSelection, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
-use yadbc_core::schema::select_rows;
+use yadbc_core::schema::Browse;
 use yadbc_core::sql::statement_at;
 use yadbc_core::{Event, Query, ResultSet};
 
@@ -25,11 +25,20 @@ const MAX_CELL_CHARS: usize = 200;
 
 /// Rows loaded before a query pauses for "Load more". The database waits,
 /// holding the rest, because nothing reads the stream until then.
-const PAGE_ROWS: usize = 50_000;
+const ROW_CAP: usize = 50_000;
+
+actions!(yadbc, [CopySelection]);
+
+type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
 struct Grid {
     rs: ResultSet,
     widths: Vec<Pixels>,
+    /// Header clicks sort on the server; only while browsing a table.
+    sortable: bool,
+    /// Sorted column name, and whether descending.
+    sort: Option<(String, bool)>,
+    on_sort: Option<OnSort>,
 }
 
 impl Grid {
@@ -62,7 +71,18 @@ impl TableDelegate for Grid {
     fn column(&self, ix: usize, _: &App) -> Column {
         let name = self.rs.columns[ix].clone();
         let width = self.widths.get(ix).copied().unwrap_or(px(120.));
-        Column::new(SharedString::from(format!("{ix}")), name).width(width)
+        let sort = match &self.sort {
+            Some((col, desc)) if *col == name => if *desc { ColumnSort::Descending } else { ColumnSort::Ascending },
+            _ => ColumnSort::Default,
+        };
+        let column = Column::new(SharedString::from(format!("{ix}")), name).width(width);
+        if self.sortable { column.sort(sort) } else { column }
+    }
+
+    fn perform_sort(&mut self, col: usize, sort: ColumnSort, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let (Some(on_sort), Some(name)) = (self.on_sort.clone(), self.rs.columns.get(col).cloned()) else { return };
+        // The view re-queries, which updates this table: not while it's mid-update.
+        window.defer(cx, move |window, cx| on_sort(name, sort, window, cx));
     }
 
     fn render_td(
@@ -105,8 +125,11 @@ pub struct QueryView {
     canceled: bool,
     /// Stopped reading at the row cap; the rest waits on the server.
     paused: bool,
-    /// Run again once the paused query has stopped (`current` for `run`).
-    run_after: Option<bool>,
+    /// Run again once the paused query has stopped.
+    run_after: Option<Run>,
+    /// Browsing a table page by page, rather than running the editor's SQL.
+    browse: Option<Browse>,
+    filter: Entity<InputState>,
     /// The running statement changes the schema, so reload the sidebar after it.
     changes_schema: bool,
     _reader: Option<Task<()>>,
@@ -114,6 +137,14 @@ pub struct QueryView {
 }
 
 impl EventEmitter<Back> for QueryView {}
+
+#[derive(Clone, Copy)]
+enum Run {
+    /// The selection, else with `current` the statement under the cursor, else everything.
+    Editor { current: bool },
+    /// The page `browse` describes.
+    Browse,
+}
 
 impl QueryView {
     pub fn new(session: Session, name: SharedString, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -128,18 +159,34 @@ impl QueryView {
             state
         });
         let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter { secondary: true, shift } => this.run(!shift, window, cx),
+            InputEvent::PressEnter { secondary: true, shift } => this.run(Run::Editor { current: !shift }, window, cx),
             // The underline would drift once the text changes.
             InputEvent::Change => this.clear_error_mark(cx),
             _ => {}
         });
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
-            let sql = select_rows(&this.session, &ev.schema, &ev.table, 1000);
-            this.editor.update(cx, |e, cx| e.set_value(sql, window, cx));
-            this.run(false, window, cx);
+            this.browse = Some(Browse::new(&ev.schema, &ev.table));
+            this.filter.update(cx, |f, cx| f.set_value("", window, cx));
+            this.run(Run::Browse, window, cx);
         });
-        let grid = Grid { rs: ResultSet::default(), widths: vec![] };
-        let table = cx.new(|cx| TableState::new(grid, window, cx));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("where …  (Enter applies)"));
+        let apply_filter = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
+            let value = filter.read(cx).value().to_string();
+            let Some(browse) = &mut this.browse else { return };
+            // Enter applies; clearing the box applies right away.
+            let apply = matches!(event, InputEvent::PressEnter { .. })
+                || (matches!(event, InputEvent::Change) && value.is_empty() && !browse.filter.is_empty());
+            if apply {
+                (browse.filter, browse.page) = (value, 0);
+                this.run(Run::Browse, window, cx);
+            }
+        });
+        let weak = cx.entity().downgrade();
+        let on_sort: OnSort = Rc::new(move |col, sort, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.sort_by(col, sort, window, cx));
+        });
+        let grid = Grid { rs: ResultSet::default(), widths: vec![], sortable: false, sort: None, on_sort: Some(on_sort) };
+        let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let mut this = Self {
             session,
             name,
@@ -156,12 +203,14 @@ impl QueryView {
             canceled: false,
             paused: false,
             run_after: None,
+            browse: None,
+            filter,
             changes_schema: false,
             _reader: None,
-            _subscriptions: vec![run_on_ctrl_enter, open_table],
+            _subscriptions: vec![run_on_ctrl_enter, open_table, apply_filter],
         };
         if sql.is_some() {
-            this.run(false, window, cx);
+            this.run(Run::Editor { current: false }, window, cx);
         }
         this
     }
@@ -170,43 +219,65 @@ impl QueryView {
         self.query.is_some() && self.done.is_none() && self.error.is_none() && !self.canceled && !self.paused
     }
 
-    /// Runs the selection, or with `current` the statement under the cursor,
-    /// otherwise the whole editor.
-    fn run(&mut self, current: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
         if self.paused {
             // Stop the paused query first: a connection runs one query at a time.
-            self.run_after = Some(current);
+            self.run_after = Some(what);
             self.cancel();
             self.read(None, window, cx);
             return;
         }
-        let editor = self.editor.read(cx);
-        let text = editor.value();
-        let selection = editor.selected_range();
-        let range = if !selection.is_empty() {
-            Some(selection)
-        } else if current {
-            statement_at(&text, editor.cursor())
-        } else {
-            Some(0..text.len())
-        };
-        let range = range.unwrap_or_default();
-        let sql = text[range.clone()].trim().to_string();
-        if sql.is_empty() || self.running() {
+        if self.running() {
             return;
         }
+        let browse = match what {
+            Run::Browse => self.browse.clone(),
+            Run::Editor { .. } => None,
+        };
+        let sql = match (what, &browse) {
+            (Run::Browse, Some(b)) => {
+                let sql = b.sql(&self.session);
+                // Show what runs, so it can be tweaked and rerun by hand.
+                self.editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
+                self.sql_start = 0;
+                sql
+            }
+            (Run::Browse, None) => return,
+            (Run::Editor { current }, _) => {
+                let editor = self.editor.read(cx);
+                let text = editor.value();
+                let selection = editor.selected_range();
+                let range = if !selection.is_empty() {
+                    Some(selection)
+                } else if current {
+                    statement_at(&text, editor.cursor())
+                } else {
+                    Some(0..text.len())
+                };
+                let range = range.unwrap_or_default();
+                let sql = text[range.clone()].trim().to_string();
+                if sql.is_empty() {
+                    return;
+                }
+                self.sql_start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
+                sql
+            }
+        };
+        self.browse = browse;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
-        self.sql_start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
         self.query = Some(self.session.query(sql));
         self.started = Instant::now();
         (self.first_rows, self.done, self.error, self.error_at, self.canceled) = (None, None, None, None, false);
+        let sort = self.browse.as_ref().and_then(|b| b.order.clone());
+        let sortable = self.browse.is_some();
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().rs = ResultSet::default();
+            let grid = t.delegate_mut();
+            (grid.rs, grid.sortable, grid.sort) = (ResultSet::default(), sortable, sort);
             t.refresh(cx);
         });
-        self.read(Some(PAGE_ROWS), window, cx);
+        self.read(Some(ROW_CAP), window, cx);
     }
 
     /// Reads events until the query ends, or pauses once `limit` rows are loaded.
@@ -234,8 +305,8 @@ impl QueryView {
                 }
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if let Some(current) = this.run_after.take() {
-                    this.run(current, window, cx);
+                if let Some(what) = this.run_after.take() {
+                    this.run(what, window, cx);
                 }
             });
         }));
@@ -244,7 +315,38 @@ impl QueryView {
 
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rows = self.table.read(cx).delegate().rs.rows();
-        self.read((!all).then_some(rows + PAGE_ROWS), window, cx);
+        self.read((!all).then_some(rows + ROW_CAP), window, cx);
+    }
+
+    fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browse) = &mut self.browse else { return };
+        browse.order = match sort {
+            ColumnSort::Default => None,
+            ColumnSort::Ascending => Some((col, false)),
+            ColumnSort::Descending => Some((col, true)),
+        };
+        browse.page = 0;
+        self.run(Run::Browse, window, cx);
+    }
+
+    fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browse) = &mut self.browse else { return };
+        browse.page = browse.page.saturating_add_signed(delta);
+        self.run(Run::Browse, window, cx);
+    }
+
+    /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let table = self.table.read(cx);
+        let rs = &table.delegate().rs;
+        let cell = |r, c| rs.get(r, c).unwrap_or("").to_string();
+        let text = match table.selection() {
+            TableSelection::Cell(r, c) => cell(r, c),
+            TableSelection::Row(r) => (0..rs.columns.len()).map(|c| cell(r, c)).collect::<Vec<_>>().join("\t"),
+            TableSelection::Column(c) => (0..rs.rows()).map(|r| cell(r, c)).collect::<Vec<_>>().join("\n"),
+            TableSelection::None => return,
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     /// Underlines the word the error points at.
@@ -360,6 +462,46 @@ impl QueryView {
 }
 
 impl QueryView {
+    /// Filter and page controls while browsing a table.
+    fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let browse = self.browse.as_ref()?;
+        let rows = self.table.read(cx).delegate().rs.rows();
+        let first = browse.page * Browse::PAGE_ROWS;
+        let finished = self.done.is_some() && self.error.is_none();
+        let range = if rows == 0 { "No rows".to_string() } else {
+            format!("Rows {}–{}", fmt_count(first + 1), fmt_count(first + rows))
+        };
+        Some(
+            h_flex()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(div().flex_1().child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .child(
+                    Button::new("prev-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .accessibility_label("Previous page")
+                        .disabled(browse.page == 0)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
+                )
+                .child(div().text_color(cx.theme().muted_foreground).child(range))
+                .child(
+                    Button::new("next-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronRight)
+                        .accessibility_label("Next page")
+                        // A full page probably means more; an exactly full last page shows an empty next one.
+                        .disabled(!finished || rows < Browse::PAGE_ROWS)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
+                ),
+        )
+    }
+
     fn render_error(&self, message: &str, cx: &mut Context<Self>) -> impl IntoElement {
         let place = self.error_at.map(|at| {
             let pos = self.editor.read(cx).text().offset_to_position(at);
@@ -445,7 +587,7 @@ impl Render for QueryView {
                             .primary()
                             .small()
                             .label("Run")
-                            .on_click(cx.listener(|this, _, window, cx| this.run(true, window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
                     )
                 }
             });
@@ -471,14 +613,22 @@ impl Render for QueryView {
                             .size_range(px(60.)..px(2000.))
                             .child(Editor::new(&self.editor).aria_label("SQL").size_full()),
                     )
-                    .child(match &self.error {
-                        Some(message) => self.render_error(message, cx).into_any_element(),
-                        None => div()
+                    .child(
+                        v_flex()
                             .size_full()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                            .children(self.render_browse_bar(cx))
+                            .child(match &self.error {
+                                Some(message) => self.render_error(message, cx).into_any_element(),
+                                None => div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
+                                    .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                                    .into_any_element(),
+                            })
                             .into_any_element(),
-                    }),
+                    ),
             )
             .child(
                 h_flex()
@@ -493,7 +643,7 @@ impl Render for QueryView {
                         bar.child(
                             Button::new("load-more")
                                 .xsmall()
-                                .label(format!("Load {} more", fmt_count(PAGE_ROWS)))
+                                .label(format!("Load {} more", fmt_count(ROW_CAP)))
                                 .on_click(cx.listener(|this, _, window, cx| this.load_more(false, window, cx))),
                         )
                         .child(

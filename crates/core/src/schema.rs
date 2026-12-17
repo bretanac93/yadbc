@@ -122,14 +122,48 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// The SQL to show a table's first rows.
-pub fn select_rows(session: &Session, schema: &str, table: &str, limit: usize) -> String {
-    let qualified = match session {
-        // SQLite's only schema here is "main"; leaving it out reads better.
-        Session::Sqlite(_) => quote_ident(table),
-        _ => format!("{}.{}", quote_ident(schema), quote_ident(table)),
-    };
-    format!("select * from {qualified} limit {limit}")
+/// One page of a table's rows, optionally filtered and sorted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Browse {
+    pub schema: String,
+    pub table: String,
+    /// A WHERE condition as typed by the user, or empty.
+    pub filter: String,
+    /// Column name, and whether descending.
+    pub order: Option<(String, bool)>,
+    /// 0-based.
+    pub page: usize,
+}
+
+impl Browse {
+    pub const PAGE_ROWS: usize = 1000;
+
+    pub fn new(schema: &str, table: &str) -> Self {
+        Self { schema: schema.into(), table: table.into(), ..Default::default() }
+    }
+
+    pub fn sql(&self, session: &Session) -> String {
+        let mut sql = match session {
+            // SQLite's only schema here is "main"; leaving it out reads better.
+            Session::Sqlite(_) => format!("select * from {}", quote_ident(&self.table)),
+            _ => format!("select * from {}.{}", quote_ident(&self.schema), quote_ident(&self.table)),
+        };
+        let filter = self.filter.trim().trim_end_matches(';');
+        if !filter.is_empty() {
+            // On its own line so a trailing `--` comment in the filter can't eat the rest.
+            sql += &format!("\nwhere {filter}\n");
+        }
+        let sep = if sql.ends_with('\n') { "" } else { " " };
+        if let Some((col, desc)) = &self.order {
+            sql += &format!("{sep}order by {}{}", quote_ident(col), if *desc { " desc" } else { "" });
+        }
+        let sep = if sql.ends_with('\n') { "" } else { " " };
+        sql += &format!("{sep}limit {}", Self::PAGE_ROWS);
+        if self.page > 0 {
+            sql += &format!(" offset {}", self.page * Self::PAGE_ROWS);
+        }
+        sql
+    }
 }
 
 #[cfg(test)]
@@ -171,8 +205,11 @@ mod tests {
             [col("id", "INTEGER", true, true), col("email", "TEXT", false, false), col("bio", "TEXT", true, false)]
         );
         // The generated SELECT works on the oddly named table.
-        let sql = select_rows(&session, "main", "we\"ird", 10);
-        RT.block_on(collect(session.query(sql))).unwrap();
+        let mut b = Browse::new("main", "we\"ird");
+        RT.block_on(collect(session.query(b.sql(&session)))).unwrap();
+        b = Browse { filter: "id > 0 -- comment".into(), order: Some(("id".into(), true)), page: 2, ..Browse::new("main", "users") };
+        assert_eq!(b.sql(&session), "select * from \"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
+        RT.block_on(collect(session.query(b.sql(&session)))).unwrap();
     }
 
     #[test]

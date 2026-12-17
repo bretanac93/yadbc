@@ -125,6 +125,11 @@ fn main() {
             gpui_kit::component::input::Enter { secondary: true, shift: true },
             Some("Input"),
         )]);
+        cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },
+            query_view::CopySelection,
+            Some("DataTable"),
+        )]);
         let start = parse_args(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),
