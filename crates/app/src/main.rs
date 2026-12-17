@@ -1,5 +1,6 @@
 extern crate gpui_kit as gpui;
 
+mod changes;
 mod completions;
 mod connections_view;
 mod query_view;

@@ -7,15 +7,17 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableSelection, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
-use yadbc_core::schema::Browse;
+use yadbc_core::edit::change_sql;
+use yadbc_core::schema::{Browse, TableKind};
 use yadbc_core::sql::statement_at;
 use yadbc_core::{Event, Query, ResultSet};
 
+use crate::changes::Changes;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::{OpenTable, SchemaTree};
 
@@ -39,9 +41,25 @@ struct Grid {
     /// Sorted column name, and whether descending.
     sort: Option<(String, bool)>,
     on_sort: Option<OnSort>,
+    /// Edits waiting for Save; only while browsing a table with a primary key.
+    changes: Changes,
+    /// The cell being edited in place, and its input.
+    editing: Option<(usize, usize, Entity<InputState>)>,
 }
 
 impl Grid {
+    /// What a cell shows, staged edits included. `None` means "default" (a new row's untouched cell).
+    fn value(&self, row: usize, col: usize) -> Option<Option<&str>> {
+        self.changes.value(&self.rs, row, col)
+    }
+
+    /// A row index from the selection, whether a row or a cell is selected.
+    fn selected_row(selection: TableSelection) -> Option<usize> {
+        match selection {
+            TableSelection::Row(r) | TableSelection::Cell(r, _) => Some(r),
+            _ => None,
+        }
+    }
     /// Estimate widths from the first rows instead of measuring every cell.
     fn fit_widths(&mut self) {
         let sample = self.rs.rows().min(200);
@@ -65,7 +83,7 @@ impl TableDelegate for Grid {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.rs.rows()
+        self.rs.rows() + self.changes.added.len()
     }
 
     fn column(&self, ix: usize, _: &App) -> Column {
@@ -85,6 +103,14 @@ impl TableDelegate for Grid {
         window.defer(cx, move |window, cx| on_sort(name, sort, window, cx));
     }
 
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        Some(match self.value(row, col) {
+            None => "DEFAULT".into(),
+            Some(None) => "NULL".into(),
+            Some(Some(s)) => s.chars().take(MAX_CELL_CHARS).collect::<String>().into(),
+        })
+    }
+
     fn render_td(
         &mut self,
         row: usize,
@@ -92,13 +118,26 @@ impl TableDelegate for Grid {
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        match self.rs.get(row, col) {
-            None => div().text_color(cx.theme().muted_foreground).child("NULL"),
-            Some(s) => {
+        if let Some((_, _, input)) = self.editing.as_ref().filter(|(r, c, _)| (*r, *c) == (row, col)) {
+            return div().child(Input::new(input).xsmall().aria_label("Cell value"));
+        }
+        let theme = cx.theme();
+        let new_row = row >= self.rs.rows();
+        let edited = new_row || self.changes.edits.contains_key(&(row, col));
+        let cell = match self.value(row, col) {
+            None => div().text_color(theme.muted_foreground).child("DEFAULT"),
+            Some(None) => div().text_color(theme.muted_foreground).child("NULL"),
+            Some(Some(s)) => {
                 let line = s.lines().next().unwrap_or("");
-                let text: String = line.chars().take(MAX_CELL_CHARS).collect();
-                div().child(text)
+                div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
             }
+        };
+        if self.changes.deleted.contains(&row) {
+            cell.w_full().line_through().text_color(theme.danger)
+        } else if edited {
+            cell.w_full().bg(if new_row { theme.success } else { theme.warning }.opacity(0.18))
+        } else {
+            cell
         }
     }
 }
@@ -130,6 +169,12 @@ pub struct QueryView {
     /// Browsing a table page by page, rather than running the editor's SQL.
     browse: Option<Browse>,
     filter: Entity<InputState>,
+    /// Primary key columns of the browsed table; `None` when it can't be edited.
+    pk: Option<Vec<String>>,
+    /// A message for the status bar from the last action: `Err` shows in red.
+    notice: Option<Result<String, String>>,
+    _edit: Option<Subscription>,
+    _saving: Option<Task<()>>,
     /// The running statement changes the schema, so reload the sidebar after it.
     changes_schema: bool,
     _reader: Option<Task<()>>,
@@ -165,6 +210,9 @@ impl QueryView {
             _ => {}
         });
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
+            if this.unsaved(cx) {
+                return;
+            }
             this.browse = Some(Browse::new(&ev.schema, &ev.table));
             this.filter.update(cx, |f, cx| f.set_value("", window, cx));
             this.run(Run::Browse, window, cx);
@@ -185,8 +233,21 @@ impl QueryView {
         let on_sort: OnSort = Rc::new(move |col, sort, window, cx| {
             let _ = weak.update(cx, |this, cx| this.sort_by(col, sort, window, cx));
         });
-        let grid = Grid { rs: ResultSet::default(), widths: vec![], sortable: false, sort: None, on_sort: Some(on_sort) };
+        let grid = Grid {
+            rs: ResultSet::default(),
+            widths: vec![],
+            sortable: false,
+            sort: None,
+            on_sort: Some(on_sort),
+            changes: Changes::default(),
+            editing: None,
+        };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
+        let edit_on_double_click = cx.subscribe_in(&table, window, |this, _, ev: &TableEvent, window, cx| {
+            if let TableEvent::DoubleClickedCell(row, col) = ev {
+                this.start_edit(*row, *col, window, cx);
+            }
+        });
         let mut this = Self {
             session,
             name,
@@ -205,9 +266,13 @@ impl QueryView {
             run_after: None,
             browse: None,
             filter,
+            pk: None,
+            notice: None,
+            _edit: None,
+            _saving: None,
             changes_schema: false,
             _reader: None,
-            _subscriptions: vec![run_on_ctrl_enter, open_table, apply_filter],
+            _subscriptions: vec![run_on_ctrl_enter, open_table, apply_filter, edit_on_double_click],
         };
         if sql.is_some() {
             this.run(Run::Editor { current: false }, window, cx);
@@ -227,9 +292,10 @@ impl QueryView {
             self.read(None, window, cx);
             return;
         }
-        if self.running() {
+        if self.running() || self.unsaved(cx) {
             return;
         }
+        self.notice = None;
         let browse = match what {
             Run::Browse => self.browse.clone(),
             Run::Editor { .. } => None,
@@ -272,9 +338,12 @@ impl QueryView {
         (self.first_rows, self.done, self.error, self.error_at, self.canceled) = (None, None, None, None, false);
         let sort = self.browse.as_ref().and_then(|b| b.order.clone());
         let sortable = self.browse.is_some();
+        self.pk = self.browse.as_ref().and_then(|b| self.primary_key(&b.schema, &b.table, cx));
+        self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             (grid.rs, grid.sortable, grid.sort) = (ResultSet::default(), sortable, sort);
+            (grid.changes, grid.editing) = (Changes::default(), None);
             t.refresh(cx);
         });
         self.read(Some(ROW_CAP), window, cx);
@@ -338,15 +407,146 @@ impl QueryView {
     /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
     fn copy(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
-        let rs = &table.delegate().rs;
-        let cell = |r, c| rs.get(r, c).unwrap_or("").to_string();
+        let grid = table.delegate();
+        let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.rs.columns.len());
+        let cell = |r, c| grid.value(r, c).flatten().unwrap_or("").to_string();
         let text = match table.selection() {
             TableSelection::Cell(r, c) => cell(r, c),
-            TableSelection::Row(r) => (0..rs.columns.len()).map(|c| cell(r, c)).collect::<Vec<_>>().join("\t"),
-            TableSelection::Column(c) => (0..rs.rows()).map(|r| cell(r, c)).collect::<Vec<_>>().join("\n"),
+            TableSelection::Row(r) => (0..cols).map(|c| cell(r, c)).collect::<Vec<_>>().join("\t"),
+            TableSelection::Column(c) => (0..rows).map(|r| cell(r, c)).collect::<Vec<_>>().join("\n"),
             TableSelection::None => return,
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
+    /// The primary key of a plain table, from the sidebar's schema; `None` if it has none.
+    fn primary_key(&self, schema: &str, table: &str, cx: &App) -> Option<Vec<String>> {
+        let schemas = self.sidebar.read(cx).schemas.as_ref()?.as_ref().ok()?;
+        let t = schemas.iter().find(|s| s.name == schema)?.tables.iter().find(|t| t.name == table)?;
+        let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+        (t.kind == TableKind::Table && !pk.is_empty()).then_some(pk)
+    }
+
+    fn has_changes(&self, cx: &App) -> bool {
+        !self.table.read(cx).delegate().changes.is_empty()
+    }
+
+    /// True, with a note in the status bar, when staged edits would be lost.
+    fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        let unsaved = self.has_changes(cx);
+        if unsaved {
+            self.notice = Some(Err("Save or discard your changes first.".into()));
+            cx.notify();
+        }
+        unsaved
+    }
+
+    fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pk.is_none() || self.running() {
+            return;
+        }
+        let grid = self.table.read(cx).delegate();
+        if grid.changes.deleted.contains(&row) {
+            return;
+        }
+        let value = grid.value(row, col).flatten().unwrap_or("").to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+        input.update(cx, |i, cx| i.focus(window, cx));
+        // Enter or clicking away keeps the edit; Esc (in the key handler) drops it.
+        self._edit = Some(cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.finish_edit(true, window, cx);
+            }
+        }));
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().editing = Some((row, col, input));
+            cx.notify();
+        });
+    }
+
+    fn finish_edit(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self._edit = None;
+        let table = self.table.clone();
+        table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let Some((row, col, input)) = grid.editing.take() else { return };
+            let value = input.read(cx).value().to_string();
+            // Leaving a NULL cell empty keeps it NULL; "Set NULL" is the way to clear a value.
+            let unchanged = grid.value(row, col).map(|v| v.unwrap_or("")) == Some(value.as_str());
+            if keep && !unchanged {
+                grid.changes.set(&grid.rs, row, col, Some(value));
+            }
+            cx.notify();
+        });
+        self.table.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Applies `f` to the staged changes with the selected row, if any.
+    fn change_selected(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Grid, usize, Option<usize>)) {
+        self.table.update(cx, |t, cx| {
+            let selection = t.selection();
+            let col = match selection {
+                TableSelection::Cell(_, c) => Some(c),
+                _ => None,
+            };
+            if let Some(row) = Grid::selected_row(selection) {
+                f(t.delegate_mut(), row, col);
+                t.refresh(cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn add_row(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            let cols = grid.rs.columns.len();
+            grid.changes.add_row(cols);
+            let last = grid.rs.rows() + grid.changes.added.len() - 1;
+            t.refresh(cx);
+            t.set_selection(TableSelection::Row(last), cx);
+        });
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(browse), Some(pk)) = (self.browse.clone(), self.pk.clone()) else { return };
+        let grid = self.table.read(cx).delegate();
+        let statements = match grid.changes.to_changes(&grid.rs, &pk) {
+            Ok(changes) => changes.iter().map(|c| change_sql(&self.session, &browse.schema, &browse.table, c)).collect::<Vec<_>>(),
+            Err(e) => return self.notice = Some(Err(e)),
+        };
+        let count = grid.changes.count();
+        let session = self.session.clone();
+        self.notice = Some(Ok("Saving…".into()));
+        self._saving = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = session.apply(statements).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(()) => {
+                    this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
+                    this.run(Run::Browse, window, cx);
+                    this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
+                }
+                // Nothing was applied; the edits stay staged to fix or discard.
+                Err(e) => {
+                    this.notice = Some(Err(format!("Nothing saved: {e}")));
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        self._edit = None;
+        self.table.update(cx, |t, cx| {
+            let grid = t.delegate_mut();
+            (grid.changes, grid.editing) = (Changes::default(), None);
+            t.refresh(cx);
+        });
+        self.notice = None;
+        cx.notify();
     }
 
     /// Underlines the word the error points at.
@@ -435,6 +635,9 @@ impl QueryView {
     fn status(&self, cx: &App) -> String {
         let rs = &self.table.read(cx).delegate().rs;
         let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
+        if let Some(Ok(note) | Err(note)) = &self.notice {
+            return note.clone();
+        }
         match &self.error {
             Some(_) => format!("Failed after {}", ms(self.done.map(|(d, _)| d))),
             None if self.query.is_none() => "Ready".into(),
@@ -473,12 +676,43 @@ impl QueryView {
         };
         Some(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .px_2()
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(div().flex_1().child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .map(|bar| match &self.pk {
+                    None if finished => bar.child(
+                        div().text_color(cx.theme().muted_foreground).child("Read-only: no primary key"),
+                    ),
+                    None => bar,
+                    Some(_) => {
+                        let changes = self.table.read(cx).delegate().changes.count();
+                        bar.child(Button::new("add-row").small().ghost().label("Add row").on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
+                            .child(Button::new("delete-row").small().ghost().label("Delete row").on_click(cx.listener(|this, _, _, cx| {
+                                this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
+                            })))
+                            .child(Button::new("set-null").small().ghost().label("Set NULL").on_click(cx.listener(|this, _, _, cx| {
+                                this.change_selected(cx, |g, row, col| {
+                                    if let Some(col) = col.filter(|_| !g.changes.deleted.contains(&row)) {
+                                        g.changes.set(&g.rs, row, col, None);
+                                    }
+                                })
+                            })))
+                            .when(changes > 0, |bar| {
+                                bar.child(Button::new("discard").small().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
+                                    .child(
+                                        Button::new("save")
+                                            .small()
+                                            .primary()
+                                            .label(format!("Save {changes} {}", if changes == 1 { "row" } else { "rows" }))
+                                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                                    )
+                            })
+                    }
+                })
                 .child(
                     Button::new("prev-page")
                         .small()
@@ -598,8 +832,14 @@ impl Render for QueryView {
             .size_full()
             .text_sm()
             // Esc cancels a running query; otherwise the editor gets it.
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.running() {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key != "escape" {
+                    return;
+                }
+                if this.table.read(cx).delegate().editing.is_some() {
+                    this.finish_edit(false, window, cx);
+                    cx.stop_propagation();
+                } else if this.running() {
                     this.cancel();
                     cx.stop_propagation();
                 }
@@ -637,7 +877,7 @@ impl Render for QueryView {
                     .py_1()
                     .border_t_1()
                     .border_color(cx.theme().border)
-                    .text_color(if error { cx.theme().danger } else { cx.theme().muted_foreground })
+                    .text_color(if error || matches!(self.notice, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
                     .child(div().flex_1().child(self.status(cx)))
                     .when(self.paused, |bar| {
                         bar.child(

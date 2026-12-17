@@ -122,6 +122,14 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// `"schema"."table"`, or just `"table"` on SQLite, whose only schema here is "main".
+pub fn qualified(session: &Session, schema: &str, table: &str) -> String {
+    match session {
+        Session::Sqlite(_) => quote_ident(table),
+        _ => format!("{}.{}", quote_ident(schema), quote_ident(table)),
+    }
+}
+
 /// One page of a table's rows, optionally filtered and sorted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Browse {
@@ -143,11 +151,7 @@ impl Browse {
     }
 
     pub fn sql(&self, session: &Session) -> String {
-        let mut sql = match session {
-            // SQLite's only schema here is "main"; leaving it out reads better.
-            Session::Sqlite(_) => format!("select * from {}", quote_ident(&self.table)),
-            _ => format!("select * from {}.{}", quote_ident(&self.schema), quote_ident(&self.table)),
-        };
+        let mut sql = format!("select * from {}", qualified(session, &self.schema, &self.table));
         let filter = self.filter.trim().trim_end_matches(';');
         if !filter.is_empty() {
             // On its own line so a trailing `--` comment in the filter can't eat the rest.

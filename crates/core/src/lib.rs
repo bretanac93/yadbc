@@ -2,6 +2,7 @@
 //! future MCP server can all share it.
 
 pub mod connections;
+pub mod edit;
 pub mod schema;
 pub mod sql;
 
@@ -29,7 +30,7 @@ pub struct Chunk {
 }
 
 impl Chunk {
-    fn new(cols: usize) -> Self {
+    pub fn new(cols: usize) -> Self {
         Self { cols, ..Default::default() }
     }
 
@@ -475,14 +476,19 @@ impl Pg {
     }
 }
 
+/// Opens an existing SQLite file; never creates one.
+fn sqlite_open(path: &str) -> rusqlite::Result<rusqlite::Connection> {
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    rusqlite::Connection::open_with_flags(path, flags)
+}
+
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
 // ponytail: opens a connection per query; keep one per saved connection once
 // those exist.
 pub fn sqlite(path: String, sql: String) -> Query {
-    use rusqlite::OpenFlags;
     let (mut sink, events, stop) = Sink::new();
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = rusqlite::Connection::open_with_flags(&path, flags);
+    let conn = sqlite_open(&path);
     let interrupt = match &conn {
         Ok(c) => Interrupt::Sqlite(c.get_interrupt_handle()),
         Err(_) => Interrupt::None,
