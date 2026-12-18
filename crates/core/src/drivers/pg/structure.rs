@@ -1,7 +1,8 @@
 //! Loading [`crate::structure`].
 
 use crate::Session;
-use crate::schema::{Object, qualified, quote_ident};
+use crate::Dialect;
+use crate::schema::Object;
 use crate::structure::{Column, Structure, flag, lit, rows, text};
 
 // ponytail: partitions, inheritance, storage parameters, grants and ownership
@@ -83,14 +84,14 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
     .map(|r| Object { name: text(r, 0), detail: text(r, 1), definition: text(r, 2) })
     .collect();
 
-    let name = qualified(session, schema, table);
+    let name = Dialect::POSTGRES.table(schema, table);
     let mut ddl = match kind {
         "view" | "materialized view" => format!("create {kind} {name} as\n{}", text(info, 2).trim_end().trim_end_matches(';')),
         _ => {
             let mut lines: Vec<String> = columns
                 .iter()
                 .map(|c| {
-                    let mut line = format!("    {} {}", quote_ident(&c.name), c.data_type);
+                    let mut line = format!("    {} {}", Dialect::POSTGRES.ident(&c.name), c.data_type);
                     match c.default.as_deref() {
                         Some(d) if d.starts_with("generated ") => line += &format!(" {d}"),
                         Some(d) => line += &format!(" default {d}"),
@@ -102,7 +103,7 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
                     line
                 })
                 .collect();
-            lines.extend(constraints.iter().map(|k| format!("    constraint {} {}", quote_ident(&k.name), k.definition)));
+            lines.extend(constraints.iter().map(|k| format!("    constraint {} {}", Dialect::POSTGRES.ident(&k.name), k.definition)));
             format!("create table {name} (\n{}\n)", lines.join(",\n"))
         }
     };
@@ -117,7 +118,7 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
         ddl += &format!("\ncomment on {} {name} is {};", if kind == "view" { "view" } else { "table" }, lit(comment));
     }
     for c in columns.iter().filter(|c| c.comment.is_some()) {
-        ddl += &format!("\ncomment on column {name}.{} is {};", quote_ident(&c.name), lit(c.comment.as_deref().unwrap_or("")));
+        ddl += &format!("\ncomment on column {name}.{} is {};", Dialect::POSTGRES.ident(&c.name), lit(c.comment.as_deref().unwrap_or("")));
     }
     Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
 }

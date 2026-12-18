@@ -168,19 +168,6 @@ fn trigger_timing(definition: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `"name"` with inner quotes doubled; valid in both Postgres and SQLite.
-pub fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// `"schema"."table"`, or just `"table"` on SQLite, whose only schema here is "main".
-pub fn qualified(session: &Session, schema: &str, table: &str) -> String {
-    match session {
-        Session::Sqlite { .. } => quote_ident(table),
-        _ => format!("{}.{}", quote_ident(schema), quote_ident(table)),
-    }
-}
-
 /// One page of a table's rows, optionally filtered and sorted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Browse {
@@ -202,7 +189,8 @@ impl Browse {
     }
 
     pub fn sql(&self, session: &Session) -> String {
-        let mut sql = format!("select * from {}", qualified(session, &self.schema, &self.table));
+        let dialect = session.dialect();
+        let mut sql = format!("select * from {}", dialect.table(&self.schema, &self.table));
         let filter = self.filter.trim().trim_end_matches(';');
         if !filter.is_empty() {
             // On its own line so a trailing `--` comment in the filter can't eat the rest.
@@ -210,7 +198,7 @@ impl Browse {
         }
         let sep = if sql.ends_with('\n') { "" } else { " " };
         if let Some((col, desc)) = &self.order {
-            sql += &format!("{sep}order by {}{}", quote_ident(col), if *desc { " desc" } else { "" });
+            sql += &format!("{sep}order by {}{}", dialect.ident(col), if *desc { " desc" } else { "" });
         }
         let sep = if sql.ends_with('\n') { "" } else { " " };
         sql += &format!("{sep}limit {}", Self::PAGE_ROWS);
@@ -228,11 +216,6 @@ mod tests {
 
     fn col(name: &str, data_type: &str, nullable: bool, primary_key: bool) -> Column {
         Column { name: name.into(), data_type: data_type.into(), nullable, primary_key }
-    }
-
-    #[test]
-    fn quoting() {
-        assert_eq!(quote_ident(r#"we"ird"#), r#""we""ird""#);
     }
 
     #[test]

@@ -3,7 +3,6 @@
 
 use std::io::{self, Write};
 
-use crate::schema::{qualified, quote_ident};
 use crate::{ResultSet, Session};
 
 /// Rows per `insert`: big enough to load fast, small enough for any driver.
@@ -65,8 +64,8 @@ pub fn inserts(session: &Session, schema: &str, table: &str, rows: &[Vec<Option<
     }
     let into = format!(
         "insert into {} ({}) values\n",
-        qualified(session, schema, table),
-        names.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", ")
+        session.dialect().table(schema, table),
+        names.iter().map(|n| session.dialect().ident(n)).collect::<Vec<_>>().join(", ")
     );
     Ok(rows
         .chunks(INSERT_ROWS)

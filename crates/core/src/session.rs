@@ -78,6 +78,14 @@ impl Session {
         }
     }
 
+    /// How this database spells the SQL yadbc writes.
+    pub fn dialect(&self) -> crate::Dialect {
+        match self {
+            Session::Pg(_) | Session::Synthetic { .. } => crate::Dialect::POSTGRES,
+            Session::Sqlite { .. } => crate::Dialect::SQLITE,
+        }
+    }
+
     /// Whether the server closed the connection, so queries need a new session.
     pub fn is_closed(&self) -> bool {
         matches!(self, Session::Pg(pg) if pg.is_closed())

@@ -1,7 +1,7 @@
 //! Changes to table rows, turned into SQL and applied in one transaction.
 
 use crate::Session;
-use crate::schema::{qualified, quote_ident};
+use crate::Dialect;
 
 /// A cell value: `None` is NULL.
 pub type Value = Option<String>;
@@ -24,21 +24,22 @@ pub(crate) fn literal(v: &Value) -> String {
     }
 }
 
-fn condition(key: &[(String, Value)]) -> String {
-    key.iter().map(|(c, v)| format!("{} = {}", quote_ident(c), literal(v))).collect::<Vec<_>>().join(" and ")
+fn condition(dialect: Dialect, key: &[(String, Value)]) -> String {
+    key.iter().map(|(c, v)| format!("{} = {}", dialect.ident(c), literal(v))).collect::<Vec<_>>().join(" and ")
 }
 
 pub fn change_sql(session: &Session, schema: &str, table: &str, change: &Change) -> String {
-    let t = qualified(session, schema, table);
+    let d = session.dialect();
+    let t = d.table(schema, table);
     match change {
         Change::Update { key, set } => {
-            let set = set.iter().map(|(c, v)| format!("{} = {}", quote_ident(c), literal(v))).collect::<Vec<_>>().join(", ");
-            format!("update {t} set {set} where {}", condition(key))
+            let set = set.iter().map(|(c, v)| format!("{} = {}", d.ident(c), literal(v))).collect::<Vec<_>>().join(", ");
+            format!("update {t} set {set} where {}", condition(d, key))
         }
-        Change::Delete { key } => format!("delete from {t} where {}", condition(key)),
+        Change::Delete { key } => format!("delete from {t} where {}", condition(d, key)),
         Change::Insert { values } if values.is_empty() => format!("insert into {t} default values"),
         Change::Insert { values } => {
-            let cols = values.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let cols = values.iter().map(|(c, _)| d.ident(c)).collect::<Vec<_>>().join(", ");
             let vals = values.iter().map(|(_, v)| literal(v)).collect::<Vec<_>>().join(", ");
             format!("insert into {t} ({cols}) values ({vals})")
         }
@@ -72,7 +73,7 @@ mod tests {
         ]))
         .unwrap();
         let s = |v: &str| Some(v.to_string());
-        let t = format!("{} order by id", qualified(session, schema, "t"));
+        let t = format!("{} order by id", session.dialect().table(schema, "t"));
         assert_eq!(
             rows(session, &format!("select id, n, v from {t}")),
             [vec![s("a"), s("1"), s("it's 5")], vec![s("b"), s("42"), None], vec![s("d"), s("7"), s("dflt")]]

@@ -1,7 +1,8 @@
 //! Loading [`crate::structure`].
 
 use crate::Session;
-use crate::schema::{Object, quote_ident};
+use crate::Dialect;
+use crate::schema::Object;
 use crate::structure::{Column, Structure, flag, lit, rows, text};
 
 pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structure, String> {
@@ -17,7 +18,7 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
     let pk: Vec<String> = rows(session, format!("select name from pragma_table_info({t}) where pk > 0 order by pk"))
         .await?
         .iter()
-        .map(|r| quote_ident(&text(r, 0)))
+        .map(|r| Dialect::SQLITE.ident(&text(r, 0)))
         .collect();
     if !pk.is_empty() {
         constraints.push(Object { name: String::new(), detail: "primary key".into(), definition: format!("PRIMARY KEY ({})", pk.join(", ")) });
@@ -31,7 +32,7 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
         name: String::new(),
         detail: "foreign key".into(),
         // quote() makes 'literals'; identifiers want double quotes.
-        definition: format!("FOREIGN KEY ({}) REFERENCES {}({})", text(r, 0).replace('\'', "\""), quote_ident(&text(r, 1)), text(r, 2).replace('\'', "\"")),
+        definition: format!("FOREIGN KEY ({}) REFERENCES {}({})", text(r, 0).replace('\'', "\""), Dialect::SQLITE.ident(&text(r, 1)), text(r, 2).replace('\'', "\"")),
     }));
     let indexes: Vec<Object> = rows(session, format!(
         "select l.name, case when l.\"unique\" then 'unique' else '' end, m.sql, l.origin

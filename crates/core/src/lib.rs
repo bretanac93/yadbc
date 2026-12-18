@@ -5,6 +5,7 @@ pub mod auth;
 pub mod check;
 pub mod connections;
 pub mod csv;
+pub mod dialect;
 pub mod edit;
 pub mod explain;
 pub mod history;
@@ -25,6 +26,7 @@ mod tls;
 mod tests;
 
 pub use drivers::pg::Pg;
+pub use dialect::Dialect;
 pub use session::Session;
 pub use query::{Query, synthetic};
 pub use result::{Chunk, Event, ResultSet};

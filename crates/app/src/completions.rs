@@ -10,6 +10,7 @@ use crate::schema_tree::SchemaTree;
 
 pub struct SqlCompletions {
     pub sidebar: WeakEntity<SchemaTree>,
+    pub dialect: yadbc_core::Dialect,
 }
 
 impl CompletionProvider for SqlCompletions {
@@ -24,7 +25,7 @@ impl CompletionProvider for SqlCompletions {
         let invoked = trigger.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED;
         let sidebar = self.sidebar.upgrade();
         let schemas = schemas(sidebar.as_ref(), cx);
-        let found = complete(&rope.to_string(), offset, invoked, schemas);
+        let found = complete(&rope.to_string(), offset, invoked, schemas, self.dialect);
         let replace = lsp_types::Range::new(rope.offset_to_position(found.replace.start), rope.offset_to_position(found.replace.end));
         let items = found
             .items

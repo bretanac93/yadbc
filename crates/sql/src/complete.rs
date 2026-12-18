@@ -4,7 +4,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use yadbc_core::schema::{Schema, quote_ident};
+use yadbc_core::Dialect;
+use yadbc_core::schema::Schema;
 
 use crate::{statement_at, statements};
 
@@ -428,7 +429,8 @@ const MAX_ITEMS: usize = 100;
 
 /// Suggestions for the cursor at byte `offset`. `invoked` (Ctrl+Space) lists
 /// what fits even before anything is typed.
-pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) -> Completions {
+/// `dialect` quotes the names that need it.
+pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], dialect: Dialect) -> Completions {
     let before = &text[..offset.min(text.len())];
     let prefix_start = before.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
     let replace = prefix_start..before.len();
@@ -543,7 +545,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
     let items = found
         .into_iter()
         .take(MAX_ITEMS)
-        .map(|(label, (_, kind, detail))| Suggestion { label: quote_if_needed(&label), kind, detail })
+        .map(|(label, (_, kind, detail))| Suggestion { label: quote_if_needed(&label, dialect), kind, detail })
         .collect();
     Completions { replace, items }
 }
@@ -552,12 +554,12 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-/// Names that aren't plain lowercase identifiers need double quotes in SQL.
-fn quote_if_needed(name: &str) -> String {
+/// Names that aren't plain lowercase identifiers need quotes in SQL.
+fn quote_if_needed(name: &str, dialect: Dialect) -> String {
     let plain = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     // Keywords arrive here uppercased when the user types in caps; leave them be.
-    if plain || KEYWORDS.contains(&name.to_lowercase().as_str()) { name.to_string() } else { quote_ident(name) }
+    if plain || KEYWORDS.contains(&name.to_lowercase().as_str()) { name.to_string() } else { dialect.ident(name) }
 }
 
 #[cfg(test)]
@@ -612,7 +614,7 @@ mod tests {
     fn labels(sql: &str, schemas: &[Schema]) -> Vec<String> {
         let at = sql.find('|').expect("cursor");
         let text = sql.replace('|', "");
-        complete(&text, at, true, schemas).items.into_iter().map(|s| s.label).collect()
+        complete(&text, at, true, schemas, Dialect::POSTGRES).items.into_iter().map(|s| s.label).collect()
     }
 
     #[test]
@@ -645,7 +647,7 @@ mod tests {
         assert!(labels("select | from (select user_id as who from orders) s", &schemas).contains(&"who".to_string()));
         let detail = |sql: &str, label: &str| {
             let at = sql.find('|').unwrap();
-            complete(&sql.replace('|', ""), at, true, &schemas).items.into_iter().find(|s| s.label == label).map(|s| s.detail)
+            complete(&sql.replace('|', ""), at, true, &schemas, Dialect::POSTGRES).items.into_iter().find(|s| s.label == label).map(|s| s.detail)
         };
         assert_eq!(detail("select s.| from (select o.total as t from orders o) s", "t").as_deref(), Some("int4"));
         // Hovers: tables, columns through aliases, CTE columns.
@@ -663,6 +665,6 @@ mod tests {
         assert!(hover(&format!("{cte}select r.amo|unt from recent r")).unwrap().1.starts_with("**amount** int4\n\nfrom `recent`"));
         assert!(hover("select 1|0").is_none());
         // Nothing typed and not asked: nothing.
-        assert!(complete("select ", 7, false, &schemas).items.is_empty());
+        assert!(complete("select ", 7, false, &schemas, Dialect::POSTGRES).items.is_empty());
     }
 }

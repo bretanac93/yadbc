@@ -149,13 +149,14 @@ impl QueryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let dialect = session.dialect();
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
                 .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
                 ;
-            let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade() });
+            let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade(), dialect });
             state.lsp_mut().completion_provider = Some(sql.clone());
             state.lsp_mut().hover_provider = Some(sql);
             state
