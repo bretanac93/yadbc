@@ -93,5 +93,5 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 
 ## Skills
 
-- [Adding a database](.claude/skills/add-database/SKILL.md): every place a new
+- [Adding a database](.agents/skills/add-database/SKILL.md): every place a new
   driver plugs in, in order, and what MySQL taught us.
