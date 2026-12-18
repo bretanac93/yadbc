@@ -63,7 +63,7 @@ impl QueryView {
         };
         if self.table_view == 2 {
             return match &self.ddl {
-                Some(ddl) => Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full().into_any_element(),
+                Some(ddl) => div().flex_1().min_h_0().child(Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full()).into_any_element(),
                 None => div().into_any_element(),
             };
         }
@@ -113,7 +113,7 @@ impl QueryView {
         };
         v_flex()
             .id("structure")
-            .size_full()
+            .flex_1().min_h_0().w_full()
             .overflow_y_scroll()
             .pb_4()
             .when_some(structure.comment.clone(), |v, comment| v.child(div().px_2().pt_2().text_color(muted).child(comment)))

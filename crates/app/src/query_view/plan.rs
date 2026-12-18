@@ -33,7 +33,7 @@ impl QueryView {
             Ok(plan) => plan,
             Err(e) => {
                 return v_flex()
-                    .size_full()
+                    .flex_1().min_h_0().w_full()
                     .child(header("Plan".into()))
                     .child(div().p_3().text_color(cx.theme().danger).child(e.clone()))
                     .into_any_element();
@@ -99,7 +99,7 @@ impl QueryView {
                 )
         });
         v_flex()
-            .size_full()
+            .flex_1().min_h_0().w_full()
             .child(header(summary))
             .child(v_flex().id("plan").flex_1().min_h_0().overflow_y_scroll().children(steps))
             .into_any_element()
