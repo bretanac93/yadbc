@@ -98,6 +98,17 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn password_command_output_is_the_password() {
+        assert_eq!(run_password_command("echo tok:en").unwrap(), "tok:en");
+        assert_eq!(run_password_command("echo  spaced ").unwrap(), " spaced ");
+        let failed = run_password_command("echo nope >&2 & exit /b 3").unwrap_err();
+        assert!(failed.contains("nope"), "{failed}");
+        assert!(run_password_command("exit /b 0").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn password_command_output_is_the_password() {
         assert_eq!(run_password_command("printf 'tok:en\\n'").unwrap(), "tok:en");
         assert_eq!(run_password_command("echo ' spaced '").unwrap(), " spaced ");

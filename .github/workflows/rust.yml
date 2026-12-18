@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [master]
   push:
+    tags: ['v[0-9]*']
     branches: [master]
 
 permissions:
@@ -11,19 +12,62 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev libclang-dev
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt
       - name: Check formatting (advisory)
+        if: runner.os == 'Linux'
         continue-on-error: true
         run: cargo +stable fmt --all --check
       - name: Test workspace
-        run: cargo +stable test --locked --workspace
+        run: cargo +stable test --locked --workspace ${{ github.ref_type == 'tag' && '--release' || '' }}
+      - name: Package app and MCP server
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          cargo +stable build --release --locked --workspace
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          mkdir yadbc
+          cp target/release/{yadbc,yadbc-mcp}"$suffix" LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
+          tar -czf "yadbc-$RUNNER_OS-$RUNNER_ARCH.tar.gz" yadbc
+      - uses: actions/upload-artifact@v4
+        if: github.ref_type == 'tag'
+        with:
+          name: yadbc-${{ runner.os }}-${{ runner.arch }}
+          path: yadbc-*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish binaries and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum yadbc-*.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes yadbc-*.tar.gz SHA256SUMS
