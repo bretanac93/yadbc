@@ -373,7 +373,14 @@ impl Render for Workspace {
             .selected_index(self.active)
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)))
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
-                Tab::new().label(tab.read(cx).title()).suffix(
+                Tab::new()
+                    .label(tab.read(cx).title())
+                    // Middle click closes, as in browsers and editors.
+                    .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close(i, window, cx);
+                    }))
+                    .suffix(
                     Button::new(("close-tab", i))
                         .ghost()
                         .xsmall()
