@@ -12,6 +12,7 @@ use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
 use tokio::sync::Mutex;
 
+use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::Trust;
@@ -201,21 +202,23 @@ impl Mysql {
     }
 
     /// Prepares `sql` without running it: the server parses it and checks names.
-    pub(crate) async fn check(&self, sql: String) -> Result<(), (String, Option<usize>)> {
+    pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
         let this = self.clone();
+        let other = |message: String| CheckError { message, at: None, missing: false };
         RT.spawn(async move {
             let mut conn = this.conn.lock().await;
             match conn.prep(&sql).await {
-                Ok(stmt) => conn.close(stmt).await.map_err(|e| (this.note(e), None)),
+                Ok(stmt) => conn.close(stmt).await.map_err(|e| other(this.note(e))),
                 Err(e) => {
+                    // No such table, column or database.
+                    let missing = matches!(&e, mysql_async::Error::Server(s) if [1146, 1054, 1049].contains(&s.code));
                     let message = this.note(e);
-                    let at = position(&message, &sql);
-                    Err((message, at))
+                    Err(CheckError { at: position(&message, &sql), message, missing })
                 }
             }
         })
         .await
-        .map_err(|e| (e.to_string(), None))?
+        .map_err(|e| other(e.to_string()))?
     }
 
     /// The first column of each row of `sql`'s last result, inside a transaction

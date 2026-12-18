@@ -28,6 +28,7 @@ use crate::history_panel::Recorder;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
+mod checking;
 mod editing;
 mod execution;
 mod grid;
@@ -762,19 +763,12 @@ impl QueryView {
                     Err(_) => return,
                 },
             };
-            let Err((message, at)) = yadbc_core::check::check(&checker, &sql).await else { return };
+            let Err(error) = yadbc_core::check::check(&checker, &sql).await else { return };
             let _ = this.update(cx, |this, cx| {
-                let text = this.editor.read(cx).value();
-                // Typing went on: the result is about text that's gone.
-                if text.get(start..start + sql.len()) != Some(sql.as_str()) || this.running() {
-                    return;
+                let at = checking::underline_at(&this.editor.read(cx).value(), start, &sql, &error);
+                if let Some(at) = at.filter(|_| !this.running()) {
+                    this.mark_error(at, error.message, cx);
                 }
-                // Probably made by an earlier statement that hasn't run yet.
-                let missing = ["does not exist", "no such table", "no such column"].iter().any(|m| message.contains(m));
-                if missing && text.to_lowercase().contains("create ") {
-                    return;
-                }
-                this.mark_error(start + at.unwrap_or(0), message, cx);
             });
         }));
     }

@@ -7,9 +7,19 @@ use crate::Session;
 /// only when run: Postgres can't prepare them.
 const PREPARABLE: [&str; 8] = ["select", "insert", "update", "delete", "with", "values", "table", "merge"];
 
-/// Checks one statement. Err is the database's message and the byte offset in
-/// `sql` it points at, when it says. Awaitable from any executor.
-pub async fn check(session: &Session, sql: &str) -> Result<(), (String, Option<usize>)> {
+/// What the database found wrong with a statement.
+#[derive(Debug, PartialEq)]
+pub struct CheckError {
+    pub message: String,
+    /// The byte offset in the statement it points at, when it says.
+    pub at: Option<usize>,
+    /// It names a table, column or schema that doesn't exist: maybe one the
+    /// script creates before this statement runs. Each driver knows its codes.
+    pub missing: bool,
+}
+
+/// Checks one statement. Awaitable from any executor.
+pub async fn check(session: &Session, sql: &str) -> Result<(), CheckError> {
     let first = sql.split(|c: char| !c.is_alphanumeric() && c != '_').find(|w| !w.is_empty()).unwrap_or("");
     if !PREPARABLE.iter().any(|w| first.eq_ignore_ascii_case(w)) {
         return Ok(());
@@ -20,10 +30,7 @@ pub async fn check(session: &Session, sql: &str) -> Result<(), (String, Option<u
         Session::Mysql(my) => my.check(sql.to_string()).await,
         Session::Synthetic { .. } => Ok(()),
     };
-    result.map_err(|(message, at)| {
-        let at = at.or_else(|| named(&message, sql));
-        (message, at)
-    })
+    result.map_err(|e| CheckError { at: e.at.or_else(|| named(&e.message, sql)), ..e })
 }
 
 /// Where the object an error names ("no such column: nme") is in `sql`, for
@@ -51,16 +58,16 @@ mod tests {
     fn checks(session: &Session) {
         let check = |sql: &str| RT.block_on(check(session, sql));
         assert_eq!(check("select a from yadbc_check where a > 1"), Ok(()));
-        let (message, at) = check("select nope from yadbc_check").unwrap_err();
-        assert!(message.contains("nope"), "{message}");
-        assert_eq!(at, Some(7), "{message}");
-        let (_, at) = check("select a frm yadbc_check").unwrap_err();
-        assert_eq!(at, Some(13), "the word after the typo");
-        assert!(check("insert into missing values (1)").is_err());
+        let e = check("select nope from yadbc_check").unwrap_err();
+        assert!(e.message.contains("nope"), "{e:?}");
+        assert_eq!((e.at, e.missing), (Some(7), true), "{e:?}");
+        let e = check("select a frm yadbc_check").unwrap_err();
+        assert_eq!((e.at, e.missing), (Some(13), false), "the word after the typo: {e:?}");
+        assert!(check("insert into missing values (1)").unwrap_err().missing);
         // SQLite gives no offset for this one; the name is found instead.
-        let (message, at) = check("update yadbc_check set aa = 1").unwrap_err();
-        assert_eq!(at, Some(23), "{message}");
-        assert!(!message.contains("update"), "just the message: {message}");
+        let e = check("update yadbc_check set aa = 1").unwrap_err();
+        assert_eq!((e.at, e.missing), (Some(23), true), "{e:?}");
+        assert!(!e.message.contains("update"), "just the message: {e:?}");
         // Not run: the row isn't there after.
         assert_eq!(check("insert into yadbc_check values (5)"), Ok(()));
         // Not preparable: left for the run.

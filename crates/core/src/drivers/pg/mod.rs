@@ -7,6 +7,7 @@ pub(crate) mod structure;
 use std::sync::Arc;
 use std::thread;
 
+use crate::check::CheckError;
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
 use crate::connections::{ServerSettings, SslMode};
@@ -56,16 +57,21 @@ const READ_ONLY: &str = "-c default_transaction_read_only=on";
 impl Pg {
     /// Prepares `sql` without running it: the server parses it and checks names
     /// and types. Err is the server's message and where in `sql` it points.
-    pub(crate) async fn check(&self, sql: String) -> Result<(), (String, Option<usize>)> {
+    pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
+        use tokio_postgres::error::SqlState;
         let client = self.client.clone();
         RT.spawn(async move {
             // Dropping the statement closes it on the server.
-            client.prepare(&sql).await.map(drop).map_err(|e| (pg_position(&e, &sql), pg_err(e)))
+            client.prepare(&sql).await.map(drop).map_err(|e| {
+                let missing = [SqlState::UNDEFINED_TABLE, SqlState::UNDEFINED_COLUMN, SqlState::INVALID_SCHEMA_NAME];
+                let missing = e.code().is_some_and(|c| missing.contains(c));
+                CheckError { at: pg_position(&e, &sql), message: pg_err(e), missing }
+            })
         })
         .await
-        .map_err(|e| (e.to_string(), None))?
-        .map_err(|(at, message)| (message, at))
+        .map_err(|e| CheckError { message: e.to_string(), at: None, missing: false })?
     }
+
     /// The databases on the server this user can connect to.
     pub(crate) async fn databases(&self) -> Result<Vec<String>, String> {
         let rs = crate::schema::collect(self.query(
