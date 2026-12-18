@@ -18,6 +18,11 @@ on:
 permissions:
   contents: read
 
+env:
+  # The release profile keeps line tables for local profiling; shipped
+  # binaries don't need them (4x smaller). Symbols stay for backtraces.
+  CARGO_PROFILE_RELEASE_STRIP: debuginfo
+
 jobs:
   linux:
     strategy:
