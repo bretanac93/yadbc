@@ -60,6 +60,7 @@
 
             nativeBuildInputs = with pkgs; [
               pkg-config
+              patchelf
             ];
 
             buildInputs = with pkgs; [
@@ -77,6 +78,28 @@
               fontconfig
               freetype
             ];
+
+            # GPUI loads Wayland (and wgpu loads Vulkan/EGL) with dlopen at
+            # runtime, so they are not DT_NEEDED and nixpkgs' shrink-rpath
+            # drops them from RUNPATH -- the app then panics with "failed to
+            # connect to Wayland compositor: The wayland library could not
+            # be loaded" unless LD_LIBRARY_PATH happens to cover it.
+            # Put the dlopened libraries back on the rpath explicitly.
+            postFixup = ''
+              patchelf --add-rpath ${pkgs.lib.makeLibraryPath (
+                with pkgs;
+                [
+                  wayland
+                  vulkan-loader
+                  libglvnd
+                  libxkbcommon
+                  libx11
+                  libxcb
+                  fontconfig
+                  freetype
+                ]
+              )} $out/bin/yadbc
+            '';
 
             meta = {
               description = "A native SQL client (PostgreSQL, SQLite) in Rust with GPUI";
