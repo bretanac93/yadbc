@@ -9,7 +9,7 @@ cargo run --release -- pg 'postgres://user:pw@host/db' 'select ...'
 cargo run --release -- sqlite ./file.db 'select ...'
 ```
 
-In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything (each statement that returns rows gets its own "Result N" tab above the grid), Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Ctrl+Space opens autocomplete, which also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move through it. It offers keywords and the loaded tables and columns, the statement's own tables first. `alias.` lists that table's columns (aliases, `schema.table` and `with` names are read with a tree-sitter SQL parse of the statement; a table without a schema is looked up along the connection's search_path).
+In the editor: Ctrl+Enter runs the selection or the statement under the cursor, Ctrl+Shift+Enter runs everything (each statement that returns rows gets its own "Result N" tab above the grid), Esc cancels a running query. Errors underline the spot in the editor when the database reports one. A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. Format (Ctrl+Shift+F) lays out the selection, or all the SQL, one clause per line; Undo takes it back, and functions and other dollar-quoted bodies are left as written. Ctrl+Space opens autocomplete, which also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move through it. It offers keywords and the loaded tables and columns, the statement's own tables first. `alias.` lists that table's columns (aliases, `schema.table` and `with` names are read with a tree-sitter SQL parse of the statement; a table without a schema is looked up along the connection's search_path).
 
 The **Vim** button above the editor turns on vim keys (saved for next time; the mode shows next to it, and normal mode has a block cursor): normal, insert, visual and visual line modes, counts, `h j k l w b e 0 ^ $ gg G f t`, `d c y` with motions and `iw aw i" i' i(` text objects, `dd cc yy x D C s S p P J r o O u Ctrl+R`. Shortcuts with Ctrl (run, copy, autocomplete) keep working in every mode; Ctrl+Enter in visual mode runs the selection. Not there: `.`, named registers, marks, macros, `:` commands, `/` search.
 
@@ -55,7 +55,7 @@ claude mcp add yadbc -- "$PWD/target/release/yadbc-mcp"
 ## Layout
 
 - `crates/core`: drivers, chunked result storage, saved connections. No UI. `Session` is an open connection and routes each call to its driver (`pg.rs`, `sqlite.rs`); `query.rs` streams a running query's events, `result.rs` stores them.
-- `crates/sql`: SQL text understanding: statements, `:name` parameters, autocomplete (tree-sitter for the tables a statement uses). No UI.
+- `crates/sql`: SQL text understanding: statements, `:name` parameters, formatting (the `sqlformat` crate), autocomplete (tree-sitter for the tables a statement uses). No UI.
 - `crates/mcp`: the MCP server, on top of core.
 - `crates/app`: the GPUI app (`gpui-kit`). `query_view/` holds a tab: grid, parameters, editing, rendering, and `Execution`, a run's state with no UI. `vim/` is vim mode: the key logic on plain text, and the editor glue. `connection_form.rs` checks the connection form's values.
 

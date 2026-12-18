@@ -156,6 +156,11 @@ fn main() {
         )]);
         // The editor has no default shortcut for suggestions.
         workspace::bind_keys(cx);
+        cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") { "cmd-shift-f" } else { "ctrl-shift-f" },
+            query_view::FormatSql,
+            Some("Input && mode == editor"),
+        )]);
         cx.bind_keys([KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor"))]);
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },

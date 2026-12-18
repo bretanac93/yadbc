@@ -6,6 +6,7 @@ edition.workspace = true
 # SQL text understanding for the editor (and the MCP server later): statements,
 # parameters, what the cursor is in. No UI types.
 [dependencies]
+sqlformat = "0.5.1"
 tree-sitter = "0.27"
 tree-sitter-sequel = "0.3"
 yadbc-core = { path = "../core" }

@@ -30,6 +30,14 @@ impl Render for QueryView {
                 )
             })
             .child(div().flex_1())
+            .child(
+                Button::new("format")
+                    .small()
+                    .ghost()
+                    .label("Format")
+                    .tooltip("Format the selection, or all (Ctrl+Shift+F)")
+                    .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
+            )
             .map(|bar| {
                 if running {
                     bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
@@ -49,6 +57,7 @@ impl Render for QueryView {
         v_flex()
             .size_full()
             .text_sm()
+            .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
             // Esc cancels a running query; otherwise the editor gets it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {

@@ -31,6 +31,26 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
     out
 }
 
+/// `sql` laid out one clause per line, statements a blank line apart. Keywords
+/// keep their case. A statement with a dollar-quoted body (a function, a `do`
+/// block) is left as written: its body is text the formatter would reflow.
+pub fn format(sql: &str) -> String {
+    let options = sqlformat::FormatOptions { lines_between_queries: 2, ..Default::default() };
+    let formatted: Vec<String> = statements(sql)
+        .into_iter()
+        .map(|r| match has_dollar_quote(&sql[r.clone()]) {
+            true => sql[r].to_string(),
+            false => sqlformat::format(&sql[r], &sqlformat::QueryParams::None, &options),
+        })
+        .collect();
+    let end = if sql.trim_end().ends_with(';') { ";" } else { "" };
+    formatted.join(";\n\n") + end
+}
+
+fn has_dollar_quote(sql: &str) -> bool {
+    sql.match_indices('$').any(|(i, _)| skip_dollar_quote(sql, i) != i + 1)
+}
+
 /// Calls `code` with the index of each byte outside quotes, comments and dollar
 /// quotes; it returns where to continue.
 fn scan(sql: &str, mut code: impl FnMut(usize) -> usize) {
@@ -176,6 +196,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn formats_statements_and_leaves_function_bodies_alone() {
+        let body = "create function f() returns int as $$ select  1 $$ language sql";
+        let sql = format!("select a, :p::int from t where x = 'a;b' order by a;\n{body};");
+        assert_eq!(
+            format(&sql),
+            format!("select\n  a,\n  :p::int\nfrom\n  t\nwhere\n  x = 'a;b'\norder by\n  a;\n\n{body};")
+        );
+        assert_eq!(format("  "), "");
+    }
+
+    #[test]
     fn parameters_skip_casts_strings_and_comments() {
         let sql = "select :a::int, ':no', \"x:no\", x:y, $$ :no $$ -- :no\n/* :no */ from t where c = :cat_2 and d = :é";
         let names: Vec<_> = parameters(sql).into_iter().map(|(r, n)| (sql[r].to_string(), n)).collect();
@@ -255,3 +286,4 @@ mod tests {
         assert_eq!(statement_at("  ", 1), None);
     }
 }
+

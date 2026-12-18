@@ -43,7 +43,7 @@ pub use params::ParamStore;
 /// holding the rest, because nothing reads the stream until then.
 const ROW_CAP: usize = 50_000;
 
-actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight]);
+actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql]);
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
@@ -256,6 +256,23 @@ impl QueryView {
     pub fn run_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         self.set_sql(sql, window, cx);
         self.run(Run::Editor { current: false }, window, cx);
+    }
+
+    /// Formats the selection, or all of the editor's SQL; Undo takes it back.
+    fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            let text = e.value().to_string();
+            let range = match e.selected_range() {
+                r if r.is_empty() => 0..text.len(),
+                r => r,
+            };
+            let formatted = yadbc_sql::format(&text[range.clone()]);
+            if formatted.is_empty() || formatted == text[range.clone()] {
+                return;
+            }
+            e.set_selected_range(range, cx);
+            e.replace(formatted, window, cx);
+        });
     }
 
     pub fn set_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
