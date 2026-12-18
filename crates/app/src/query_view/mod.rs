@@ -32,6 +32,7 @@ mod editing;
 mod execution;
 mod grid;
 mod params;
+mod plan;
 mod render;
 
 use execution::{Execution, Step};
@@ -43,7 +44,7 @@ pub use params::ParamStore;
 /// holding the rest, because nothing reads the stream until then.
 const ROW_CAP: usize = 50_000;
 
-actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql]);
+actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql]);
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
@@ -91,6 +92,9 @@ pub struct QueryView {
     confirm: Option<(Run, String, Vec<String>)>,
     /// SQL the user chose to run anyway; it runs without asking again.
     confirmed: Option<String>,
+    /// The last Explain's plan, shown instead of the results until something runs.
+    plan: Option<Result<yadbc_core::explain::Plan, String>>,
+    _explaining: Option<Task<()>>,
     /// Browsing a table page by page, rather than running the editor's SQL.
     browse: Option<Browse>,
     filter: Entity<InputState>,
@@ -221,6 +225,8 @@ impl QueryView {
             run_after: None,
             confirm: None,
             confirmed: None,
+            plan: None,
+            _explaining: None,
             browse: None,
             filter,
             pk: None,
@@ -376,6 +382,48 @@ impl QueryView {
         self.exec.is_running()
     }
 
+    /// The SQL to run from the editor, trimmed, and where it starts: the selection,
+    /// else with `current` the statement under the cursor, else everything.
+    fn editor_sql(&self, current: bool, cx: &App) -> Option<(String, usize)> {
+        let editor = self.editor.read(cx);
+        let text = editor.value();
+        let selection = editor.selected_range();
+        let range = if !selection.is_empty() {
+            selection
+        } else if current {
+            statement_at(&text, editor.cursor())?
+        } else {
+            0..text.len()
+        };
+        let sql = text[range.clone()].trim();
+        let start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
+        (!sql.is_empty()).then(|| (sql.to_string(), start))
+    }
+
+    /// Shows how the database runs the selection or the statement under the cursor.
+    fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running() || self.exec.is_paused() || self.unsaved(cx) {
+            return;
+        }
+        let Some((sql, _)) = self.editor_sql(true, cx) else { return };
+        self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
+        let Some(sql) = self.bind_parameters(sql, false, window, cx) else { return };
+        if yadbc_sql::statements(&sql).len() > 1 {
+            self.plan = Some(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
+            return cx.notify();
+        }
+        self.plan = None;
+        let session = self.session.clone();
+        self._explaining = Some(cx.spawn(async move |this, cx| {
+            let plan = yadbc_core::explain::explain(&session, &sql).await;
+            let _ = this.update(cx, |this, cx| {
+                this.plan = Some(plan);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
         if self.exec.is_paused() {
             // Stop the paused query first: a connection runs one query at a time.
@@ -402,22 +450,8 @@ impl QueryView {
             }
             (Run::Browse, None) => return,
             (Run::Editor { current }, _) => {
-                let editor = self.editor.read(cx);
-                let text = editor.value();
-                let selection = editor.selected_range();
-                let range = if !selection.is_empty() {
-                    Some(selection)
-                } else if current {
-                    statement_at(&text, editor.cursor())
-                } else {
-                    Some(0..text.len())
-                };
-                let range = range.unwrap_or_default();
-                let sql = text[range.clone()].trim().to_string();
-                if sql.is_empty() {
-                    return;
-                }
-                self.sql_start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
+                let Some((sql, start)) = self.editor_sql(current, cx) else { return };
+                self.sql_start = start;
                 sql
             }
         };
@@ -431,6 +465,7 @@ impl QueryView {
             return;
         }
         self.last_run = what;
+        (self.plan, self._explaining) = (None, None);
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
             Some(sql) => sql,

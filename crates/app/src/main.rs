@@ -157,6 +157,11 @@ fn main() {
         // The editor has no default shortcut for suggestions.
         workspace::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(
+            if cfg!(target_os = "macos") { "cmd-shift-e" } else { "ctrl-shift-e" },
+            query_view::ExplainSql,
+            Some("Input && mode == editor"),
+        )]);
+        cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-shift-f" } else { "ctrl-shift-f" },
             query_view::FormatSql,
             Some("Input && mode == editor"),

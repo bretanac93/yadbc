@@ -5,6 +5,7 @@ pub mod auth;
 pub mod connections;
 pub mod csv;
 pub mod edit;
+pub mod explain;
 pub mod history;
 pub mod params;
 pub mod schema;

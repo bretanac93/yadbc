@@ -31,6 +31,15 @@ impl Render for QueryView {
             })
             .child(div().flex_1())
             .child(
+                Button::new("explain")
+                    .small()
+                    .ghost()
+                    .label("Explain")
+                    .tooltip("How the database runs the statement under the cursor (Ctrl+Shift+E)")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
+            )
+            .child(
                 Button::new("format")
                     .small()
                     .ghost()
@@ -58,6 +67,7 @@ impl Render for QueryView {
             .size_full()
             .text_sm()
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
+            .on_action(cx.listener(|this, _: &ExplainSql, window, cx| this.explain(window, cx)))
             // Esc cancels a running query; otherwise the editor gets it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {
@@ -88,9 +98,15 @@ impl Render for QueryView {
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
-                            .child(match self.exec.error() {
-                                Some(message) => self.render_error(message, cx).into_any_element(),
-                                None => div()
+                            .child(match (&self.plan, self.exec.error()) {
+                                (Some(plan), _) => self.render_plan(plan, cx).into_any_element(),
+                                (None, _) if self._explaining.is_some() => div()
+                                    .p_3()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Explaining…")
+                                    .into_any_element(),
+                                (None, Some(message)) => self.render_error(message, cx).into_any_element(),
+                                (None, None) => div()
                                     .flex_1()
                                     .min_h_0()
                                     .font_family(cx.theme().mono_font_family.clone())
