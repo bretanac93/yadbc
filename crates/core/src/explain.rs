@@ -51,7 +51,7 @@ pub async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
     match session {
         Session::Pg(_) => pg::explain::explain(session, sql).await,
         Session::Mysql(my) => mysql::explain::explain(my, sql).await,
-        Session::Sqlite { .. } => sqlite::explain::explain(session, sql).await,
+        Session::Sqlite(_) => sqlite::explain::explain(session, sql).await,
         Session::Synthetic { .. } => Err("Generated rows have no plan.".into()),
     }
 }
@@ -83,7 +83,7 @@ mod tests {
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (a int, b int); create table u (a int)").unwrap();
-        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
         let plan = RT.block_on(explain(&session, "select * from t where a in (select a from u) order by b;")).unwrap();
         let titles: Vec<&str> = plan.roots.iter().map(|n| n.title.as_str()).collect();
         assert!(titles.iter().any(|t| t.starts_with("SCAN t")), "{titles:?}");

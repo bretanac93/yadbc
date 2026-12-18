@@ -144,7 +144,7 @@ fn parse_args(cx: &App) -> Start {
         }
         Some("sqlite") => {
             let (Some(path), Some(sql)) = (arg(1), arg(2)) else { usage() };
-            Start::Query { title: "sqlite", open: Box::new(move || Task::ready(Ok(Session::Sqlite { path, read_only: false }))), sql }
+            Start::Query { title: "sqlite", open: Box::new(move || Task::ready(Ok(Session::Sqlite(yadbc_core::Sqlite::new(path))))), sql }
         }
         Some(_) => usage(),
     }

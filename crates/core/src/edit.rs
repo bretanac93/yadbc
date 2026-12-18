@@ -96,7 +96,7 @@ mod tests {
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap();
-        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
         roundtrip(
             &session,
             "main",

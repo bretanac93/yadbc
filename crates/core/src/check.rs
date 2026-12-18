@@ -26,7 +26,7 @@ pub async fn check(session: &Session, sql: &str) -> Result<(), CheckError> {
     }
     let result = match session {
         Session::Pg(pg) => pg.check(sql.to_string()).await,
-        Session::Sqlite { path, .. } => crate::drivers::sqlite::check(path.clone(), sql.to_string()).await,
+        Session::Sqlite(lite) => lite.check(sql.to_string()).await,
         Session::Mysql(my) => my.check(sql.to_string()).await,
         Session::Synthetic { .. } => Ok(()),
     };
@@ -82,7 +82,7 @@ mod tests {
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap().execute_batch("create table yadbc_check (a int)").unwrap();
-        checks(&Session::Sqlite { path: path.to_string_lossy().into(), read_only: false });
+        checks(&Session::Sqlite(crate::Sqlite::new(path.to_string_lossy())));
     }
 
     /// YADBC_TEST_MYSQL.

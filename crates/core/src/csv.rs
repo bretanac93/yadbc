@@ -133,7 +133,7 @@ mod tests {
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap();
-        sessions.push((Session::Sqlite { path: path.to_string_lossy().into(), read_only: false }, "main"));
+        sessions.push((Session::Sqlite(crate::Sqlite::new(path.to_string_lossy())), "main"));
         if let Ok(url) = std::env::var("YADBC_TEST_PG") {
             sessions.push((Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap()), "public"));
         }
@@ -165,7 +165,7 @@ mod tests {
             assert_eq!(RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_csv".into()))).unwrap().get(0, 0), Some("1202"));
             run("drop table yadbc_csv");
         }
-        assert!(inserts(&Session::Sqlite { path: String::new(), read_only: false }, "main", "t", &read("a,b\n1").unwrap()).unwrap_err().contains("Row 2"));
+        assert!(inserts(&Session::Sqlite(crate::Sqlite::new(String::new())), "main", "t", &read("a,b\n1").unwrap()).unwrap_err().contains("Row 2"));
     }
 
     #[test]

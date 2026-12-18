@@ -31,7 +31,7 @@ pub use dialect::Dialect;
 pub use session::Session;
 pub use query::{Query, synthetic};
 pub use result::{Chunk, Event, ResultSet};
-pub use drivers::sqlite::sqlite;
+pub use drivers::sqlite::{Sqlite, sqlite};
 pub use tls::{ClientCert, Trust};
 
 pub use async_channel::{Receiver, Sender};

@@ -66,7 +66,7 @@ impl Session {
         let (sql, objects) = match self {
             Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS),
             Session::Mysql(_) => (mysql::schema::COLUMNS, mysql::schema::OBJECTS),
-            Session::Sqlite { .. } => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS),
+            Session::Sqlite(_) => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
         let mut schemas = build(&collect(self.query(sql.to_string())).await?);
@@ -235,7 +235,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
         let schemas = RT.block_on(session.schema()).unwrap();
         assert_eq!(schemas.len(), 1);
         let tables = &schemas[0].tables;

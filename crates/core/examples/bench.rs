@@ -69,7 +69,7 @@ fn main() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("bench.db");
     std::fs::File::create(&path).unwrap();
-    let sqlite = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
+    let sqlite = Session::Sqlite(yadbc_core::Sqlite::new(path.to_string_lossy()));
     run("sqlite", &sqlite, &SQLITE_SQL.replace("{N}", &n.to_string()));
     if let Ok(url) = std::env::var("YADBC_TEST_PG") {
         let pg = Session::Pg(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(yadbc_core::Pg::connect_url(&url)).unwrap());

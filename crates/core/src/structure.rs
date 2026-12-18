@@ -38,7 +38,7 @@ pub async fn structure(session: &Session, schema: &str, table: &str) -> Result<S
     match session {
         Session::Pg(_) => pg::structure::structure(session, schema, table).await,
         Session::Mysql(_) => mysql::structure::structure(session, schema, table).await,
-        Session::Sqlite { .. } => sqlite::structure::structure(session, table).await,
+        Session::Sqlite(_) => sqlite::structure::structure(session, table).await,
         Session::Synthetic { .. } => Err("Generated rows have no table.".into()),
     }
 }
@@ -82,7 +82,7 @@ mod tests {
                  create trigger orders_touch after insert on orders begin select 1; end;",
             )
             .unwrap();
-        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
         let s = RT.block_on(structure(&session, "main", "orders")).unwrap();
         assert_eq!(s.kind, "table");
         let total = &s.columns[2];

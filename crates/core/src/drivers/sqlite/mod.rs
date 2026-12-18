@@ -18,6 +18,43 @@ pub(crate) fn sqlite_open(path: &str, read_only: bool) -> rusqlite::Result<rusql
     rusqlite::Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
 }
 
+/// A SQLite database file. Each query opens its own connection.
+#[derive(Clone)]
+pub struct Sqlite {
+    pub path: String,
+    /// Opens it read-only.
+    pub read_only: bool,
+}
+
+impl Sqlite {
+    /// The file at `path`, writable.
+    pub fn new(path: impl Into<String>) -> Self {
+        Self { path: path.into(), read_only: false }
+    }
+
+    /// Fails unless the file at `path` exists and is a SQLite database.
+    pub(crate) async fn open(path: &str, read_only: bool) -> Result<Self, String> {
+        check_database(path).await?;
+        Ok(Self { path: path.into(), read_only })
+    }
+
+    pub(crate) fn query(&self, sql: String) -> Query {
+        sqlite_query(self.path.clone(), sql, self.read_only)
+    }
+
+    pub(crate) fn query_read_only(&self, sql: String) -> Query {
+        sqlite_query(self.path.clone(), sql, true)
+    }
+
+    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
+        execute_atomically(self.path.clone(), sql).await
+    }
+
+    pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
+        check(self.path.clone(), sql).await
+    }
+}
+
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
 // ponytail: opens a connection per query; keep one per saved connection once
 // those exist.

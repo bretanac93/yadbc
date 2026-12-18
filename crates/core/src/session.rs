@@ -3,6 +3,7 @@
 
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
+use crate::drivers::sqlite::Sqlite;
 use crate::{Pg, Query};
 
 /// An open connection that queries can run on.
@@ -10,8 +11,7 @@ use crate::{Pg, Query};
 pub enum Session {
     Pg(Pg),
     Mysql(Mysql),
-    /// A database file; `read_only` opens it so.
-    Sqlite { path: String, read_only: bool },
+    Sqlite(Sqlite),
     /// Generated rows for benchmarks; ignores the SQL.
     Synthetic { rows: usize, cols: usize },
 }
@@ -58,10 +58,7 @@ impl Session {
         match &conn.kind {
             Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?)),
             Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?)),
-            Kind::Sqlite { path } => {
-                crate::drivers::sqlite::check_database(path).await?;
-                Ok(Session::Sqlite { path: path.clone(), read_only: conn.read_only })
-            }
+            Kind::Sqlite { path } => Ok(Session::Sqlite(Sqlite::open(path, conn.read_only).await?)),
         }
     }
 
@@ -69,7 +66,7 @@ impl Session {
         match self {
             Session::Pg(pg) => pg.query(sql),
             Session::Mysql(my) => my.query(sql),
-            Session::Sqlite { path, read_only } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, *read_only),
+            Session::Sqlite(lite) => lite.query(sql),
             Session::Synthetic { rows, cols } => crate::synthetic(*rows, *cols),
         }
     }
@@ -80,7 +77,7 @@ impl Session {
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
             Session::Mysql(my) => my.query_read_only(sql),
-            Session::Sqlite { path, .. } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, true),
+            Session::Sqlite(lite) => lite.query_read_only(sql),
             Session::Synthetic { .. } => self.query(sql),
         }
     }
@@ -90,7 +87,7 @@ impl Session {
         match self {
             Session::Pg(_) | Session::Synthetic { .. } => crate::Dialect::POSTGRES,
             Session::Mysql(_) => crate::Dialect::MYSQL,
-            Session::Sqlite { .. } => crate::Dialect::SQLITE,
+            Session::Sqlite(_) => crate::Dialect::SQLITE,
         }
     }
 
@@ -108,7 +105,7 @@ impl Session {
         match self {
             Session::Pg(pg) => pg.is_read_only(),
             Session::Mysql(my) => my.is_read_only(),
-            Session::Sqlite { read_only, .. } => *read_only,
+            Session::Sqlite(lite) => lite.read_only,
             Session::Synthetic { .. } => false,
         }
     }
@@ -122,7 +119,7 @@ impl Session {
         match self {
             Session::Pg(pg) => pg.execute_atomically(sql).await,
             Session::Mysql(my) => my.execute_atomically(sql).await,
-            Session::Sqlite { path, .. } => crate::drivers::sqlite::execute_atomically(path.clone(), sql).await,
+            Session::Sqlite(lite) => lite.execute_atomically(sql).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
     }
@@ -164,7 +161,7 @@ mod tests {
         assert_eq!(rs.get(0, 0), Some("yadbc_other"));
         assert!(other.is_read_only());
         drop(other);
-        assert!(RT.block_on(Session::Sqlite { path: String::new(), read_only: false }.databases()).is_none());
+        assert!(RT.block_on(Session::Sqlite(crate::Sqlite::new(String::new())).databases()).is_none());
         RT.block_on(pg.apply(vec!["drop database yadbc_other".into()])).unwrap();
     }
 
