@@ -5,9 +5,15 @@ name: Release
 # updates the Homebrew tap and Chocolatey when their secrets are set:
 #   HOMEBREW_TAP_TOKEN: a token that can push to bretanac93/homebrew-tap
 #   CHOCO_API_KEY: a chocolatey.org API key
+# PRs that change packaging build the packages too, without publishing.
 on:
   push:
     tags: ['v[0-9]*']
+  pull_request:
+    branches: [master]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'packaging/**'
 
 permissions:
   contents: read
@@ -24,6 +30,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check the tag matches the version
+        if: github.ref_type == 'tag'
         run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)"
       - name: Install build dependencies
         run: |
@@ -75,7 +82,7 @@ jobs:
           done
       - name: Universal yadbc.app
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
           app=yadbc.app/Contents
           mkdir -p $app/MacOS $app/Resources
           for bin in yadbc yadbc-mcp; do
@@ -113,7 +120,7 @@ jobs:
       - run: cargo build --release --locked --workspace
       - name: Zip and Chocolatey package
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
           mkdir yadbc
           cp target/release/yadbc.exe target/release/yadbc-mcp.exe LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
           7z a yadbc-windows-x86_64.zip ./yadbc/*
@@ -132,6 +139,7 @@ jobs:
           retention-days: 1
 
   release:
+    if: github.ref_type == 'tag'
     needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     permissions:
@@ -164,7 +172,7 @@ jobs:
       - name: Update the cask in bretanac93/homebrew-tap
         if: env.TOKEN != ''
         run: |
-          version=${GITHUB_REF_NAME#v}
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
           sha=$(sha256sum yadbc-macos-universal.zip | cut -d' ' -f1)
           git clone "https://x-access-token:$TOKEN@github.com/bretanac93/homebrew-tap" tap
           mkdir -p tap/Casks
