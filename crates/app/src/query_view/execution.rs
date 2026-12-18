@@ -1,0 +1,306 @@
+//! One run of a query: its phase, result sets and timings. No UI: the view
+//! feeds it the query's events and does what each [`Step`] says.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use yadbc_core::{Chunk, Event, Query, Receiver, ResultSet};
+
+use super::{fmt_count, rss_mb};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Phase {
+    /// Nothing has run yet.
+    #[default]
+    Idle,
+    Running,
+    /// Stopped reading at the row cap; the rest waits on the server.
+    Paused,
+    /// `rows`: returned, or affected for a statement with no result.
+    Done { elapsed: Duration, rows: u64 },
+    Failed { message: String, elapsed: Duration },
+    /// Stopped by the user. The rows read before stay.
+    Canceled,
+}
+
+/// What the view does after an event.
+pub(super) enum Step {
+    /// Nothing beyond redrawing.
+    Nothing,
+    /// A new result began and the grid should follow it: call [`Execution::show`].
+    Follow(usize),
+    /// Rows for the result in the grid; `first`: its first ones.
+    GridRows { chunk: Chunk, first: bool },
+    /// The run ended. `rows`, for history: shown, or affected; `error` with where it points in the SQL.
+    Ended { rows: Option<u64>, error: Option<(String, Option<usize>)> },
+}
+
+#[derive(Default)]
+pub(super) struct Execution {
+    query: Option<Query>,
+    phase: Phase,
+    started: Option<Instant>,
+    first_rows: Option<Duration>,
+    /// Every result set of the run. The one in the grid is lent to it, leaving an
+    /// empty one here: one owner each, so appending rows never copies.
+    results: Vec<Arc<ResultSet>>,
+    /// Rows read into each result, the lent one included.
+    rows: Vec<usize>,
+    /// Which result the grid holds.
+    shown: Option<usize>,
+}
+
+impl Execution {
+    pub(super) fn start(query: Query) -> Self {
+        Self { query: Some(query), phase: Phase::Running, started: Some(Instant::now()), ..Self::default() }
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.phase == Phase::Running
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.phase == Phase::Paused
+    }
+
+    pub(super) fn is_done(&self) -> bool {
+        matches!(self.phase, Phase::Done { .. })
+    }
+
+    /// Stopped before the end: what's loaded isn't all there is.
+    pub(super) fn is_partial(&self) -> bool {
+        matches!(self.phase, Phase::Paused | Phase::Canceled)
+    }
+
+    pub(super) fn error(&self) -> Option<&str> {
+        match &self.phase {
+            Phase::Failed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
+    pub(super) fn result_count(&self) -> usize {
+        self.results.len()
+    }
+
+    pub(super) fn shown(&self) -> usize {
+        self.shown.unwrap_or(0)
+    }
+
+    /// Rows read so far into the result being filled.
+    pub(super) fn loaded(&self) -> usize {
+        self.rows.last().copied().unwrap_or(0)
+    }
+
+    /// How long it ran, or has been running.
+    pub(super) fn elapsed(&self) -> Duration {
+        match &self.phase {
+            Phase::Done { elapsed, .. } | Phase::Failed { elapsed, .. } => *elapsed,
+            _ => self.started.map_or(Duration::ZERO, |s| s.elapsed()),
+        }
+    }
+
+    pub(super) fn events(&self) -> Option<Receiver<Event>> {
+        self.query.as_ref().map(|q| q.events.clone())
+    }
+
+    /// Stops the query, on the server too. Its `Canceled` event ends the run.
+    pub(super) fn cancel(&self) {
+        if let Some(q) = &self.query {
+            q.cancel();
+        }
+    }
+
+    /// Reading again after a pause.
+    pub(super) fn resume(&mut self) {
+        if self.phase == Phase::Paused {
+            self.phase = Phase::Running;
+        }
+    }
+
+    /// Pauses once the result being filled has `limit` rows; true if it did.
+    pub(super) fn pause_at(&mut self, limit: Option<usize>) -> bool {
+        if self.is_running() && limit.is_some_and(|l| self.loaded() >= l) {
+            self.phase = Phase::Paused;
+        }
+        self.is_paused()
+    }
+
+    pub(super) fn apply(&mut self, event: Event) -> Step {
+        match event {
+            Event::Columns(cols) => {
+                // The grid follows the newest result unless an earlier one was picked.
+                let follow = self.shown.is_none() || self.shown == self.results.len().checked_sub(1);
+                self.results.push(Arc::new(ResultSet::new(cols)));
+                self.rows.push(0);
+                if follow { Step::Follow(self.results.len() - 1) } else { Step::Nothing }
+            }
+            Event::Rows(chunk) => {
+                let Some(last) = self.results.len().checked_sub(1) else { return Step::Nothing };
+                let started = self.started;
+                self.first_rows.get_or_insert_with(|| started.map_or(Duration::ZERO, |s| s.elapsed()));
+                let first = self.rows[last] == 0;
+                self.rows[last] += chunk.rows();
+                if self.shown == Some(last) {
+                    Step::GridRows { chunk, first }
+                } else {
+                    Arc::make_mut(&mut self.results[last]).append(chunk);
+                    Step::Nothing
+                }
+            }
+            Event::Done { elapsed, rows } => {
+                self.phase = Phase::Done { elapsed, rows };
+                let shown = self.shown.map(|i| self.rows[i] as u64);
+                Step::Ended { rows: Some(shown.unwrap_or(rows)), error: None }
+            }
+            Event::Error { message, at } => {
+                self.phase = Phase::Failed { message: message.clone(), elapsed: self.elapsed() };
+                Step::Ended { rows: None, error: Some((message, at)) }
+            }
+            Event::Canceled => {
+                self.phase = Phase::Canceled;
+                Step::Ended { rows: None, error: None }
+            }
+        }
+    }
+
+    /// Swaps result `i` into the grid: takes `in_grid` back and returns result
+    /// `i`, or gives `in_grid` back when `i` is already shown or doesn't exist.
+    pub(super) fn show(&mut self, i: usize, in_grid: Arc<ResultSet>) -> Result<Arc<ResultSet>, Arc<ResultSet>> {
+        if self.shown == Some(i) || i >= self.results.len() {
+            return Err(in_grid);
+        }
+        let slot = std::mem::take(&mut self.results[i]);
+        if let Some(old) = self.shown {
+            self.results[old] = in_grid;
+        }
+        self.shown = Some(i);
+        Ok(slot)
+    }
+
+    /// The status bar line; `grid` is the result the grid shows.
+    pub(super) fn status(&self, grid: &ResultSet) -> String {
+        let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
+        let mb = grid.heap_bytes() / 1_048_576;
+        match &self.phase {
+            Phase::Idle => "Ready".into(),
+            Phase::Failed { elapsed, .. } => format!("Failed after {}", ms(Some(*elapsed))),
+            Phase::Canceled => format!("Canceled · {} rows kept", fmt_count(grid.rows())),
+            Phase::Paused => format!(
+                "First {} rows loaded, more available · first rows {} · cells {mb} MB",
+                fmt_count(grid.rows()),
+                ms(self.first_rows)
+            ),
+            Phase::Done { elapsed, rows } if grid.columns.is_empty() => {
+                format!("Done in {} ms · {} rows affected", elapsed.as_millis(), fmt_count(*rows as usize))
+            }
+            Phase::Running | Phase::Done { .. } => format!(
+                "{} rows · first rows {} · total {} · cells {mb} MB · RSS {} MB",
+                fmt_count(grid.rows()),
+                ms(self.first_rows),
+                ms(self.is_done().then(|| self.elapsed())),
+                rss_mb().map_or("?".into(), |m| m.to_string()),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running() -> Execution {
+        Execution { phase: Phase::Running, started: Some(Instant::now()), ..Execution::default() }
+    }
+
+    fn rows(n: usize) -> Event {
+        let mut chunk = Chunk::new(1);
+        for i in 0..n {
+            chunk.push(Some(&i.to_string()));
+        }
+        Event::Rows(chunk)
+    }
+
+    fn cols() -> Event {
+        Event::Columns(vec!["x".into()])
+    }
+
+    /// Plays the view's part: shows what it's told to, appends grid rows.
+    fn feed(exec: &mut Execution, grid: &mut Arc<ResultSet>, events: Vec<Event>) -> Vec<&'static str> {
+        let mut steps = vec![];
+        for ev in events {
+            steps.push(match exec.apply(ev) {
+                Step::Nothing => "nothing",
+                Step::Follow(i) => {
+                    *grid = exec.show(i, std::mem::take(grid)).ok().unwrap();
+                    "follow"
+                }
+                Step::GridRows { chunk, first } => {
+                    Arc::make_mut(grid).append(chunk);
+                    if first { "first rows" } else { "rows" }
+                }
+                Step::Ended { error: Some(_), .. } => "failed",
+                Step::Ended { .. } => "ended",
+            });
+        }
+        steps
+    }
+
+    #[test]
+    fn the_grid_follows_the_newest_result_unless_another_is_picked() {
+        let (mut exec, mut grid) = (running(), Arc::default());
+        let steps = feed(&mut exec, &mut grid, vec![cols(), rows(2), rows(1), cols(), rows(5)]);
+        assert_eq!(steps, ["follow", "first rows", "rows", "follow", "first rows"]);
+        assert_eq!((exec.result_count(), exec.shown(), grid.rows()), (2, 1, 5));
+
+        // Back to the first: its rows come back, the second's are kept aside.
+        grid = exec.show(0, grid).ok().unwrap();
+        assert_eq!(grid.rows(), 3);
+        // A third result doesn't take the grid from the picked one; its rows wait.
+        assert_eq!(feed(&mut exec, &mut grid, vec![cols(), rows(4)]), ["nothing", "nothing"]);
+        grid = exec.show(2, grid).ok().unwrap();
+        assert_eq!(grid.rows(), 4);
+        grid = exec.show(1, grid).ok().unwrap();
+        assert_eq!(grid.rows(), 5);
+        // Already shown, or no such result: the grid keeps what it has.
+        assert!(exec.show(1, grid.clone()).is_err_and(|kept| kept.rows() == 5));
+        assert!(exec.show(9, grid).is_err());
+    }
+
+    #[test]
+    fn pauses_at_the_cap_and_resumes() {
+        let (mut exec, mut grid) = (running(), Arc::default());
+        feed(&mut exec, &mut grid, vec![cols(), rows(3)]);
+        assert!(!exec.pause_at(Some(4)));
+        assert!(exec.pause_at(Some(3)));
+        assert!(exec.is_partial() && !exec.is_running());
+        exec.resume();
+        assert!(exec.is_running() && !exec.pause_at(None));
+    }
+
+    #[test]
+    fn how_a_run_ends() {
+        let (mut exec, mut grid) = (running(), Arc::default());
+        feed(&mut exec, &mut grid, vec![cols(), rows(2)]);
+        // History gets the rows shown, not the server's count.
+        let Step::Ended { rows, error: None } = exec.apply(Event::Done { elapsed: Duration::from_millis(5), rows: 99 }) else { panic!() };
+        assert_eq!(rows, Some(2));
+        assert!(exec.is_done() && exec.status(&grid).starts_with("2 rows"));
+
+        // No result set: the rows affected.
+        let mut exec = running();
+        let Step::Ended { rows, .. } = exec.apply(Event::Done { elapsed: Duration::ZERO, rows: 7 }) else { panic!() };
+        assert_eq!(rows, Some(7));
+        assert_eq!(exec.status(&ResultSet::default()), "Done in 0 ms · 7 rows affected");
+
+        let mut exec = running();
+        let Step::Ended { error: Some((message, at)), .. } = exec.apply(Event::Error { message: "bad".into(), at: Some(3) }) else { panic!() };
+        assert_eq!((message.as_str(), at, exec.error()), ("bad", Some(3), Some("bad")));
+        assert!(!exec.is_running() && !exec.is_done());
+
+        let mut exec = running();
+        exec.apply(Event::Canceled);
+        assert!(exec.is_partial() && exec.error().is_none());
+        assert_eq!(Execution::default().status(&ResultSet::default()), "Ready");
+    }
+}

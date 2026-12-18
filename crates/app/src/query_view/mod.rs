@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
@@ -21,7 +21,7 @@ use yadbc_core::schema::{Browse, TableKind};
 use std::collections::BTreeMap;
 
 use yadbc_sql::{Bound, bind, parameters, statement_at};
-use yadbc_core::{Event, Query, ResultSet};
+use yadbc_core::{Event, ResultSet};
 
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
@@ -29,11 +29,15 @@ use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
 mod editing;
+mod execution;
 mod grid;
 mod params;
 mod render;
+mod vim_cursor;
 
+use execution::{Execution, Step};
 use grid::Grid;
+use vim_cursor::VimCursor;
 pub use params::ParamStore;
 
 /// Rows loaded before a query pauses for "Load more". The database waits,
@@ -75,24 +79,12 @@ pub struct QueryView {
     editor: Entity<EditorState>,
     sidebar: Entity<SchemaTree>,
     table: Entity<TableState<Grid>>,
-    query: Option<Query>,
-    /// Every result set of the last run, for a script with several. The one the grid
-    /// shows is moved into it, leaving an empty one here at `shown`: one owner each,
-    /// so appending rows never copies a result set.
-    results: Vec<Arc<ResultSet>>,
-    shown: usize,
-    started: Instant,
-    first_rows: Option<Duration>,
-    /// Time taken, and rows returned (or affected, for a statement with no result).
-    done: Option<(Duration, u64)>,
-    error: Option<String>,
+    /// The last run: its phase, results and timings.
+    exec: Execution,
     /// Where in the editor's text the error points, if the database said.
     error_at: Option<usize>,
     /// Offset of the text that ran within the editor, to place errors.
     sql_start: usize,
-    canceled: bool,
-    /// Stopped reading at the row cap; the rest waits on the server.
-    paused: bool,
     /// Run again once the paused query has stopped.
     run_after: Option<Run>,
     /// Browsing a table page by page, rather than running the editor's SQL.
@@ -107,17 +99,7 @@ pub struct QueryView {
     /// The running statement changes the schema, so reload the sidebar after it.
     changes_schema: bool,
     _reader: Option<Task<()>>,
-    vim: crate::vim::Vim,
-    /// Normal mode's block cursor: the kit's caret is a 1px line, so a fill over the character.
-    vim_block: gpui_kit::component::input::RangeDecorationCollection,
-    /// The character under the block, redrawn in the background color.
-    vim_block_text: gpui_kit::component::input::TextDecorationCollection,
-    /// What `vim_block` shows now. Setting it notifies the editor, which calls us
-    /// again, so only set it when it changes.
-    vim_block_at: Option<std::ops::Range<usize>>,
-    /// Normal mode with no character under the cursor (empty text or line, or the end):
-    /// the block is painted over the editor instead, see `render`.
-    vim_bare: bool,
+    vim: VimCursor,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -210,9 +192,7 @@ impl QueryView {
             }),
             _ => {}
         });
-        let (vim_block, vim_block_text) = editor.update(cx, |e, cx| {
-            (e.create_range_decorations_collection(vec![], cx), e.create_decorations_collection(vec![], cx))
-        });
+        let vim = VimCursor::new(&editor, cx);
         // Cursor moves by mouse or arrows too, so follow every editor change.
         let follow_cursor = cx.observe(&editor, |this, _, cx| this.update_vim_block(cx));
         Self {
@@ -231,17 +211,9 @@ impl QueryView {
             editor,
             sidebar,
             table,
-            query: None,
-            results: vec![],
-            shown: 0,
-            started: Instant::now(),
-            first_rows: None,
-            done: None,
-            error: None,
+            exec: Execution::default(),
             error_at: None,
             sql_start: 0,
-            canceled: false,
-            paused: false,
             run_after: None,
             browse: None,
             filter,
@@ -251,11 +223,7 @@ impl QueryView {
             _saving: None,
             changes_schema: false,
             _reader: None,
-            vim: Default::default(),
-            vim_block,
-            vim_block_text,
-            vim_block_at: None,
-            vim_bare: false,
+            vim,
             _subscriptions: vec![
                 follow_cursor,
                 cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
@@ -349,7 +317,7 @@ impl QueryView {
     /// Writes the query that just ended to the history.
     fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
-        let elapsed = self.done.map_or_else(|| self.started.elapsed(), |(d, _)| d);
+        let elapsed = self.exec.elapsed();
         let ran_at = history::now().saturating_sub(elapsed.as_secs());
         recorder.record(&Entry { sql, ran_at, elapsed, rows, error });
         cx.emit(TabEvent::Recorded);
@@ -378,14 +346,14 @@ impl QueryView {
     }
 
     fn running(&self) -> bool {
-        self.query.is_some() && self.done.is_none() && self.error.is_none() && !self.canceled && !self.paused
+        self.exec.is_running()
     }
 
     fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
-        if self.paused {
+        if self.exec.is_paused() {
             // Stop the paused query first: a connection runs one query at a time.
             self.run_after = Some(what);
-            self.cancel();
+            self.exec.cancel();
             self.read(None, window, cx);
             return;
         }
@@ -437,10 +405,8 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
-        self.query = Some(self.session.query(sql));
-        (self.results, self.shown) = (vec![], 0);
-        self.started = Instant::now();
-        (self.first_rows, self.done, self.error, self.error_at, self.canceled) = (None, None, None, None, false);
+        self.exec = Execution::start(self.session.query(sql));
+        self.error_at = None;
         let sort = self.browse.as_ref().and_then(|b| b.order.clone());
         let sortable = self.browse.is_some();
         self.pk = self.browse.as_ref().and_then(|b| self.primary_key(&b.schema, &b.table, cx));
@@ -456,8 +422,8 @@ impl QueryView {
 
     /// Reads events until the query ends, or pauses once `limit` rows are loaded.
     fn read(&mut self, limit: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(events) = self.query.as_ref().map(|q| q.events.clone()) else { return };
-        self.paused = false;
+        let Some(events) = self.exec.events() else { return };
+        self.exec.resume();
         // Replacing the task drops the previous reader, if any.
         self._reader = Some(cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = events.recv().await {
@@ -468,9 +434,7 @@ impl QueryView {
                 }
                 let Ok(pause) = this.update(cx, |this, cx| {
                     this.apply(batch, cx);
-                    let rows = this.table.read(cx).delegate().rs.rows();
-                    this.paused = this.running() && limit.is_some_and(|l| rows >= l);
-                    this.paused
+                    this.exec.pause_at(limit)
                 }) else {
                     return;
                 };
@@ -493,7 +457,7 @@ impl QueryView {
         if rs.columns.is_empty() {
             return;
         }
-        let partial = self.paused || self.canceled;
+        let partial = self.exec.is_partial();
         let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
         let name: String = self.name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
         let chosen = cx.prompt_for_new_path(&dir, Some(&format!("{name}.csv")));
@@ -533,8 +497,7 @@ impl QueryView {
     }
 
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.table.read(cx).delegate().rs.rows();
-        self.read((!all).then_some(rows + ROW_CAP), window, cx);
+        self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }
 
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
@@ -575,7 +538,7 @@ impl QueryView {
 
     /// Underlines the word the error points at.
     fn mark_error(&mut self, at: usize, cx: &mut Context<Self>) {
-        let message = self.error.clone().unwrap_or_default();
+        let message = self.exec.error().unwrap_or_default().to_string();
         self.editor.update(cx, |e, cx| {
             let text = e.text().clone();
             let at = at.min(text.len());
@@ -609,65 +572,37 @@ impl QueryView {
     }
 
     fn cancel(&mut self) {
-        if let Some(q) = &self.query {
-            q.cancel();
-        }
+        self.exec.cancel();
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
         for ev in batch {
-            match ev {
-                Event::Columns(cols) => {
-                    let rs = Arc::new(ResultSet::new(cols));
-                    // The grid follows the newest result unless an earlier one was picked.
-                    let follow = self.results.is_empty() || self.shown + 1 == self.results.len();
-                    self.results.push(rs);
-                    if follow {
-                        self.show_result(self.results.len() - 1, cx);
+            match self.exec.apply(ev) {
+                Step::Nothing => {}
+                Step::Follow(i) => self.show_result(i, cx),
+                Step::GridRows { chunk, first } => self.table.update(cx, |t, cx| {
+                    let grid = t.delegate_mut();
+                    // Copies only if an export is still reading the rows.
+                    Arc::make_mut(&mut grid.rs).append(chunk);
+                    if first {
+                        grid.fit_widths();
+                        t.refresh(cx);
                     }
-                }
-                Event::Rows(chunk) => {
-                    let first = self.first_rows.is_none();
-                    self.first_rows.get_or_insert(self.started.elapsed());
-                    let last = self.results.len().saturating_sub(1);
-                    if self.shown != last && last < self.results.len() {
-                        Arc::make_mut(&mut self.results[last]).append(chunk);
-                        continue;
-                    }
-                    self.table.update(cx, |t, cx| {
-                        let grid = t.delegate_mut();
-                        // Copies only if an export is still reading the rows.
-                        let fresh = grid.rs.rows() == 0;
-                        Arc::make_mut(&mut grid.rs).append(chunk);
-                        if first || fresh {
-                            grid.fit_widths();
-                            t.refresh(cx);
-                        }
-                        cx.notify();
-                    });
-                }
-                Event::Done { elapsed, rows } => {
-                    self.done = Some((elapsed, rows));
-                    let shown = self.table.read(cx).delegate().rs.rows() as u64;
-                    let selected = !self.table.read(cx).delegate().rs.columns.is_empty();
-                    self.record(Some(if selected { shown } else { rows }), None, cx);
-                    if self.changes_schema {
+                    cx.notify();
+                }),
+                Step::Ended { rows, error: None } => {
+                    self.record(rows, None, cx);
+                    if rows.is_some() && self.changes_schema {
                         self.sidebar.update(cx, |s, cx| s.reload(cx));
                     }
                 }
-                Event::Error { message, at } => {
-                    self.done = Some((self.started.elapsed(), 0));
-                    self.record(None, Some(message.clone()), cx);
-                    self.error = Some(message);
+                Step::Ended { error: Some((message, at)), .. } => {
+                    self.record(None, Some(message), cx);
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
                     self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {
                         self.mark_error(at, cx);
                     }
-                }
-                Event::Canceled => {
-                    self.canceled = true;
-                    self.record(None, None, cx);
                 }
             }
         }
@@ -688,52 +623,26 @@ impl QueryView {
         });
     }
 
-    /// Puts result `i` in the grid, and the one it showed back in `results`.
+    /// Puts result `i` of the run in the grid.
     fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
-        let Some(slot) = self.results.get_mut(i).map(std::mem::take) else { return };
-        let old = self.shown;
+        let exec = &mut self.exec;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            let previous = std::mem::replace(&mut grid.rs, slot);
-            (grid.anchor, grid.range) = (None, None);
-            if let Some(back) = self.results.get_mut(old).filter(|_| old != i) {
-                *back = previous;
+            match exec.show(i, std::mem::take(&mut grid.rs)) {
+                Ok(rs) => grid.rs = rs,
+                Err(kept) => return grid.rs = kept,
             }
+            (grid.anchor, grid.range) = (None, None);
             grid.fit_widths();
             t.refresh(cx);
         });
-        self.shown = i;
         cx.notify();
     }
 
     fn status(&self, cx: &App) -> String {
-        let rs = &self.table.read(cx).delegate().rs;
-        let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
-        if let Some(Ok(note) | Err(note)) = &self.notice {
-            return note.clone();
-        }
-        match &self.error {
-            Some(_) => format!("Failed after {}", ms(self.done.map(|(d, _)| d))),
-            None if self.query.is_none() => "Ready".into(),
-            None if self.canceled => format!("Canceled · {} rows kept", fmt_count(rs.rows())),
-            None if self.paused => format!(
-                "First {} rows loaded, more available · first rows {} · cells {} MB",
-                fmt_count(rs.rows()),
-                ms(self.first_rows),
-                rs.heap_bytes() / 1_048_576
-            ),
-            None if rs.columns.is_empty() && self.done.is_some() => {
-                let (elapsed, affected) = self.done.unwrap();
-                format!("Done in {} ms · {} rows affected", elapsed.as_millis(), fmt_count(affected as usize))
-            }
-            None => format!(
-                "{} rows · first rows {} · total {} · cells {} MB · RSS {} MB",
-                fmt_count(rs.rows()),
-                ms(self.first_rows),
-                ms(self.done.map(|(d, _)| d)),
-                rs.heap_bytes() / 1_048_576,
-                rss_mb().map_or("?".into(), |m| m.to_string()),
-            ),
+        match &self.notice {
+            Some(Ok(note) | Err(note)) => note.clone(),
+            None => self.exec.status(&self.table.read(cx).delegate().rs),
         }
     }
 }
@@ -751,66 +660,15 @@ fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usi
 
 impl QueryView {
     fn vim_key(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
-        use crate::vim::Action;
-        if !crate::vim::enabled(cx) || !self.editor.focus_handle(cx).is_focused(window) {
-            return;
-        }
-        let (text, cursor) = {
-            let editor = self.editor.read(cx);
-            (editor.value().to_string(), editor.cursor())
-        };
-        let before = (self.vim.mode, self.vim.pending());
-        let action = self.vim.key(&crate::vim::token(&ev.keystroke), &text, cursor);
-        if action == Action::Pass {
-            return;
-        }
-        cx.stop_propagation();
-        self.editor.update(cx, |editor, cx| match action {
-            Action::Pass | Action::Handled => {}
-            Action::Move(at) => editor.set_selected_range(at..at, cx),
-            Action::Select { range, reversed } => editor.set_selected_range_with_direction(range, reversed, cx),
-            Action::Edit { range, text, cursor } => {
-                editor.set_selected_range(range, cx);
-                editor.replace(text, window, cx);
-                editor.set_selected_range(cursor..cursor, cx);
-            }
-            Action::Undo => window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx),
-            Action::Redo => window.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx),
-        });
-        if before != (self.vim.mode, self.vim.pending()) {
+        if self.vim.key(ev, &self.editor, window, cx) {
             cx.notify();
         }
-        self.update_vim_block(cx);
     }
 
     fn update_vim_block(&mut self, cx: &mut Context<Self>) {
-        use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle, TextDecoration};
-        let mut at_range = None;
-        let normal = crate::vim::enabled(cx) && self.vim.mode == crate::vim::Mode::Normal;
-        if normal {
-            let editor = self.editor.read(cx);
-            let (text, at) = (editor.text(), editor.cursor());
-            // Nothing to cover on an empty line or at the end: `vim_bare` paints the block there.
-            if let Some(c) = (at < text.len()).then(|| text.char(at)).filter(|c| *c != '\n') {
-                at_range = Some(at..at + c.len_utf8());
-            }
-        }
-        let bare = normal && at_range.is_none();
-        if bare != self.vim_bare {
-            self.vim_bare = bare;
+        if self.vim.follow(&self.editor, cx) {
             cx.notify();
         }
-        if at_range == self.vim_block_at {
-            return;
-        }
-        self.vim_block_at = at_range.clone();
-        // Solid, in the caret's color: the kit's 1px caret (which can't be hidden)
-        // blinks inside it unseen, and the character shows inverted, as in a terminal.
-        let (caret, background) = (cx.theme().caret, cx.theme().highlight_theme.style.editor_background.unwrap_or(cx.theme().background));
-        let blocks = at_range.clone().map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(caret));
-        let text = at_range.map(|r| TextDecoration::new(r, HighlightStyle { color: Some(background), ..Default::default() }));
-        self.vim_block.set(blocks.into_iter().collect(), cx);
-        self.vim_block_text.set(text.into_iter().collect(), cx);
     }
 }
 

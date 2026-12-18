@@ -2,32 +2,6 @@
 
 use super::*;
 
-impl QueryView {
-    /// Vim's block cursor where there's no character to cover: one character
-    /// wide at the editor's caret, painted after the editor so the caret (in the
-    /// same color) disappears under it.
-    fn vim_bare_block(&self, cx: &App) -> impl IntoElement {
-        let editor = self.editor.clone();
-        let (color, family, size) = (cx.theme().caret, cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
-        canvas(
-            |_, _, _| {},
-            move |_, _, window, cx| {
-                let Some(geometry) = editor.read(cx).prepaint_caret_geometry() else { return };
-                let font_id = window.text_system().resolve_font(&font(family));
-                let width = window.text_system().em_advance(font_id, size).unwrap_or(size * 0.6);
-                let caret = geometry.cursor_bounds();
-                let origin = point(caret.origin.x, caret.origin.y + geometry.scroll_offset().y);
-                let block = Bounds::new(origin, gpui_kit::size(width, geometry.line_height()));
-                // Not when the caret is scrolled out of the editor.
-                if geometry.input_bounds().contains(&block.origin) {
-                    window.paint_quad(fill(block, color));
-                }
-            },
-        )
-        .absolute()
-    }
-}
-
 impl Render for QueryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
@@ -52,7 +26,7 @@ impl Render for QueryView {
                         .text_xs()
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} {}", self.vim.mode.label(), self.vim.pending())),
+                        .child(self.vim.label()),
                 )
             })
             .child(div().flex_1())
@@ -69,7 +43,7 @@ impl Render for QueryView {
                     )
                 }
             });
-        let error = self.error.is_some();
+        let error = self.exec.error().is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
         let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
         v_flex()
@@ -96,7 +70,7 @@ impl Render for QueryView {
                             .size(px(200.))
                             .size_range(px(60.)..px(2000.))
                             .child(Editor::new(&self.editor).aria_label("SQL").size_full())
-                            .when(self.vim_bare, |panel| panel.child(self.vim_bare_block(cx))),
+                            .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx))),
                     )
                     .child(
                         v_flex()
@@ -104,7 +78,7 @@ impl Render for QueryView {
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
-                            .child(match &self.error {
+                            .child(match self.exec.error() {
                                 Some(message) => self.render_error(message, cx).into_any_element(),
                                 None => div()
                                     .flex_1()
@@ -139,7 +113,7 @@ impl Render for QueryView {
                                 .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
                         )
                     })
-                    .when(self.paused, |bar| {
+                    .when(self.exec.is_paused(), |bar| {
                         bar.child(
                             Button::new("load-more")
                                 .xsmall()
@@ -163,16 +137,16 @@ impl QueryView {
     /// Filter and page controls while browsing a table.
     /// "Result 1 · Result 2 …" when a run gave more than one.
     pub(super) fn render_result_tabs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.results.len() < 2 {
+        if self.exec.result_count() < 2 {
             return None;
         }
-        let tabs = (1..=self.results.len()).map(|n| Tab::new().label(format!("Result {n}")));
+        let tabs = (1..=self.exec.result_count()).map(|n| Tab::new().label(format!("Result {n}")));
         Some(
             div().px_2().py_1().border_b_1().border_color(cx.theme().border).child(
                 TabBar::new("results")
                     .segmented()
                     .small()
-                    .selected_index(self.shown)
+                    .selected_index(self.exec.shown())
                     .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_result(*ix, cx)))
                     .children(tabs),
             ),
@@ -183,7 +157,7 @@ impl QueryView {
         let browse = self.browse.as_ref()?;
         let rows = self.table.read(cx).delegate().rs.rows();
         let first = browse.page * Browse::PAGE_ROWS;
-        let finished = self.done.is_some() && self.error.is_none();
+        let finished = self.exec.is_done();
         let range = if rows == 0 { "No rows".to_string() } else {
             format!("Rows {}–{}", fmt_count(first + 1), fmt_count(first + rows))
         };
