@@ -208,13 +208,14 @@ impl Workspace {
         });
         // Tab titles follow what the tab shows.
         self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
-        self._subscriptions.push(cx.subscribe(&tab, |this, _, ev: &TabEvent, cx| match ev {
+        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, ev: &TabEvent, window, cx| match ev {
             TabEvent::Recorded => {
                 if let Some(history) = &this.history {
                     history.update(cx, |h, cx| h.reload(cx));
                 }
             }
             TabEvent::Saved => this.reload_scripts(cx),
+            TabEvent::OpenSql(sql) => this.open(vec![Opening::Query { sql: sql.clone(), run: false }], window, cx),
         }));
         self.tabs.push(tab);
         self.error = None;

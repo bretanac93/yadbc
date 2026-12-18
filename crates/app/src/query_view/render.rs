@@ -99,6 +99,7 @@ impl Render for QueryView {
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
+                                _ if self.browse.is_some() && self.showing_structure => self.render_structure(cx),
                                 (Some(plan), _) => self.render_plan(plan, cx).into_any_element(),
                                 (None, _) if self._explaining.is_some() => div()
                                     .p_3()
@@ -215,6 +216,34 @@ impl QueryView {
 
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let browse = self.browse.as_ref()?;
+        let view = TabBar::new("data-structure")
+            .segmented()
+            .small()
+            .selected_index(self.showing_structure as usize)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.show_structure(*ix == 1, window, cx)))
+            .children([Tab::new().label("Data"), Tab::new().label("Structure")]);
+        if self.showing_structure {
+            return Some(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(view)
+                    .child(div().flex_1())
+                    .child(self.structure_actions(cx))
+                    .child(
+                        Button::new("reload-structure")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Redo)
+                            .accessibility_label("Reload structure")
+                            .on_click(cx.listener(|this, _, window, cx| this.load_structure(window, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
         let rows = self.table.read(cx).delegate().rs.rows();
         let first = browse.page * Browse::PAGE_ROWS;
         let finished = self.exec.is_done();
@@ -229,6 +258,7 @@ impl QueryView {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
+                .child(view)
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .map(|bar| match &self.pk {
                     None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
@@ -283,7 +313,8 @@ impl QueryView {
                                 .disabled(!finished || rows < Browse::PAGE_ROWS)
                                 .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
                         ),
-                ),
+                )
+                .into_any_element(),
         )
     }
 

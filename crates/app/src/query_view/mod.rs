@@ -34,6 +34,7 @@ mod grid;
 mod params;
 mod plan;
 mod render;
+mod structure;
 
 use execution::{Execution, Step};
 use grid::Grid;
@@ -53,6 +54,8 @@ pub enum TabEvent {
     Recorded,
     /// The tab's script was written to disk.
     Saved,
+    /// Open this SQL in a new tab.
+    OpenSql(String),
 }
 
 /// How long typing pauses before the script is written.
@@ -95,6 +98,13 @@ pub struct QueryView {
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Option<Result<yadbc_core::explain::Plan, String>>,
     _explaining: Option<Task<()>>,
+    /// Browsing: the Structure view is up instead of the rows.
+    showing_structure: bool,
+    /// The browsed table's structure, once loaded.
+    structure: Option<Result<yadbc_core::structure::Structure, String>>,
+    _structure_task: Option<Task<()>>,
+    /// The structure's SQL, read-only.
+    ddl: Option<Entity<EditorState>>,
     /// Browsing a table page by page, rather than running the editor's SQL.
     browse: Option<Browse>,
     filter: Entity<InputState>,
@@ -227,6 +237,10 @@ impl QueryView {
             confirmed: None,
             plan: None,
             _explaining: None,
+            showing_structure: false,
+            structure: None,
+            _structure_task: None,
+            ddl: None,
             browse: None,
             filter,
             pk: None,
@@ -361,6 +375,10 @@ impl QueryView {
             return;
         }
         self.browse = Some(Browse::new(schema, table));
+        (self.structure, self._structure_task) = (None, None);
+        if self.showing_structure {
+            self.load_structure(window, cx);
+        }
         self.name = table.to_string().into();
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         self.run(Run::Browse, window, cx);

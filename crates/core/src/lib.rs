@@ -12,6 +12,7 @@ pub mod schema;
 pub mod scripts;
 pub mod session;
 pub mod settings;
+pub mod structure;
 pub mod ssh;
 
 mod pg;
