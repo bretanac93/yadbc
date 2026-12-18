@@ -300,8 +300,8 @@ impl ConnectionsView {
         }
         self.saved = saved;
         cx.background_spawn(async move {
-            let _ = connections::set_password(&id, "");
-            let _ = connections::set_password(&connections::ssh_secret_id(&id), "");
+            let _ = connections::forget_password(&id);
+            let _ = connections::forget_password(&connections::ssh_secret_id(&id));
         })
         .detach();
         self.edit_new(window, cx);
