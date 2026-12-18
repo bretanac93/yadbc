@@ -167,12 +167,13 @@ fn list_connections() -> Result<String, String> {
     }
     Ok(conns
         .iter()
-        .map(|c| match &c.kind {
-            Kind::Postgres(s) => {
+        .map(|c| match (&c.kind, c.kind.server()) {
+            (_, Some(s)) => {
                 let via = if s.ssh.is_some() { ", through SSH" } else { "" };
-                format!("{}: Postgres, {}@{}:{}/{}{via}", c.name, s.user, s.host, s.port, s.database)
+                format!("{}: {}, {}@{}:{}/{}{via}", c.name, c.kind.label(), s.user, s.host, s.port, s.database)
             }
-            Kind::Sqlite { path } => format!("{}: SQLite, {path}", c.name),
+            (Kind::Sqlite { path }, None) => format!("{}: SQLite, {path}", c.name),
+            (_, None) => format!("{}: {}", c.name, c.kind.label()),
         })
         .collect::<Vec<_>>()
         .join("\n"))

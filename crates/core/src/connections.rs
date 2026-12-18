@@ -29,12 +29,31 @@ pub const COLORS: [&str; 6] = ["red", "yellow", "green", "cyan", "blue", "magent
 #[serde(tag = "driver", rename_all = "lowercase")]
 #[allow(clippy::large_enum_variant, reason = "a few per app, read from a file")]
 pub enum Kind {
-    Postgres(PgSettings),
+    Postgres(ServerSettings),
     Sqlite { path: String },
 }
 
+impl Kind {
+    /// How to reach the database server; None for a database file.
+    pub fn server(&self) -> Option<&ServerSettings> {
+        match self {
+            Kind::Postgres(s) => Some(s),
+            Kind::Sqlite { .. } => None,
+        }
+    }
+
+    /// The database's product name, as people know it.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Kind::Postgres(_) => "PostgreSQL",
+            Kind::Sqlite { .. } => "SQLite",
+        }
+    }
+}
+
+/// A database server's address, login and how to reach it: TLS, an SSH tunnel.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PgSettings {
+pub struct ServerSettings {
     pub host: String,
     pub port: u16,
     pub user: String,
@@ -56,7 +75,7 @@ pub struct PgSettings {
     pub password_command: Option<String>,
 }
 
-impl Default for PgSettings {
+impl Default for ServerSettings {
     fn default() -> Self {
         Self {
             host: "localhost".into(),
@@ -166,16 +185,16 @@ mod tests {
         let path = tmp("roundtrip");
         assert_eq!(load(&path).unwrap(), vec![]); // missing file is an empty list
         let list = vec![
-            Connection::new("local".into(), Kind::Postgres(PgSettings::default())),
+            Connection::new("local".into(), Kind::Postgres(ServerSettings::default())),
             Connection::new(
                 "staging".into(),
-                Kind::Postgres(PgSettings {
+                Kind::Postgres(ServerSettings {
                     ssl_mode: SslMode::Require,
                     trust: Trust::CaFile("/etc/ca.pem".into()),
                     ..Default::default()
                 }),
             ),
-            Connection::new("insecure".into(), Kind::Postgres(PgSettings { trust: Trust::Insecure, ..Default::default() })),
+            Connection::new("insecure".into(), Kind::Postgres(ServerSettings { trust: Trust::Insecure, ..Default::default() })),
             Connection::new("file".into(), Kind::Sqlite { path: "/tmp/x.db".into() }),
         ];
         save(&path, &list).unwrap();

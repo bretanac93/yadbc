@@ -12,7 +12,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::Session;
-use yadbc_core::connections::{self, Connection, Kind, PgSettings};
+use yadbc_core::connections::{self, Connection, Kind, ServerSettings};
 
 use crate::connection_form::*;
 
@@ -159,7 +159,7 @@ impl ConnectionsView {
     fn edit_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
         (self.status, self.untrusted) = (None, None);
-        let defaults = Connection::new(String::new(), Kind::Postgres(PgSettings::default()));
+        let defaults = Connection::new(String::new(), Kind::Postgres(ServerSettings::default()));
         self.fill(&defaults, window, cx);
     }
 
@@ -264,8 +264,8 @@ impl ConnectionsView {
         self.selected = Some(conn.id.clone());
         self.set_status(Ok(format!("Saved “{}”.", conn.name)), cx);
         // With a password command nothing is kept: the command gives a fresh one each time.
-        let password = match &conn.kind {
-            Kind::Postgres(pg) if pg.password_command.is_some() => String::new(),
+        let password = match conn.kind.server() {
+            Some(s) if s.password_command.is_some() => String::new(),
             _ => self.password.read(cx).value().to_string(),
         };
         let ssh_secret = self.ssh_secret.read(cx).value().to_string();
@@ -309,10 +309,7 @@ impl ConnectionsView {
         let ssh_secret = (!ssh_secret.is_empty()).then_some(ssh_secret);
         self.busy = true;
         self.untrusted = None;
-        let ssh = match &conn.kind {
-            Kind::Postgres(pg) => pg.ssh.as_ref().map(|s| (s.host.clone(), s.port)),
-            Kind::Sqlite { .. } => None,
-        };
+        let ssh = conn.kind.server().and_then(|s| s.ssh.as_ref()).map(|s| (s.host.clone(), s.port));
         self.set_status(Ok("Connecting…".into()), cx);
         cx.spawn(async move |this, cx| {
             let result = Session::open(&conn, password, ssh_secret).await;
@@ -353,12 +350,13 @@ impl ConnectionsView {
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.saved.iter().map(|conn| {
             let id = conn.id.clone();
-            let detail = match &conn.kind {
-                Kind::Postgres(pg) => match &pg.ssh {
-                    Some(ssh) => format!("PostgreSQL · {}:{} via {}", pg.host, pg.port, ssh.host),
-                    None => format!("PostgreSQL · {}:{}", pg.host, pg.port),
+            let detail = match (&conn.kind, conn.kind.server()) {
+                (_, Some(s)) => match &s.ssh {
+                    Some(ssh) => format!("{} · {}:{} via {}", conn.kind.label(), s.host, s.port, ssh.host),
+                    None => format!("{} · {}:{}", conn.kind.label(), s.host, s.port),
                 },
-                Kind::Sqlite { path } => format!("SQLite · {path}"),
+                (Kind::Sqlite { path }, None) => format!("SQLite · {path}"),
+                (_, None) => conn.kind.label().to_string(),
             };
             ListItem::new(SharedString::from(format!("conn-{}", conn.id)))
                 .accessibility_label(conn.name.clone())

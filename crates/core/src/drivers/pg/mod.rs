@@ -9,7 +9,7 @@ use std::thread;
 
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
-use crate::connections::{PgSettings, SslMode};
+use crate::connections::{ServerSettings, SslMode};
 use crate::{auth, ssh};
 
 /// Postgres reports a 1-based character position; turn it into a byte offset.
@@ -79,7 +79,7 @@ impl Pg {
     /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
     /// (`ssh_secret` is its key's passphrase or password). With `read_only` the
     /// server refuses writes. Awaitable from any executor.
-    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>, read_only: bool) -> Result<Pg, String> {
+    pub async fn open(s: &ServerSettings, password: Option<String>, ssh_secret: Option<String>, read_only: bool) -> Result<Pg, String> {
         let mut config = tokio_postgres::Config::new();
         config.host(&s.host).user(&s.user).ssl_mode(match s.ssl_mode {
             SslMode::Disable => tokio_postgres::config::SslMode::Disable,

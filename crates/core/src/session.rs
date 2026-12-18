@@ -117,7 +117,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::{PgSettings, SslMode};
+    use crate::connections::{ServerSettings, SslMode};
     use crate::query::RT;
     use crate::{ClientCert, Trust};
     use std::path::PathBuf;
@@ -178,13 +178,13 @@ mod tests {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
         let config: tokio_postgres::Config = url.parse().unwrap();
         let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else { panic!("TCP host") };
-        let pg = PgSettings {
+        let pg = ServerSettings {
             host: host.clone(),
             port: config.get_ports()[0],
             user: config.get_user().unwrap().into(),
             database: config.get_dbname().unwrap_or_default().into(),
             ssl_mode: SslMode::Disable,
-            ..PgSettings::default()
+            ..ServerSettings::default()
         };
         let password = config.get_password().map(|p| String::from_utf8_lossy(p).into_owned());
         let mut conn = Connection::new("pg".into(), Kind::Postgres(pg));
@@ -212,7 +212,7 @@ mod tests {
     fn pg_client_certificate_and_password_command() {
         let Ok(dir) = std::env::var("YADBC_TEST_PG_MTLS") else { return };
         let conn = |user: &str, cert: Option<(&str, &str)>, command: Option<&str>| {
-            let settings = PgSettings {
+            let settings = ServerSettings {
                 host: "127.0.0.1".into(),
                 port: 55434,
                 user: user.into(),
@@ -221,7 +221,7 @@ mod tests {
                 trust: Trust::CaFile(format!("{dir}/ca.pem")),
                 client_cert: cert.map(|(c, k)| ClientCert { cert: format!("{dir}/{c}"), key: format!("{dir}/{k}") }),
                 password_command: command.map(str::to_string),
-                ..PgSettings::default()
+                ..ServerSettings::default()
             };
             let conn = Connection::new("t".into(), Kind::Postgres(settings));
             crate::query::RT.block_on(Session::open(&conn, None, None)).map(|session| {

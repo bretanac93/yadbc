@@ -1,7 +1,7 @@
 //! The connection form's values, apart from its widgets: filled from a saved
 //! connection, and checked and turned back into one.
 
-use yadbc_core::connections::{COLORS, Connection, Kind, PgSettings, SslMode};
+use yadbc_core::connections::{COLORS, Connection, Kind, ServerSettings, SslMode};
 use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
 
@@ -49,7 +49,7 @@ impl From<&Connection> for ConnectionForm {
     fn from(conn: &Connection) -> Self {
         let (driver, sqlite_path, pg) = match &conn.kind {
             Kind::Postgres(pg) => (POSTGRES, String::new(), pg.clone()),
-            Kind::Sqlite { path } => (SQLITE, path.clone(), PgSettings::default()),
+            Kind::Sqlite { path } => (SQLITE, path.clone(), ServerSettings::default()),
         };
         let (trust, ca_file) = match pg.trust {
             Trust::System => (TRUST_SYSTEM, String::new()),
@@ -186,7 +186,7 @@ impl ConnectionForm {
                 },
                 _ => None,
             };
-            Kind::Postgres(PgSettings {
+            Kind::Postgres(ServerSettings {
                 host: or(text(&self.host), "localhost"),
                 port,
                 user: or(text(&self.user), "postgres"),
@@ -200,9 +200,10 @@ impl ConnectionForm {
         };
         let name = match text(&self.name) {
             name if !name.is_empty() => name,
-            _ => match &kind {
-                Kind::Postgres(pg) => format!("{}@{}", if pg.database.is_empty() { &pg.user } else { &pg.database }, pg.host),
-                Kind::Sqlite { path } => path.rsplit('/').next().unwrap_or(path).to_string(),
+            _ => match (&kind, kind.server()) {
+                (_, Some(s)) => format!("{}@{}", if s.database.is_empty() { &s.user } else { &s.database }, s.host),
+                (Kind::Sqlite { path }, None) => path.rsplit('/').next().unwrap_or(path).to_string(),
+                (_, None) => kind.label().to_string(),
             },
         };
         let mut conn = Connection::new(name, kind);
@@ -220,12 +221,12 @@ mod tests {
     use super::*;
 
     fn blank_pg() -> ConnectionForm {
-        ConnectionForm::from(&Connection::new(String::new(), Kind::Postgres(PgSettings::default())))
+        ConnectionForm::from(&Connection::new(String::new(), Kind::Postgres(ServerSettings::default())))
     }
 
     #[test]
     fn saved_connections_survive_the_form() {
-        let pg = PgSettings {
+        let pg = ServerSettings {
             host: "db".into(),
             port: 6432,
             user: "me".into(),
@@ -250,7 +251,7 @@ mod tests {
         assert_eq!((pg.host.as_str(), pg.port, pg.user.as_str()), ("localhost", 5432, "postgres"));
         let conn = ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ssh_port: " ".into(), ..blank_pg() }.to_connection(None, "me").unwrap();
         assert_eq!(conn.name, "postgres@localhost");
-        let Kind::Postgres(PgSettings { ssh: Some(ssh), .. }) = conn.kind else { panic!() };
+        let Kind::Postgres(ServerSettings { ssh: Some(ssh), .. }) = conn.kind else { panic!() };
         assert_eq!((ssh.port, ssh.user.as_str()), (22, "me"));
         let lite = ConnectionForm { driver: SQLITE, sqlite_path: "/data/app.db".into(), ..blank_pg() };
         assert_eq!(lite.to_connection(None, "").unwrap().name, "app.db");
