@@ -12,9 +12,9 @@ cargo run --release -- sqlite ./file.db 'select ...'
 Or with Nix (Linux x86_64/aarch64; the first run builds from source):
 
 ```sh
-nix run github:lamg/yadbc                                    # the app
-nix run github:lamg/yadbc#yadbc-mcp                          # the MCP server
-nix build github:lamg/yadbc                                  # just installable binaries in ./result/bin
+nix run github:bretanac93/yadbc                                    # the app
+nix run github:bretanac93/yadbc#yadbc-mcp                          # the MCP server
+nix build github:bretanac93/yadbc                                  # just installable binaries in ./result/bin
 ```
 
 `nix develop` gives the nightly Rust toolchain (GPUI needs nightly) plus the native libraries the build links against.
