@@ -7,6 +7,7 @@ pub mod csv;
 pub mod edit;
 pub mod explain;
 pub mod history;
+pub mod layout;
 pub mod params;
 pub mod schema;
 pub mod scripts;

@@ -203,6 +203,18 @@ impl QueryView {
                     cx.notify();
                 });
             }
+            // A browsed table remembers the columns the user resized.
+            TableEvent::ColumnWidthsChanged(widths) => {
+                let grid = table.read(cx).delegate();
+                let changed: Vec<(String, f32)> = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, w)| grid.widths.get(*i) != Some(w))
+                    .filter_map(|(i, w)| Some((grid.rs.columns.get(i)?.clone(), f32::from(*w))))
+                    .collect();
+                table.update(cx, |t, _| t.delegate_mut().widths = widths.clone());
+                this.save_layout(|l| l.widths.extend(changed));
+            }
             TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => table.update(cx, |t, cx| {
                 let grid = t.delegate_mut();
                 (grid.anchor, grid.range) = (None, None);
@@ -375,6 +387,10 @@ impl QueryView {
             return;
         }
         self.browse = Some(Browse::new(schema, table));
+        let sort = self.saved_layout().sort;
+        if let Some(browse) = &mut self.browse {
+            browse.order = sort;
+        }
         (self.structure, self._structure_task) = (None, None);
         if self.table_view > 0 {
             self.load_structure(window, cx);
@@ -637,6 +653,27 @@ impl QueryView {
         }));
     }
 
+    /// Where a browsed table's layout is kept, and its key there; none for
+    /// connections that aren't saved.
+    fn layout_place(&self) -> Option<(PathBuf, String)> {
+        let browse = self.browse.as_ref()?;
+        let connection = &self.recorder.as_ref()?.connection;
+        Some((yadbc_core::layout::path(connection), yadbc_core::layout::key(&browse.schema, &browse.table)))
+    }
+
+    fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
+        self.layout_place()
+            .and_then(|(path, key)| yadbc_core::layout::load(&path).remove(&key))
+            .unwrap_or_default()
+    }
+
+    fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+        if let Some((path, key)) = self.layout_place() {
+            // ponytail: a failed write only loses the layout; not worth a notice.
+            let _ = yadbc_core::layout::update(&path, &key, change);
+        }
+    }
+
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }
@@ -649,6 +686,8 @@ impl QueryView {
             ColumnSort::Descending => Some((col, true)),
         };
         browse.page = 0;
+        let sort = browse.order.clone();
+        self.save_layout(|l| l.sort = sort);
         self.run(Run::Browse, window, cx);
     }
 
@@ -728,16 +767,19 @@ impl QueryView {
             match self.exec.apply(ev) {
                 Step::Nothing => {}
                 Step::Follow(i) => self.show_result(i, cx),
-                Step::GridRows { chunk, first } => self.table.update(cx, |t, cx| {
+                Step::GridRows { chunk, first } => {
+                    let saved = if first { self.saved_layout().widths } else { Default::default() };
+                    self.table.update(cx, |t, cx| {
                     let grid = t.delegate_mut();
                     // Copies only if an export is still reading the rows.
                     Arc::make_mut(&mut grid.rs).append(chunk);
                     if first {
-                        grid.fit_widths();
+                        grid.fit_widths(&saved);
                         t.refresh(cx);
                     }
                     cx.notify();
-                }),
+                    })
+                }
                 Step::Ended { rows, error: None } => {
                     self.record(rows, None, cx);
                     if rows.is_some() && self.changes_schema {
@@ -773,6 +815,7 @@ impl QueryView {
 
     /// Puts result `i` of the run in the grid.
     fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
+        let saved = self.saved_layout().widths;
         let exec = &mut self.exec;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -781,7 +824,7 @@ impl QueryView {
                 Err(kept) => return grid.rs = kept,
             }
             (grid.anchor, grid.range) = (None, None);
-            grid.fit_widths();
+            grid.fit_widths(&saved);
             t.refresh(cx);
         });
         cx.notify();
