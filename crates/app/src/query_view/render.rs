@@ -99,8 +99,8 @@ impl Render for QueryView {
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
-                                _ if self.browse.is_some() && self.table_view > 0 => self.render_structure(cx),
-                                (Some(plan), _) => self.render_plan(plan, cx).into_any_element(),
+                                _ if self.browse.is_some() && self.table_view > 0 => fill(self.render_structure(cx)),
+                                (Some(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
                                 (None, _) if self._explaining.is_some() => div()
                                     .p_3()
                                     .text_color(cx.theme().muted_foreground)
@@ -345,4 +345,10 @@ impl QueryView {
                     )
             }))
     }
+}
+
+/// `content` in the space left, out of the layout's flow: content taller than
+/// the space scrolls inside it rather than growing the panel past the window.
+fn fill(content: AnyElement) -> AnyElement {
+    div().flex_1().min_h_0().relative().child(v_flex().absolute().inset_0().child(content)).into_any_element()
 }
