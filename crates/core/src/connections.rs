@@ -179,7 +179,7 @@ impl Session {
                 let password = match &s.password_command {
                     Some(command) => {
                         let command = command.clone();
-                        let run = crate::RT.spawn_blocking(move || crate::auth::run_password_command(&command));
+                        let run = crate::query::RT.spawn_blocking(move || crate::auth::run_password_command(&command));
                         Some(run.await.map_err(|e| e.to_string())??)
                     }
                     None => password.or_else(|| {
@@ -229,7 +229,7 @@ impl Session {
     pub fn query_read_only(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
-            Session::Sqlite(path) => crate::sqlite_query(path.clone(), sql, true),
+            Session::Sqlite(path) => crate::sqlite::sqlite_query(path.clone(), sql, true),
             Session::Synthetic { .. } => self.query(sql),
         }
     }
@@ -276,12 +276,12 @@ mod tests {
     #[test]
     fn sqlite_open_rejects_missing_and_non_db_files() {
         let missing = Connection::new("x".into(), Kind::Sqlite { path: "/nonexistent/x.db".into() });
-        assert!(crate::RT.block_on(Session::open(&missing, None, None)).is_err());
+        assert!(crate::query::RT.block_on(Session::open(&missing, None, None)).is_err());
         let path = tmp("notdb");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "not a database at all, just some text that is long enough").unwrap();
         let not_db = Connection::new("x".into(), Kind::Sqlite { path: path.to_string_lossy().into() });
-        assert!(crate::RT.block_on(Session::open(&not_db, None, None)).is_err());
+        assert!(crate::query::RT.block_on(Session::open(&not_db, None, None)).is_err());
     }
 
     /// YADBC_TEST_PG_MTLS=dir: a server on 127.0.0.1:55434 that wants a client certificate
@@ -303,7 +303,7 @@ mod tests {
                 ..PgSettings::default()
             };
             let conn = Connection::new("t".into(), Kind::Postgres(settings));
-            crate::RT.block_on(Session::open(&conn, None, None)).map(|session| {
+            crate::query::RT.block_on(Session::open(&conn, None, None)).map(|session| {
                 let Session::Pg(pg) = session else { unreachable!() };
                 pg
             })
@@ -318,7 +318,7 @@ mod tests {
         let count = std::env::temp_dir().join(format!("yadbc-pwcmd-{}", std::process::id()));
         let command = format!("echo x >> {}; echo test", count.display());
         let pg = conn("postgres", None, Some(&command)).expect("password from the command");
-        crate::RT.block_on(pg.reconnect()).expect("reconnect runs it again");
+        crate::query::RT.block_on(pg.reconnect()).expect("reconnect runs it again");
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
         let _ = std::fs::remove_file(&count);
         assert!(conn("postgres", None, Some("exit 1")).err().unwrap().contains("Password command failed"));
@@ -332,7 +332,7 @@ mod tests {
             return;
         };
         let config: tokio_postgres::Config = url.parse().unwrap();
-        let connect = |trust: Trust| crate::RT.block_on(Pg::connect(config.clone(), &trust)).map(|_| ());
+        let connect = |trust: Trust| crate::query::RT.block_on(Pg::connect(config.clone(), &trust)).map(|_| ());
         assert!(connect(Trust::System).is_err());
         connect(Trust::CaFile(ca)).expect("pinned self-signed cert");
         connect(Trust::Insecure).expect("insecure accepts anything");

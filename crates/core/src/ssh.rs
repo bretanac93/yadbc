@@ -12,7 +12,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate, check_known_hosts_path, load_secret_key};
 use serde::{Deserialize, Serialize};
 
-use crate::RT;
+use crate::query::RT;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SshSettings {

@@ -1,0 +1,200 @@
+//! The Postgres driver.
+
+use std::sync::Arc;
+use std::thread;
+
+use crate::query::{Interrupt, Query, RT, Sink};
+use crate::tls::{ClientCert, Tls, Trust, tls};
+use crate::{auth, ssh};
+
+/// Postgres reports a 1-based character position; turn it into a byte offset.
+fn pg_position(e: &tokio_postgres::Error, sql: &str) -> Option<usize> {
+    use tokio_postgres::error::ErrorPosition;
+    let Some(ErrorPosition::Original(n)) = e.as_db_error()?.position() else { return None };
+    let n = (*n as usize).checked_sub(1)?;
+    sql.char_indices().map(|(i, _)| i).chain([sql.len()]).nth(n)
+}
+
+/// Server errors carry severity, message, detail and hint; the plain
+/// `Display` of `tokio_postgres::Error` says only "db error".
+pub(crate) fn pg_err(e: tokio_postgres::Error) -> String {
+    if let Some(db) = e.as_db_error() {
+        return db.to_string();
+    }
+    let msg = match std::error::Error::source(&e) {
+        Some(src) => format!("{e}: {src}"),
+        None => e.to_string(),
+    };
+    if msg.contains("invalid peer certificate") {
+        return format!(
+            "{msg}\nThe server's certificate isn't trusted. Under Server certificate, choose \
+             its certificate file, or turn off certificate checks."
+        );
+    }
+    msg
+}
+
+/// An open Postgres connection. Cheap to clone; queries run one at a time.
+#[derive(Clone)]
+pub struct Pg {
+    client: Arc<tokio_postgres::Client>,
+    tls: Tls,
+    /// Kept to open more connections like this one (password included, in memory only).
+    config: Arc<tokio_postgres::Config>,
+    /// The SSH forwarding the connections go through, kept open while any use it.
+    tunnel: Option<Arc<ssh::Tunnel>>,
+    password_command: Option<String>,
+}
+
+impl Pg {
+    /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
+    /// default, or `require`). Awaitable from any executor.
+    pub async fn connect(config: tokio_postgres::Config, trust: &Trust) -> Result<Pg, String> {
+        Self::connect_tls(config, trust, None).await
+    }
+
+    /// Like [`Pg::connect`], presenting `client` when the server asks for a certificate.
+    pub async fn connect_tls(config: tokio_postgres::Config, trust: &Trust, client: Option<&ClientCert>) -> Result<Pg, String> {
+        Self::connect_with(Arc::new(config), tls(trust, client)?).await
+    }
+
+    /// Runs `command` for the password of each later connection (new tabs): tokens
+    /// such as cloud IAM ones expire, so the first one can't be reused.
+    pub fn with_password_command(mut self, command: Option<String>) -> Self {
+        self.password_command = command;
+        self
+    }
+
+    /// Another connection to the same server, as the same user.
+    pub async fn reconnect(&self) -> Result<Pg, String> {
+        let config = match &self.password_command {
+            None => self.config.clone(),
+            Some(command) => {
+                let command = command.clone();
+                let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
+                let mut config = (*self.config).clone();
+                config.password(password);
+                Arc::new(config)
+            }
+        };
+        let mut pg = Self::connect_with(config, self.tls.clone()).await?;
+        pg.tunnel = self.tunnel.clone();
+        pg.password_command = self.password_command.clone();
+        Ok(pg)
+    }
+
+    /// Connects through `tunnel`: TCP to its local port, TLS still checked against the config's host.
+    /// `config` must have no port: `port()` adds to a list, so it would hold two.
+    pub async fn connect_via(
+        mut config: tokio_postgres::Config,
+        trust: &Trust,
+        client: Option<&ClientCert>,
+        tunnel: ssh::Tunnel,
+    ) -> Result<Pg, String> {
+        config.hostaddr(std::net::Ipv4Addr::LOCALHOST.into()).port(tunnel.port);
+        let mut pg = Self::connect_tls(config, trust, client).await?;
+        pg.tunnel = Some(Arc::new(tunnel));
+        Ok(pg)
+    }
+
+    async fn connect_with(config: Arc<tokio_postgres::Config>, tls: Tls) -> Result<Pg, String> {
+        let task = RT.spawn(async move {
+            let (client, conn) = config.connect(tls.clone()).await.map_err(pg_err)?;
+            tokio::spawn(async move {
+                if let Err(e) = conn.await {
+                    eprintln!("postgres connection closed: {e}");
+                }
+            });
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None })
+        });
+        task.await.map_err(|e| e.to_string())?
+    }
+
+    /// Connects with a `postgres://` URL and the system's trusted CAs.
+    pub async fn connect_url(url: &str) -> Result<Pg, String> {
+        let config = url.parse().map_err(pg_err)?;
+        Self::connect(config, &Trust::System).await
+    }
+
+    /// Runs `sql`, several statements, as one transaction. Awaitable from any executor.
+    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
+        // Several statements in one simple query run as a single transaction,
+        // and roll back together on error, leaving the connection clean.
+        let client = self.client.clone();
+        RT.spawn(async move { client.simple_query(&sql).await.map(|_| ()).map_err(pg_err) }).await.map_err(|e| e.to_string())?
+    }
+
+    /// Streams `sql` over the simple (text) protocol: cells arrive as text,
+    /// ready to display, with no per-type decoding.
+    pub fn query(&self, sql: String) -> Query {
+        self.run(sql, false)
+    }
+
+    /// Like [`Pg::query`], for one statement that can't change anything: it runs
+    /// in a read-only transaction that is always rolled back. More than one
+    /// statement is refused, so none of them can end that transaction early.
+    // ponytail: a function that opens its own connection (dblink) still writes;
+    // a read-only database role is the real guarantee.
+    pub fn query_read_only(&self, sql: String) -> Query {
+        self.run(sql, true)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.client.is_closed()
+    }
+
+    fn run(&self, sql: String, read_only: bool) -> Query {
+        let (mut sink, events, stop) = Sink::new();
+        let client = self.client.clone();
+        // The stream is driven by RT; this thread only blocks on the bounded
+        // channel when the UI falls behind, which a runtime worker must not do.
+        thread::spawn(move || {
+            let result = RT.block_on(async {
+                use futures_util::StreamExt;
+                use tokio_postgres::SimpleQueryMessage::*;
+                if read_only {
+                    // Preparing refuses more than one statement. The `select 1` takes the
+                    // snapshot, after which `set transaction read write` is an error.
+                    client.prepare(&sql).await?;
+                    client.batch_execute("begin transaction read only; select 1").await?;
+                }
+                let result = async {
+                    let stream = client.simple_query_raw(&sql).await?;
+                    futures_util::pin_mut!(stream);
+                    let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
+                    while let Some(msg) = stream.next().await {
+                        match msg? {
+                            CommandComplete(n) => affected = n,
+                            RowDescription(cols) => {
+                                has_columns = true;
+                                if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
+                                    break;
+                                }
+                            }
+                            Row(row) => {
+                                for i in 0..row.len() {
+                                    sink.chunk.push(row.get(i));
+                                }
+                                rows += 1;
+                                if !sink.row_done() {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
+                }
+                .await;
+                if read_only {
+                    let _ = client.batch_execute("rollback").await;
+                }
+                result
+            });
+            let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
+            sink.finish(result.map_err(pg_err), at);
+        });
+        Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token(), self.tls.clone()) }
+    }
+}
+

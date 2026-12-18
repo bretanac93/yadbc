@@ -298,7 +298,7 @@ impl Browse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RT;
+    use crate::query::RT;
 
     fn col(name: &str, data_type: &str, nullable: bool, primary_key: bool) -> Column {
         Column { name: name.into(), data_type: data_type.into(), nullable, primary_key }

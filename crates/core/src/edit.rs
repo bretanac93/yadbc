@@ -1,6 +1,5 @@
 //! Changes to table rows, turned into SQL and applied in one transaction.
 
-use crate::RT;
 use crate::connections::Session;
 use crate::schema::{qualified, quote_ident};
 
@@ -51,26 +50,8 @@ impl Session {
     pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
         let sql = statements.join(";\n");
         match self {
-            // Several statements in one simple query run as a single transaction,
-            // and roll back together on error, leaving the connection clean.
-            Session::Pg(pg) => {
-                let client = pg.client.clone();
-                RT.spawn(async move { client.simple_query(&sql).await.map(|_| ()).map_err(crate::pg_err) })
-                    .await
-                    .map_err(|e| e.to_string())?
-            }
-            Session::Sqlite(path) => {
-                let path = path.clone();
-                RT.spawn_blocking(move || -> rusqlite::Result<()> {
-                    let mut conn = crate::sqlite_open(&path, false)?;
-                    let tx = conn.transaction()?;
-                    tx.execute_batch(&sql)?;
-                    tx.commit()
-                })
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())
-            }
+            Session::Pg(pg) => pg.execute_atomically(sql).await,
+            Session::Sqlite(path) => crate::sqlite::execute_atomically(path.clone(), sql).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
     }
@@ -79,6 +60,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::RT;
     use crate::schema::collect;
 
     fn kv(pairs: &[(&str, Option<&str>)]) -> Vec<(String, Value)> {
