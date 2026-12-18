@@ -164,8 +164,22 @@ pub fn password(id: &str) -> Result<Option<String>, String> {
 
 /// Stores `password`, or removes the entry when it's empty. Blocking.
 pub fn set_password(id: &str, password: &str) -> Result<(), String> {
-    let entry = keyring::Entry::new(KEYRING_SERVICE, id).map_err(|e| format!("keyring: {e}"))?;
-    let result = if password.is_empty() { entry.delete_credential() } else { entry.set_password(password) };
+    if password.is_empty() {
+        return forget_password(id);
+    }
+    keyring_result(keyring_entry(id)?.set_password(password))
+}
+
+/// Removes the password saved under `id`, if there is one.
+pub fn forget_password(id: &str) -> Result<(), String> {
+    keyring_result(keyring_entry(id)?.delete_credential())
+}
+
+fn keyring_entry(id: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, id).map_err(|e| format!("keyring: {e}"))
+}
+
+fn keyring_result(result: keyring::Result<()>) -> Result<(), String> {
     match result {
         Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
         Err(e) => Err(format!("keyring: {e}")),
