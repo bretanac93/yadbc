@@ -10,27 +10,31 @@ impl QueryView {
     /// Shows the browsed table's data (0), structure (1) or SQL (2), loading the
     /// structure once.
     pub(super) fn show_table_view(&mut self, view: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.table_view = view;
-        if view > 0 && matches!(self.structure, Load::Idle) {
+        let Some(b) = &mut self.browsing else { return };
+        b.view = view;
+        if view > 0 && matches!(b.structure, Load::Idle) {
             self.load_structure(window, cx);
         }
         cx.notify();
     }
 
     pub(super) fn load_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(browse) = &self.browse else { return };
-        let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
-        self.structure = Load::Loading(cx.spawn_in(window, async move |this, cx| {
+        let session = self.session.clone();
+        let Some(b) = &mut self.browsing else { return };
+        let (schema, table) = (b.browse.schema.clone(), b.browse.table.clone());
+        b.structure = Load::Loading(cx.spawn_in(window, async move |this, cx| {
             let structure = yadbc_core::structure::structure(&session, &schema, &table).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // Another table may be open by now.
+                let Some(b) = this.browsing.as_mut().filter(|b| b.browse.schema == schema && b.browse.table == table) else { return };
                 if let Ok(s) = &structure {
                     let ddl = s.ddl.clone();
-                    let editor = this.ddl.get_or_insert_with(|| {
+                    let editor = b.ddl.get_or_insert_with(|| {
                         cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(false))
                     });
                     editor.update(cx, |e, cx| e.set_value(ddl, window, cx));
                 }
-                this.structure = Load::Ready(structure);
+                b.structure = Load::Ready(structure);
                 cx.notify();
             });
         }));
@@ -38,16 +42,16 @@ impl QueryView {
 
     /// Copy and open the structure's SQL, for the bar above it.
     pub(super) fn structure_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loaded = self.structure.loaded().is_some();
+        let loaded = self.browsing.as_ref().and_then(|b| b.structure.loaded()).is_some();
         h_flex()
             .gap_1()
             .child(Button::new("copy-ddl").small().ghost().label("Copy SQL").disabled(!loaded).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(s) = this.structure.loaded() {
+                if let Some(s) = this.browsing.as_ref().and_then(|b| b.structure.loaded()) {
                     cx.write_to_clipboard(ClipboardItem::new_string(s.ddl.clone()));
                 }
             })))
             .child(Button::new("open-ddl").small().ghost().label("Open in new tab").disabled(!loaded).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(s) = this.structure.loaded() {
+                if let Some(s) = this.browsing.as_ref().and_then(|b| b.structure.loaded()) {
                     cx.emit(TabEvent::OpenSql(s.ddl.clone()));
                 }
             })))
@@ -55,15 +59,16 @@ impl QueryView {
 
     pub(super) fn render_structure(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let structure = match &self.structure {
+        let Some(b) = &self.browsing else { return div().into_any_element() };
+        let structure = match &b.structure {
             Load::Idle | Load::Loading(_) => {
                 return div().p_3().text_color(theme.muted_foreground).child("Loading the structure…").into_any_element();
             }
             Load::Ready(Err(e)) => return div().p_3().text_color(theme.danger).child(e.clone()).into_any_element(),
             Load::Ready(Ok(s)) => s,
         };
-        if self.table_view == 2 {
-            return match &self.ddl {
+        if b.view == 2 {
+            return match &b.ddl {
                 Some(ddl) => div().flex_1().min_h_0().child(Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full()).into_any_element(),
                 None => div().into_any_element(),
             };

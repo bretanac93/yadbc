@@ -180,28 +180,28 @@ impl Execution {
 
     /// The status bar line; `grid` is the result the grid shows.
     pub(super) fn status(&self, grid: &ResultSet) -> String {
-        let ms = |d: Option<Duration>| d.map_or("…".into(), |d| format!("{} ms", d.as_millis()));
-        let mb = grid.heap_bytes() / 1_048_576;
         match &self.phase {
             Phase::Idle => "Ready".into(),
-            Phase::Failed { elapsed, .. } => format!("Failed after {}", ms(Some(*elapsed))),
+            Phase::Failed { elapsed, .. } => format!("Failed after {} ms", elapsed.as_millis()),
             Phase::Canceled => format!("Canceled · {} rows kept", fmt_count(grid.rows())),
-            Phase::Paused => format!(
-                "First {} rows loaded, more available · first rows {} · cells {mb} MB",
-                fmt_count(grid.rows()),
-                ms(self.first_rows)
-            ),
+            Phase::Paused => format!("{} rows loaded · more available", fmt_count(grid.rows())),
             Phase::Done { elapsed, rows } if grid.columns.is_empty() => {
                 format!("Done in {} ms · {} rows affected", elapsed.as_millis(), fmt_count(*rows as usize))
             }
-            Phase::Running | Phase::Done { .. } => format!(
-                "{} rows · first rows {} · total {} · cells {mb} MB · RSS {} MB",
-                fmt_count(grid.rows()),
-                ms(self.first_rows),
-                ms(self.is_done().then(|| self.elapsed())),
-                rss_mb().map_or("?".into(), |m| m.to_string()),
-            ),
+            Phase::Running => format!("Running · {} rows", fmt_count(grid.rows())),
+            Phase::Done { elapsed, .. } => format!("{} rows · {} ms", fmt_count(grid.rows()), elapsed.as_millis()),
         }
+    }
+
+    pub(super) fn metrics(&self, grid: &ResultSet) -> String {
+        let mut details = format!("Cells {} MB", grid.heap_bytes() / 1_048_576);
+        if let Some(first) = self.first_rows {
+            details.push_str(&format!(" · First rows {} ms", first.as_millis()));
+        }
+        if let Some(mb) = rss_mb() {
+            details.push_str(&format!(" · RSS {mb} MB"));
+        }
+        details
     }
 }
 
@@ -285,7 +285,9 @@ mod tests {
         // History gets the rows shown, not the server's count.
         let Step::Ended { rows, error: None } = exec.apply(Event::Done { elapsed: Duration::from_millis(5), rows: 99 }) else { panic!() };
         assert_eq!(rows, Some(2));
-        assert!(exec.is_done() && exec.status(&grid).starts_with("2 rows"));
+        assert!(exec.is_done());
+        assert_eq!(exec.status(&grid), "2 rows · 5 ms");
+        assert!(exec.metrics(&grid).contains("First rows"));
 
         // No result set: the rows affected.
         let mut exec = running();

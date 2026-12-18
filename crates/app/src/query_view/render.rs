@@ -1,16 +1,48 @@
 //! Drawing the query view.
 
 use super::*;
+use gpui_kit::component::tooltip::Tooltip;
 
 impl Render for QueryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
         let toolbar = h_flex()
-            .gap_2()
+            .gap_1()
             .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .h(px(30.))
+            .flex_shrink_0()
+            .map(|bar| {
+                if running {
+                    bar.child(Button::new("cancel").xsmall().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
+                } else {
+                    bar.child(
+                        Button::new("run")
+                            .ghost()
+                            .xsmall()
+                            .label("Run")
+                            .tooltip("Run selection or current statement (Ctrl+Enter)")
+                            .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
+                    )
+                }
+            })
+            .child(
+                Button::new("explain")
+                    .xsmall()
+                    .ghost()
+                    .label("Explain")
+                    .tooltip("How the database runs the statement under the cursor (Ctrl+Shift+E)")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
+            )
+            .child(
+                Button::new("format")
+                    .xsmall()
+                    .ghost()
+                    .label("Format")
+                    .tooltip("Format the selection, or all (Ctrl+Shift+F)")
+                    .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
+            )
+            .child(div().flex_1())
             .child(
                 Button::new("vim")
                     .xsmall()
@@ -28,37 +60,6 @@ impl Render for QueryView {
                         .text_color(cx.theme().muted_foreground)
                         .child(self.vim.label()),
                 )
-            })
-            .child(div().flex_1())
-            .child(
-                Button::new("explain")
-                    .small()
-                    .ghost()
-                    .label("Explain")
-                    .tooltip("How the database runs the statement under the cursor (Ctrl+Shift+E)")
-                    .disabled(running)
-                    .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
-            )
-            .child(
-                Button::new("format")
-                    .small()
-                    .ghost()
-                    .label("Format")
-                    .tooltip("Format the selection, or all (Ctrl+Shift+F)")
-                    .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
-            )
-            .map(|bar| {
-                if running {
-                    bar.child(Button::new("cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
-                } else {
-                    bar.child(
-                        Button::new("run")
-                            .primary()
-                            .small()
-                            .label("Run")
-                            .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
-                    )
-                }
             });
         let error = self.exec.error().is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
@@ -81,14 +82,18 @@ impl Render for QueryView {
                     cx.stop_propagation();
                 }
             }))
-            .child(toolbar)
             .child(
                 v_resizable("editor-results")
                     .child(
                         resizable_panel()
                             .size(px(200.))
-                            .size_range(px(60.)..px(2000.))
-                            .child(Editor::new(&self.editor).aria_label("SQL").size_full())
+                            .size_range(px(90.)..px(2000.))
+                            .child(
+                                v_flex()
+                                    .size_full()
+                                    .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).bordered(false).aria_label("SQL").size_full()))
+                                    .child(toolbar),
+                            )
                             .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx))),
                     )
                     .child(
@@ -99,7 +104,7 @@ impl Render for QueryView {
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
-                                _ if self.browse.is_some() && self.table_view > 0 => fill(self.render_structure(cx)),
+                                _ if self.browsing.as_ref().is_some_and(|b| b.view > 0) => fill(self.render_structure(cx)),
                                 (Load::Ready(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
                                 (Load::Loading(_), _) => div()
                                     .p_3()
@@ -116,7 +121,7 @@ impl Render for QueryView {
                                     .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(1, 0, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(0, -1, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(0, 1, cx)))
-                                    .child(DataTable::new(&self.table).stripe(true).bordered(true))
+                                    .child(DataTable::new(&self.table).xsmall().bordered(false))
                                     .into_any_element(),
                             })
                             .into_any_element(),
@@ -130,7 +135,21 @@ impl Render for QueryView {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .text_color(if error || matches!(self.notice, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
-                    .child(div().flex_1().child(self.status(cx)))
+                    .child(
+                        div()
+                            .id("query-status")
+                            .flex_1()
+                            .text_xs()
+                            .child(self.status(cx))
+                            .when((self.exec.is_done() || self.exec.is_paused()) && !self.table.read(cx).delegate().rs.columns.is_empty(), |status| {
+                                let view = cx.entity();
+                                status.tooltip(move |window, cx| {
+                                    let view = view.read(cx);
+                                    let details = view.exec.metrics(&view.table.read(cx).delegate().rs);
+                                    Tooltip::new(details).build(window, cx)
+                                })
+                            }),
+                    )
                     .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
                         bar.child(
                             Button::new("export-csv")
@@ -215,14 +234,15 @@ impl QueryView {
     }
 
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let browse = self.browse.as_ref()?;
+        let b = self.browsing.as_ref()?;
+        let browse = &b.browse;
         let view = TabBar::new("data-structure")
             .segmented()
             .small()
-            .selected_index(self.table_view)
+            .selected_index(b.view)
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.show_table_view(*ix, window, cx)))
             .children([Tab::new().label("Data"), Tab::new().label("Structure"), Tab::new().label("SQL")]);
-        if self.table_view > 0 {
+        if b.view > 0 {
             return Some(
                 h_flex()
                     .gap_2()
@@ -270,7 +290,7 @@ impl QueryView {
                     )
                 })
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
-                .map(|bar| match &self.pk {
+                .map(|bar| match &b.pk {
                     None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
                         if self.session.is_read_only() { "Read-only connection" } else { "Read-only: no primary key" },
                     )),

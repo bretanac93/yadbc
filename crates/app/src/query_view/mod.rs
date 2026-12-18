@@ -28,6 +28,7 @@ use crate::history_panel::Recorder;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
+mod browsing;
 mod checking;
 mod editing;
 mod execution;
@@ -37,6 +38,7 @@ mod plan;
 mod render;
 mod structure;
 
+use browsing::Browsing;
 use execution::{Execution, Step};
 use grid::Grid;
 use crate::vim::VimCursor;
@@ -123,17 +125,9 @@ pub struct QueryView {
     /// check would abort a transaction the user has open on theirs.
     checker: Option<Session>,
     _check: Option<Task<()>>,
-    /// Browsing: the rows (0), the table's structure (1) or its SQL (2).
-    table_view: usize,
-    /// The browsed table's structure, once loaded.
-    structure: Load<yadbc_core::structure::Structure>,
-    /// The structure's SQL, read-only.
-    ddl: Option<Entity<EditorState>>,
     /// Browsing a table page by page, rather than running the editor's SQL.
-    browse: Option<Browse>,
+    browsing: Option<Browsing>,
     filter: Entity<InputState>,
-    /// Primary key columns of the browsed table; `None` when it can't be edited.
-    pk: Option<Vec<String>>,
     /// A message for the status bar from the last action: `Err` shows in red.
     notice: Option<Result<String, String>>,
     _edit: Option<Subscription>,
@@ -191,12 +185,10 @@ impl QueryView {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("where …  (Enter applies)"));
         let apply_filter = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
             let value = filter.read(cx).value().to_string();
-            let Some(browse) = &mut this.browse else { return };
-            // Enter applies; clearing the box applies right away.
-            let apply = matches!(event, InputEvent::PressEnter { .. })
-                || (matches!(event, InputEvent::Change) && value.is_empty() && !browse.filter.is_empty());
-            if apply {
-                (browse.filter, browse.page) = (value, 0);
+            let Some(b) = &mut this.browsing else { return };
+            let enter = matches!(event, InputEvent::PressEnter { .. });
+            if (enter || matches!(event, InputEvent::Change)) && b.filter_applies(enter, &value) {
+                (b.browse.filter, b.browse.page) = (value, 0);
                 this.run(Run::Browse, window, cx);
             }
         });
@@ -234,12 +226,7 @@ impl QueryView {
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
                 let grid = table.read(cx).delegate();
-                let changed: Vec<(String, f32)> = widths
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, w)| grid.widths.get(*i) != Some(w))
-                    .filter_map(|(i, w)| Some((grid.rs.columns.get(i)?.clone(), f32::from(*w))))
-                    .collect();
+                let changed = browsing::changed_widths(&grid.widths, widths, &grid.rs.columns);
                 table.update(cx, |t, _| t.delegate_mut().widths = widths.clone());
                 this.save_layout(|l| l.widths.extend(changed));
             }
@@ -276,14 +263,10 @@ impl QueryView {
             confirm: None,
             confirmed: None,
             plan: Load::Idle,
-            table_view: 0,
             checker: None,
             _check: None,
-            structure: Load::Idle,
-            ddl: None,
-            browse: None,
+            browsing: None,
             filter,
-            pk: None,
             notice: None,
             _edit: None,
             _saving: None,
@@ -415,13 +398,11 @@ impl QueryView {
         if self.unsaved(cx) {
             return;
         }
-        self.browse = Some(Browse::new(schema, table));
-        let sort = self.saved_layout().sort;
-        if let Some(browse) = &mut self.browse {
-            browse.order = sort;
-        }
-        self.structure = Load::Idle;
-        if self.table_view > 0 {
+        // Opening another table keeps the view: data, structure or SQL.
+        let view = self.browsing.as_ref().map_or(0, |b| b.view);
+        let sort = self.layout(schema, table).sort;
+        self.browsing = Some(Browsing::new(schema, table, sort, view));
+        if view > 0 {
             self.load_structure(window, cx);
         }
         self.name = table.to_string().into();
@@ -430,7 +411,7 @@ impl QueryView {
     }
 
     pub fn browses(&self, schema: &str, table: &str) -> bool {
-        self.browse.as_ref().is_some_and(|b| b.schema == schema && b.table == table)
+        self.browsing.as_ref().is_some_and(|b| b.browse.schema == schema && b.browse.table == table)
     }
 
     pub fn title(&self) -> SharedString {
@@ -499,7 +480,7 @@ impl QueryView {
         }
         self.notice = None;
         let browse = match what {
-            Run::Browse => self.browse.clone(),
+            Run::Browse => self.browsing.as_ref().map(|b| b.browse.clone()),
             Run::Editor { .. } => None,
         };
         let sql = match (what, &browse) {
@@ -534,15 +515,20 @@ impl QueryView {
             None => return,
         };
         self.ran = browse.is_none().then(|| sql.clone());
-        self.browse = browse;
+        if browse.is_none() {
+            self.browsing = None;
+        }
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
         self.exec = Execution::start(self.session.query(sql));
         self.error_at = None;
-        let sort = self.browse.as_ref().and_then(|b| b.order.clone());
-        let sortable = self.browse.is_some();
-        self.pk = self.browse.as_ref().filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
+        let sort = browse.as_ref().and_then(|b| b.order.clone());
+        let sortable = browse.is_some();
+        let pk = browse.filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
+        if let Some(b) = &mut self.browsing {
+            b.pk = pk;
+        }
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -632,7 +618,7 @@ impl QueryView {
     /// Adds the rows of a CSV file the user picks to the browsed table, all or
     /// none, matching the header's names to its columns.
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(browse) = &self.browse else { return };
+        let Some(Browsing { browse, .. }) = &self.browsing else { return };
         let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
@@ -683,23 +669,27 @@ impl QueryView {
 
     /// Where a browsed table's layout is kept, and its key there; none for
     /// connections that aren't saved.
-    fn layout_place(&self) -> Option<(PathBuf, String)> {
-        let browse = self.browse.as_ref()?;
+    /// Where the layout of `schema.table` is kept, when it's remembered.
+    fn layout_place(&self, schema: &str, table: &str) -> Option<(PathBuf, String)> {
         let connection = &self.recorder.as_ref()?.connection;
-        let key = yadbc_core::layout::key(&browse.schema, &browse.table);
-        // One saved connection reaches every database on its server.
-        let key = self.session.database().map_or(key.clone(), |db| format!("{db}/{key}"));
+        let key = browsing::layout_key(self.session.database().as_deref(), schema, table);
         Some((yadbc_core::layout::path(connection), key))
     }
 
-    fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
-        self.layout_place()
+    fn layout(&self, schema: &str, table: &str) -> yadbc_core::layout::TableLayout {
+        self.layout_place(schema, table)
             .and_then(|(path, key)| yadbc_core::layout::load(&path).remove(&key))
             .unwrap_or_default()
     }
 
+    /// The browsed table's layout; the default otherwise.
+    fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
+        self.browsing.as_ref().map(|b| self.layout(&b.browse.schema, &b.browse.table)).unwrap_or_default()
+    }
+
     fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
-        if let Some((path, key)) = self.layout_place() {
+        let Some(b) = &self.browsing else { return };
+        if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
             // ponytail: a failed write only loses the layout; not worth a notice.
             let _ = yadbc_core::layout::update(&path, &key, change);
         }
@@ -710,21 +700,15 @@ impl QueryView {
     }
 
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(browse) = &mut self.browse else { return };
-        browse.order = match sort {
-            ColumnSort::Default => None,
-            ColumnSort::Ascending => Some((col, false)),
-            ColumnSort::Descending => Some((col, true)),
-        };
-        browse.page = 0;
-        let sort = browse.order.clone();
+        let Some(b) = &mut self.browsing else { return };
+        let sort = b.sort(col, sort);
         self.save_layout(|l| l.sort = sort);
         self.run(Run::Browse, window, cx);
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(browse) = &mut self.browse else { return };
-        browse.page = browse.page.saturating_add_signed(delta);
+        let Some(b) = &mut self.browsing else { return };
+        b.browse.page = b.browse.page.saturating_add_signed(delta);
         self.run(Run::Browse, window, cx);
     }
 

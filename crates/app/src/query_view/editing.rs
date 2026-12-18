@@ -26,7 +26,7 @@ impl QueryView {
     }
 
     pub(super) fn start_edit(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pk.is_none() || self.running() {
+        if self.browsing.as_ref().is_none_or(|b| b.pk.is_none()) || self.running() {
             return;
         }
         let grid = self.table.read(cx).delegate();
@@ -99,7 +99,8 @@ impl QueryView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(browse), Some(pk)) = (self.browse.clone(), self.pk.clone()) else { return };
+        let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return };
+        let (browse, pk) = (browse.clone(), pk.clone());
         let grid = self.table.read(cx).delegate();
         let statements = match grid.changes.to_changes(&grid.rs, &pk) {
             Ok(changes) => changes.iter().map(|c| change_sql(&self.session, &browse.schema, &browse.table, c)).collect::<Vec<_>>(),

@@ -436,6 +436,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tab_bar = TabBar::new("tabs")
+            .underline()
             .small()
             .selected_index(self.active)
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)))
@@ -456,20 +457,31 @@ impl Render for Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.close(i, window, cx))),
                 )
             }));
-        let header = h_flex()
-            .gap_2()
+        let connection = h_flex()
+            .gap_1()
             .px_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
+            .h(px(36.))
+            .text_sm()
             .child(
                 Button::new("back")
                     .ghost()
                     .small()
                     .icon(IconName::ArrowLeft)
-                    .label("Connections")
+                    .accessibility_label("Back to connections")
+                    .tooltip("Back to connections")
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
-            .child(div().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
+            .child(crate::theme::picker("theme-workspace"));
+        let sidebar = v_flex()
+            .size_full()
+            .bg(cx.theme().sidebar)
+            .child(connection)
+            .child(div().flex_1().min_h_0().child(self.render_side(cx)));
+        let header = h_flex()
+            .gap_2()
+            .px_3()
+            .h(px(36.))
             .children(self.databases.as_ref().map(|picker| {
                 div().w(px(180.)).child(
                     gpui_kit::component::select::Select::new(picker).small().accessibility_label("Database"),
@@ -489,7 +501,7 @@ impl Render for Workspace {
                         .child("Read-only"),
                 )
             })
-            .child(div().flex_1().min_w_0().overflow_x_hidden().child(tab_bar))
+            .child(div().flex_1().min_w_0().overflow_x_hidden().self_end().child(tab_bar))
             .child(
                 Button::new("new-tab")
                     .ghost()
@@ -497,8 +509,7 @@ impl Render for Workspace {
                     .icon(IconName::Plus)
                     .accessibility_label("New tab")
                     .on_click(cx.listener(|this, _, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx))),
-            )
-            .child(crate::theme::picker("theme-workspace"));
+            );
         let body = match self.tabs.get(self.active) {
             Some(tab) => tab.clone().into_any_element(),
             None => div()
@@ -525,7 +536,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .child(
                 h_resizable("workspace-layout")
-                    .child(resizable_panel().size(px(280.)).size_range(px(160.)..px(600.)).child(self.render_side(cx)))
+                    .child(resizable_panel().size(px(220.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
                     .child(main.into_any_element()),
             )
     }

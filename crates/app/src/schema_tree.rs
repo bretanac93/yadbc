@@ -162,8 +162,9 @@ impl Render for SchemaTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = h_flex()
             .gap_1()
-            .p_2()
-            .child(div().flex_1().child(Input::new(&self.filter).small().aria_label("Filter tables").cleanable(true)))
+            .px_2()
+            .h(px(30.))
+            .child(div().flex_1().child(Input::new(&self.filter).small().appearance(false).aria_label("Filter tables").cleanable(true)))
             .child(
                 Button::new("reload-schema")
                     .ghost()
@@ -243,6 +244,6 @@ impl Render for SchemaTree {
                 .into_any_element()
             }
         };
-        v_flex().size_full().text_sm().child(header).child(div().flex_1().min_h_0().child(body))
+        v_flex().size_full().text_sm().child(header).child(div().pt_1().flex_1().min_h_0().child(body))
     }
 }
