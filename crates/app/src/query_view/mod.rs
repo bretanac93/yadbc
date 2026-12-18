@@ -98,8 +98,8 @@ pub struct QueryView {
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Option<Result<yadbc_core::explain::Plan, String>>,
     _explaining: Option<Task<()>>,
-    /// Browsing: the Structure view is up instead of the rows.
-    showing_structure: bool,
+    /// Browsing: the rows (0), the table's structure (1) or its SQL (2).
+    table_view: usize,
     /// The browsed table's structure, once loaded.
     structure: Option<Result<yadbc_core::structure::Structure, String>>,
     _structure_task: Option<Task<()>>,
@@ -237,7 +237,7 @@ impl QueryView {
             confirmed: None,
             plan: None,
             _explaining: None,
-            showing_structure: false,
+            table_view: 0,
             structure: None,
             _structure_task: None,
             ddl: None,
@@ -376,7 +376,7 @@ impl QueryView {
         }
         self.browse = Some(Browse::new(schema, table));
         (self.structure, self._structure_task) = (None, None);
-        if self.showing_structure {
+        if self.table_view > 0 {
             self.load_structure(window, cx);
         }
         self.name = table.to_string().into();

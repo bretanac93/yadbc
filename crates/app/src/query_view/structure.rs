@@ -7,10 +7,11 @@ use yadbc_core::schema::Object;
 use super::*;
 
 impl QueryView {
-    /// Shows the browsed table's data or its structure, loading the structure once.
-    pub(super) fn show_structure(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.showing_structure = show;
-        if show && self.structure.is_none() && self._structure_task.is_none() {
+    /// Shows the browsed table's data (0), structure (1) or SQL (2), loading the
+    /// structure once.
+    pub(super) fn show_table_view(&mut self, view: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_view = view;
+        if view > 0 && self.structure.is_none() && self._structure_task.is_none() {
             self.load_structure(window, cx);
         }
         cx.notify();
@@ -60,6 +61,12 @@ impl QueryView {
             Some(Err(e)) => return div().p_3().text_color(theme.danger).child(e.clone()).into_any_element(),
             Some(Ok(s)) => s,
         };
+        if self.table_view == 2 {
+            return match &self.ddl {
+                Some(ddl) => Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full().into_any_element(),
+                None => div().into_any_element(),
+            };
+        }
         let mono = theme.mono_font_family.clone();
         let muted = theme.muted_foreground;
         let heading = |title: &str, count: usize| {
@@ -125,17 +132,6 @@ impl QueryView {
             .children(section("Constraints", &structure.constraints))
             .children(section("Indexes", &structure.indexes))
             .children(section("Triggers", &structure.triggers))
-            .child(heading("SQL", 0))
-            .children(self.ddl.as_ref().map(|ddl| {
-                div()
-                    .mx_2()
-                    // Its own height: the column would otherwise squeeze it to fit.
-                    .flex_shrink_0()
-                    .h(px(320.))
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full())
-            }))
             .into_any_element()
     }
 }

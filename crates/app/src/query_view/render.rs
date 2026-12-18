@@ -99,7 +99,7 @@ impl Render for QueryView {
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
-                                _ if self.browse.is_some() && self.showing_structure => self.render_structure(cx),
+                                _ if self.browse.is_some() && self.table_view > 0 => self.render_structure(cx),
                                 (Some(plan), _) => self.render_plan(plan, cx).into_any_element(),
                                 (None, _) if self._explaining.is_some() => div()
                                     .p_3()
@@ -219,10 +219,10 @@ impl QueryView {
         let view = TabBar::new("data-structure")
             .segmented()
             .small()
-            .selected_index(self.showing_structure as usize)
-            .on_click(cx.listener(|this, ix: &usize, window, cx| this.show_structure(*ix == 1, window, cx)))
-            .children([Tab::new().label("Data"), Tab::new().label("Structure")]);
-        if self.showing_structure {
+            .selected_index(self.table_view)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.show_table_view(*ix, window, cx)))
+            .children([Tab::new().label("Data"), Tab::new().label("Structure"), Tab::new().label("SQL")]);
+        if self.table_view > 0 {
             return Some(
                 h_flex()
                     .gap_2()
