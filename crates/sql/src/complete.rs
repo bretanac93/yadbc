@@ -298,7 +298,8 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
                 add(&table.name, (if in_schema { 0 } else { table_rank }, 0), Kind::Table, &schema.name);
             }
             let is_table = qualified_table(&schema.name, &table.name);
-            if qualifier.is_none() || is_table {
+            // Where a table goes, only tables: columns there are noise.
+            if (qualifier.is_none() && ctx != Ctx::Table) || is_table {
                 let rank = if is_table { 0 } else if mentions(&schema.name, &table.name) { mentioned_col_rank } else { other_col_rank };
                 for col in &table.columns {
                     add(&col.name, (rank, 0), Kind::Column, &col.data_type);
@@ -306,7 +307,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
             }
         }
     }
-    if qualifier.is_none() {
+    if qualifier.is_none() && ctx != Ctx::Table {
         // Match the case the user is typing in.
         let upper = before[prefix_start..].starts_with(|c: char| c.is_ascii_uppercase());
         for kw in KEYWORDS {
@@ -408,7 +409,10 @@ mod tests {
         assert!(labels("select e| from orders", &schemas).contains(&"email".to_string()));
         // CTEs are tables here.
         assert_eq!(labels("with recent as (select 1) select * from rec|", &schemas)[0], "recent");
-    assert_eq!(labels("select * from orders o, users u where u.|  ", &schemas), ["id", "email"]);
+        assert_eq!(labels("select * from orders o, users u where u.|  ", &schemas), ["id", "email"]);
+        // After from/join: tables only, though a column or keyword starts the same.
+        assert_eq!(labels("select * from u|", &schemas), ["users"]);
+        assert_eq!(labels("select * from orders join t|", &schemas), Vec::<String>::new());
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas).items.is_empty());
     }
