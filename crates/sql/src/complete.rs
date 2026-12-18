@@ -384,7 +384,7 @@ mod tests {
 
     fn table(name: &str, columns: &[&str]) -> Table {
         let columns = columns.iter().map(|c| Column { name: c.to_string(), data_type: "int4".into(), nullable: true, primary_key: false }).collect();
-        Table { name: name.into(), kind: TableKind::Table, columns }
+        Table { name: name.into(), kind: TableKind::Table, columns, indexes: vec![], foreign_keys: vec![], triggers: vec![] }
     }
 
     fn labels(sql: &str, schemas: &[Schema]) -> Vec<String> {
@@ -396,8 +396,8 @@ mod tests {
     #[test]
     fn suggestions() {
         let schemas = vec![
-            Schema { name: "public".into(), tables: vec![table("users", &["id", "email"]), table("orders", &["id", "total", "user_id"])] },
-            Schema { name: "audit".into(), tables: vec![table("users", &["changed_at"])] },
+            Schema { name: "public".into(), tables: vec![table("users", &["id", "email"]), table("orders", &["id", "total", "user_id"])], functions: vec![] },
+            Schema { name: "audit".into(), tables: vec![table("users", &["changed_at"])], functions: vec![] },
         ];
         // An alias resolves to its table, schema included.
         assert_eq!(labels("select o.| from orders o", &schemas), ["id", "total", "user_id"]);

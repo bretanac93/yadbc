@@ -34,6 +34,10 @@ impl AssetSource for Assets {
             "icons/server.svg" => Some(include_bytes!("../assets/icons/server.svg")),
             "icons/key-round.svg" => Some(include_bytes!("../assets/icons/key-round.svg")),
             "icons/dot.svg" => Some(include_bytes!("../assets/icons/dot.svg")),
+            "icons/list.svg" => Some(include_bytes!("../assets/icons/list.svg")),
+            "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
+            "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
+            "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
             _ => None,
         };
         match ours {

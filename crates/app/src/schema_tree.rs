@@ -1,4 +1,5 @@
-//! Sidebar: the database's schemas, tables and columns, with a filter.
+//! Sidebar: the database's schemas, tables and columns, with a filter. Indexes,
+//! foreign keys, triggers and functions show in groups of their own, when there are any.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -10,7 +11,9 @@ use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use yadbc_core::connections::Session;
-use yadbc_core::schema::{Schema, TableKind};
+use yadbc_core::schema::{Object, Schema, TableKind};
+
+use crate::history_panel::OpenSql;
 
 /// A table was double-clicked: show its rows.
 pub struct OpenTable {
@@ -23,6 +26,33 @@ enum Node {
     Schema,
     Table { schema: String, table: String, kind: TableKind },
     Column { data_type: SharedString, primary_key: bool },
+    /// "Indexes", "Foreign keys", "Triggers" or "Functions".
+    Group,
+    Object { icon: &'static str, detail: SharedString, definition: String },
+}
+
+/// A group of `objects` under `parent`, or nothing when there are none.
+fn group(
+    parent: &str,
+    label: &str,
+    icon: &'static str,
+    objects: &[Object],
+    nodes: &mut HashMap<SharedString, Node>,
+) -> Option<TreeItem> {
+    if objects.is_empty() {
+        return None;
+    }
+    let id = SharedString::from(format!("{parent}\u{1f}#{label}"));
+    let children: Vec<TreeItem> = objects
+        .iter()
+        .map(|o| {
+            let child = SharedString::from(format!("{id}\u{1f}{}", o.name));
+            nodes.insert(child.clone(), Node::Object { icon, detail: o.detail.clone().into(), definition: o.definition.clone() });
+            TreeItem::new(child, o.name.clone())
+        })
+        .collect();
+    nodes.insert(id.clone(), Node::Group);
+    Some(TreeItem::new(id, label.to_string()).children(children))
 }
 
 pub struct SchemaTree {
@@ -37,6 +67,7 @@ pub struct SchemaTree {
 }
 
 impl EventEmitter<OpenTable> for SchemaTree {}
+impl EventEmitter<OpenSql> for SchemaTree {}
 
 impl SchemaTree {
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -98,11 +129,19 @@ impl SchemaTree {
                         );
                         TreeItem::new(col_id, c.name.clone())
                     });
-                    let item = TreeItem::new(id.clone(), t.name.clone()).children(columns.collect::<Vec<_>>());
+                    let mut children: Vec<TreeItem> = columns.collect();
+                    children.extend(group(&id, "Indexes", "list", &t.indexes, &mut nodes));
+                    children.extend(group(&id, "Foreign keys", "link", &t.foreign_keys, &mut nodes));
+                    children.extend(group(&id, "Triggers", "zap", &t.triggers, &mut nodes));
+                    let item = TreeItem::new(id.clone(), t.name.clone()).children(children);
                     nodes.insert(id, Node::Table { schema: schema.name.clone(), table: t.name.clone(), kind: t.kind });
                     item
                 })
                 .collect();
+            let functions: Vec<Object> =
+                schema.functions.iter().filter(|f| needle.is_empty() || f.name.to_lowercase().contains(&needle)).cloned().collect();
+            let mut tables = tables;
+            tables.extend(group(&format!("s\u{1f}{}", schema.name), "Functions", "square-function", &functions, &mut nodes));
             if flat {
                 top = tables;
             } else if !tables.is_empty() {
@@ -150,8 +189,9 @@ impl Render for SchemaTree {
                     let node = nodes.get(&item.id);
                     // Lucide icons bundled with gpui-kit's assets, by file name.
                     let icon = match node {
-                        Some(Node::Schema) if entry.is_expanded() => "folder-open",
-                        Some(Node::Schema) => "folder",
+                        Some(Node::Schema | Node::Group) if entry.is_expanded() => "folder-open",
+                        Some(Node::Schema | Node::Group) => "folder",
+                        Some(Node::Object { icon, .. }) => icon,
                         Some(Node::Table { kind: TableKind::View, .. }) => "eye",
                         Some(Node::Table { kind: TableKind::MaterializedView, .. }) => "layers",
                         Some(Node::Table { kind: TableKind::ForeignTable, .. }) => "server",
@@ -162,10 +202,15 @@ impl Render for SchemaTree {
                     let icon = Icon::empty().path(format!("icons/{icon}.svg"));
                     let data_type = match node {
                         Some(Node::Column { data_type, .. }) => Some(data_type.clone()),
+                        Some(Node::Object { detail, .. }) if !detail.is_empty() => Some(detail.clone()),
                         _ => None,
                     };
                     let open = match node {
                         Some(Node::Table { schema, table, .. }) => Some((schema.clone(), table.clone())),
+                        _ => None,
+                    };
+                    let definition = match node {
+                        Some(Node::Object { definition, .. }) => Some(definition.clone()),
                         _ => None,
                     };
                     let view = view.clone();
@@ -178,13 +223,20 @@ impl Render for SchemaTree {
                                 .gap_1p5()
                                 .overflow_hidden()
                                 .child(icon.small().text_color(cx.theme().muted_foreground))
-                                .child(div().truncate().child(item.label.clone()))
-                                .children(data_type.map(|t| div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child(t))),
+                                // The name wins the room; a long description is cut first.
+                                .child(div().flex_shrink_0().max_w(relative(0.8)).truncate().child(item.label.clone()))
+                                .children(data_type.map(|t| div().min_w_0().truncate().text_xs().text_color(cx.theme().muted_foreground).child(t))),
                         )
                         .on_click(move |event, _, cx| {
-                            if let (Some((schema, table)), 2) = (&open, event.click_count()) {
+                            if event.click_count() != 2 {
+                                return;
+                            }
+                            if let Some((schema, table)) = &open {
                                 let (schema, table) = (schema.clone(), table.clone());
                                 let _ = view.update(cx, |_, cx| cx.emit(OpenTable { schema, table }));
+                            } else if let Some(sql) = &definition {
+                                let sql = sql.clone();
+                                let _ = view.update(cx, |_, cx| cx.emit(OpenSql(sql)));
                             }
                         })
                 })

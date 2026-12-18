@@ -94,7 +94,11 @@ impl Workspace {
             }
         });
         let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
-        let mut subscriptions = vec![open_table];
+        // An index, trigger or function's definition, to read or change.
+        let open_definition = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenSql, window, cx| {
+            this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
+        });
+        let mut subscriptions = vec![open_table, open_definition];
         if let Some(history) = &history {
             subscriptions.push(cx.subscribe_in(history, window, |this, _, ev: &OpenSql, window, cx| {
                 this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
