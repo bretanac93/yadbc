@@ -585,6 +585,58 @@ impl QueryView {
         }));
     }
 
+    /// Adds the rows of a CSV file the user picks to the browsed table, all or
+    /// none, matching the header's names to its columns.
+    fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browse) = &self.browse else { return };
+        let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths[0].clone(),
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(Err(format!("Couldn't open the file dialog: {e}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+                _ => return, // canceled
+            };
+            let statements = cx
+                .background_executor()
+                .spawn({
+                    let (path, session, table) = (path.clone(), session.clone(), table.clone());
+                    async move {
+                        let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+                        let rows = yadbc_core::csv::read(&text)?;
+                        Ok::<_, String>((rows.len().saturating_sub(1), yadbc_core::csv::inserts(&session, &schema, &table, &rows)?))
+                    }
+                })
+                .await;
+            let result = match statements {
+                Ok((rows, statements)) => session.apply(statements).await.map(|()| rows),
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Reload first: running clears the notice.
+                if result.is_ok() {
+                    this.run(Run::Browse, window, cx);
+                }
+                this.notice = Some(match result {
+                    Ok(rows) => Ok(format!("Imported {} rows into {table} from {}.", fmt_count(rows), path.display())),
+                    Err(e) => Err(format!("Nothing imported: {e}")),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }

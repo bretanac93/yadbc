@@ -17,7 +17,7 @@ pub enum Change {
 
 /// Values go in as quoted text: both databases convert a quoted literal to the
 /// column's type (Postgres treats it as `unknown`, SQLite applies affinity).
-fn literal(v: &Value) -> String {
+pub(crate) fn literal(v: &Value) -> String {
     match v {
         None => "NULL".into(),
         Some(s) => format!("'{}'", s.replace('\'', "''")),

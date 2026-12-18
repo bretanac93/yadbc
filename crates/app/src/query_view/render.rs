@@ -259,6 +259,16 @@ impl QueryView {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(view)
+                .when(finished && !self.session.is_read_only(), |bar| {
+                    bar.child(
+                        Button::new("import-csv")
+                            .small()
+                            .ghost()
+                            .label("Import CSV")
+                            .tooltip("Add the rows of a CSV file; its header names the columns")
+                            .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
+                    )
+                })
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .map(|bar| match &self.pk {
                     None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
