@@ -188,6 +188,128 @@ pub fn relations(sql: &str) -> Vec<Relation> {
     out
 }
 
+/// An unqualified table is the one `search_path` finds: schemas come in its order.
+fn with_schemas(relations: Vec<Relation>, schemas: &[Schema]) -> Vec<Relation> {
+    relations
+        .into_iter()
+        .map(|mut r| {
+            if r.schema.is_none() && !r.cte && r.query.is_none() {
+                r.schema = schemas
+                    .iter()
+                    .find(|s| s.tables.iter().any(|t| t.name.to_lowercase() == r.name))
+                    .map(|s| s.name.to_lowercase());
+            }
+            r
+        })
+        .collect()
+}
+
+/// What the name at byte `offset` is, for a hover: the word's range and a short
+/// Markdown description of the table or column it names.
+pub fn describe(text: &str, offset: usize, schemas: &[Schema]) -> Option<(Range<usize>, String)> {
+    let offset = offset.min(text.len());
+    let word_start = text[..offset].rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+    let word_end = text[offset..].find(|c: char| !is_ident(c)).map_or(text.len(), |i| offset + i);
+    if word_start == word_end || text[word_start..].starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let word = sql_name(&text[word_start..word_end]);
+    let qualifier = text[..word_start].strip_suffix('.').map(|q| {
+        let start = q.rfind(|c: char| !is_ident(c) && c != '"').map_or(0, |i| i + 1);
+        sql_name(&q[start..])
+    });
+    let stmt = statement_at(text, offset)?;
+    let relations = with_schemas(relations(&text[stmt]), schemas);
+    let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
+    let outer: Vec<&Relation> = relations.iter().filter(|r| !r.cte).collect();
+    let schema_named = |name: &str| schemas.iter().find(|s| s.name.to_lowercase() == name);
+    fn table_in<'a>(schema: &'a Schema, name: &str) -> Option<(&'a Schema, &'a yadbc_core::schema::Table)> {
+        schema.tables.iter().find(|t| t.name.to_lowercase() == name).map(|t| (schema, t))
+    }
+    let found = |what: String| Some((word_start..word_end, what));
+
+    // A relation by its alias or name: a table, a CTE or a subquery.
+    let relation = |name: &str| outer.iter().find(|r| r.alias.as_deref() == Some(name)).or_else(|| outer.iter().find(|r| r.alias.is_none() && r.name == name)).copied();
+    let source = |r: &Relation| r.query.clone().or_else(|| ctes.iter().find(|c| c.name == r.name)?.query.clone());
+    let column_of = |r: &Relation, name: &str| -> Option<String> {
+        if let Some(t) = table_of(r, schemas) {
+            let schema = schemas.iter().find(|s| s.tables.iter().any(|x| std::ptr::eq(x, t)))?;
+            return t.columns.iter().find(|c| c.name.to_lowercase() == name).map(|c| describe_column(schema, t, c));
+        }
+        let (col, detail) = output_columns(&source(r)?, schemas, &ctes, 0).into_iter().find(|(c, _)| c.to_lowercase() == name)?;
+        Some(format!("**{col}** {detail}\n\nfrom `{}`", r.name))
+    };
+
+    match &qualifier {
+        Some(q) => {
+            if let Some(r) = relation(q) {
+                return found(column_of(r, &word)?);
+            }
+            // `schema.table`, or `table.column` for a table the statement doesn't alias.
+            if let Some((schema, t)) = schema_named(q).and_then(|s| table_in(s, &word)) {
+                return found(describe_table(schema, t));
+            }
+            let (schema, t) = schemas.iter().find_map(|s| table_in(s, q))?;
+            found(describe_column(schema, t, t.columns.iter().find(|c| c.name.to_lowercase() == word)?))
+        }
+        None => {
+            if let Some(r) = outer.iter().find(|r| r.name == word || r.alias.as_deref() == Some(&word)) {
+                if let Some(t) = table_of(r, schemas) {
+                    let schema = schemas.iter().find(|s| s.tables.iter().any(|x| std::ptr::eq(x, t)))?;
+                    return found(describe_table(schema, t));
+                }
+                if source(r).is_some() {
+                    let cols = output_columns(&source(r)?, schemas, &ctes, 0);
+                    let list: Vec<String> = cols.iter().map(|(c, d)| format!("- {c} {d}")).collect();
+                    return found(format!("**{}** (subquery or CTE)\n\n{}", r.name, list.join("\n")));
+                }
+            }
+            // A column of one of the statement's tables, the first that has it.
+            if let Some(what) = outer.iter().find_map(|r| column_of(r, &word)) {
+                return found(what);
+            }
+            let (schema, t) = schemas.iter().find_map(|s| table_in(s, &word))?;
+            found(describe_table(schema, t))
+        }
+    }
+}
+
+fn describe_table(schema: &Schema, t: &yadbc_core::schema::Table) -> String {
+    use yadbc_core::schema::TableKind;
+    let kind = match t.kind {
+        TableKind::Table => "table",
+        TableKind::View => "view",
+        TableKind::MaterializedView => "materialized view",
+        TableKind::ForeignTable => "foreign table",
+    };
+    // ponytail: the first columns only; the Structure view has the rest.
+    let mut out = format!("**{}.{}** {kind}\n", schema.name, t.name);
+    for c in t.columns.iter().take(20) {
+        out += &format!("\n- {} {}", c.name, column_detail(c));
+    }
+    if t.columns.len() > 20 {
+        out += &format!("\n- … {} more", t.columns.len() - 20);
+    }
+    for fk in &t.foreign_keys {
+        out += &format!("\n\nforeign key {}", fk.detail);
+    }
+    out
+}
+
+fn describe_column(schema: &Schema, t: &yadbc_core::schema::Table, c: &yadbc_core::schema::Column) -> String {
+    let null = if c.primary_key { "primary key" } else if c.nullable { "null" } else { "not null" };
+    let mut out = format!("**{}** {} · {null}\n\nin `{}.{}`", c.name, c.data_type, schema.name, t.name);
+    // Foreign keys over this column, as "(user_id) → users(id)".
+    let name = c.name.to_lowercase();
+    for fk in t.foreign_keys.iter().filter(|fk| {
+        let cols = fk.detail.split(')').next().unwrap_or("").trim_start_matches('(');
+        cols.split(',').any(|x| x.trim().trim_matches('"').to_lowercase() == name)
+    }) {
+        out += &format!("\n\nreferences {}", fk.detail.split('→').nth(1).unwrap_or(&fk.detail).trim());
+    }
+    out
+}
+
 /// The tables of `schemas` a relation names: `search_path` order when unqualified.
 fn table_of<'a>(r: &Relation, schemas: &'a [Schema]) -> Option<&'a yadbc_core::schema::Table> {
     if r.query.is_some() || r.cte {
@@ -332,19 +454,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
         true => relations(&format!("{}x{}", &text[r.start..at], &text[at..r.end.max(at)])),
         false => relations(&text[r]),
     });
-    // An unqualified table is the one `search_path` finds: schemas come in its order.
-    let relations: Vec<Relation> = found_relations
-        .into_iter()
-        .map(|mut r| {
-            if r.schema.is_none() && !r.cte {
-                r.schema = schemas
-                    .iter()
-                    .find(|s| s.tables.iter().any(|t| t.name.to_lowercase() == r.name))
-                    .map(|s| s.name.to_lowercase());
-            }
-            r
-        })
-        .collect();
+    let relations = with_schemas(found_relations, schemas);
     let mentions = |schema: &str, table: &str| {
         relations.iter().any(|r| !r.cte && r.name == table.to_lowercase() && r.schema.as_ref().is_none_or(|s| *s == schema.to_lowercase()))
     };
@@ -538,6 +648,20 @@ mod tests {
             complete(&sql.replace('|', ""), at, true, &schemas).items.into_iter().find(|s| s.label == label).map(|s| s.detail)
         };
         assert_eq!(detail("select s.| from (select o.total as t from orders o) s", "t").as_deref(), Some("int4"));
+        // Hovers: tables, columns through aliases, CTE columns.
+        let hover = |sql: &str| {
+            let at = sql.find('|').unwrap();
+            describe(&sql.replace('|', ""), at, &schemas).map(|(r, s)| (sql.replace('|', "")[r].to_string(), s))
+        };
+        let (word, text) = hover("select o.to|tal from orders o").unwrap();
+        assert_eq!(word, "total");
+        assert_eq!(text, "**total** int4 · null\n\nin `public.orders`");
+        assert!(hover("select * from aud|it.users").is_none(), "schemas have no hover");
+        assert!(hover("select * from audit.us|ers").unwrap().1.starts_with("**audit.users** table"));
+        assert!(hover("select * from us|ers u").unwrap().1.starts_with("**public.users** table\n\n- id int4"));
+        assert!(hover("select em|ail from users").unwrap().1.contains("in `public.users`"));
+        assert!(hover(&format!("{cte}select r.amo|unt from recent r")).unwrap().1.starts_with("**amount** int4\n\nfrom `recent`"));
+        assert!(hover("select 1|0").is_none());
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas).items.is_empty());
     }

@@ -155,7 +155,9 @@ impl QueryView {
                 .line_number(true)
                 .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
                 ;
-            state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions { sidebar: sidebar.downgrade() }));
+            let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade() });
+            state.lsp_mut().completion_provider = Some(sql.clone());
+            state.lsp_mut().hover_provider = Some(sql);
             state
         });
         let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
