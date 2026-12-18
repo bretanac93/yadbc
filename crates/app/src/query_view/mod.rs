@@ -115,6 +115,9 @@ pub struct QueryView {
     /// What `vim_block` shows now. Setting it notifies the editor, which calls us
     /// again, so only set it when it changes.
     vim_block_at: Option<std::ops::Range<usize>>,
+    /// Normal mode with no character under the cursor (empty text or line, or the end):
+    /// the block is painted over the editor instead, see `render`.
+    vim_bare: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -252,6 +255,7 @@ impl QueryView {
             vim_block,
             vim_block_text,
             vim_block_at: None,
+            vim_bare: false,
             _subscriptions: vec![
                 follow_cursor,
                 cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
@@ -782,13 +786,19 @@ impl QueryView {
     fn update_vim_block(&mut self, cx: &mut Context<Self>) {
         use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle, TextDecoration};
         let mut at_range = None;
-        if crate::vim::enabled(cx) && self.vim.mode == crate::vim::Mode::Normal {
+        let normal = crate::vim::enabled(cx) && self.vim.mode == crate::vim::Mode::Normal;
+        if normal {
             let editor = self.editor.read(cx);
             let (text, at) = (editor.text(), editor.cursor());
-            // Nothing to cover on an empty line or at the end: the thin caret shows there.
+            // Nothing to cover on an empty line or at the end: `vim_bare` paints the block there.
             if let Some(c) = (at < text.len()).then(|| text.char(at)).filter(|c| *c != '\n') {
                 at_range = Some(at..at + c.len_utf8());
             }
+        }
+        let bare = normal && at_range.is_none();
+        if bare != self.vim_bare {
+            self.vim_bare = bare;
+            cx.notify();
         }
         if at_range == self.vim_block_at {
             return;

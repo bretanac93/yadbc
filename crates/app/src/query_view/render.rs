@@ -2,6 +2,32 @@
 
 use super::*;
 
+impl QueryView {
+    /// Vim's block cursor where there's no character to cover: one character
+    /// wide at the editor's caret, painted after the editor so the caret (in the
+    /// same color) disappears under it.
+    fn vim_bare_block(&self, cx: &App) -> impl IntoElement {
+        let editor = self.editor.clone();
+        let (color, family, size) = (cx.theme().caret, cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, cx| {
+                let Some(geometry) = editor.read(cx).prepaint_caret_geometry() else { return };
+                let font_id = window.text_system().resolve_font(&font(family));
+                let width = window.text_system().em_advance(font_id, size).unwrap_or(size * 0.6);
+                let caret = geometry.cursor_bounds();
+                let origin = point(caret.origin.x, caret.origin.y + geometry.scroll_offset().y);
+                let block = Bounds::new(origin, gpui_kit::size(width, geometry.line_height()));
+                // Not when the caret is scrolled out of the editor.
+                if geometry.input_bounds().contains(&block.origin) {
+                    window.paint_quad(fill(block, color));
+                }
+            },
+        )
+        .absolute()
+    }
+}
+
 impl Render for QueryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
@@ -69,7 +95,8 @@ impl Render for QueryView {
                         resizable_panel()
                             .size(px(200.))
                             .size_range(px(60.)..px(2000.))
-                            .child(Editor::new(&self.editor).aria_label("SQL").size_full()),
+                            .child(Editor::new(&self.editor).aria_label("SQL").size_full())
+                            .when(self.vim_bare, |panel| panel.child(self.vim_bare_block(cx))),
                     )
                     .child(
                         v_flex()
