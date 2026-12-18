@@ -72,3 +72,7 @@ The rule throughout: logic that can be plain data in, data out (query runs, vim 
 - `YADBC_TEST_PG_CA=path/to/that/cert.pem`: tests trusting that certificate.
 
 The app has a `driver` feature (debug builds) that lets a script click through the real window; see gpui-kit's driver docs.
+
+## Benchmark
+
+`cargo run --release -p yadbc-core --example bench [rows]` streams a result with mixed column types (1,000,000 rows by default) from SQLite and, with `YADBC_TEST_PG` set, from Postgres, through the same path the app reads results. It prints the time to the first rows, total time, rows a second, and memory. On a laptop in December 2026, 1M rows of 7 columns took 0.6 s from SQLite and 1.0 s from Postgres, of which Postgres itself spent 0.65 s making the rows, and used about 115 MB.
