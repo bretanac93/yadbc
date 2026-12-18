@@ -12,9 +12,18 @@ pub struct Connection {
     /// Stable key for the keyring entry; never shown.
     pub id: String,
     pub name: String,
+    /// Tells this connection apart, such as red for production: one of [`COLORS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Refuse writes: every transaction is read-only, and tables can't be edited.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     #[serde(flatten)]
     pub kind: Kind,
 }
+
+/// The colours a connection can be tagged with.
+pub const COLORS: [&str; 6] = ["red", "yellow", "green", "cyan", "blue", "magenta"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "driver", rename_all = "lowercase")]
@@ -78,7 +87,7 @@ impl Connection {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        Self { id: format!("{nanos:x}"), name, kind }
+        Self { id: format!("{nanos:x}"), name, color: None, read_only: false, kind }
     }
 }
 

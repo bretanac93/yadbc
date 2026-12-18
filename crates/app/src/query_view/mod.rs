@@ -32,7 +32,9 @@ mod editing;
 mod execution;
 mod grid;
 mod params;
+mod plan;
 mod render;
+mod structure;
 
 use execution::{Execution, Step};
 use grid::Grid;
@@ -43,7 +45,7 @@ pub use params::ParamStore;
 /// holding the rest, because nothing reads the stream until then.
 const ROW_CAP: usize = 50_000;
 
-actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql]);
+actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql]);
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
@@ -52,7 +54,12 @@ pub enum TabEvent {
     Recorded,
     /// The tab's script was written to disk.
     Saved,
+    /// Open this SQL in a new tab.
+    OpenSql(String),
 }
+
+/// How long typing pauses before the statement under the cursor is checked.
+const CHECK_AFTER: Duration = Duration::from_millis(400);
 
 /// How long typing pauses before the script is written.
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
@@ -86,6 +93,25 @@ pub struct QueryView {
     sql_start: usize,
     /// Run again once the paused query has stopped.
     run_after: Option<Run>,
+    /// Waiting for "Run anyway": the run, its SQL, and the starts of the
+    /// statements that would change every row of a table.
+    confirm: Option<(Run, String, Vec<String>)>,
+    /// SQL the user chose to run anyway; it runs without asking again.
+    confirmed: Option<String>,
+    /// The last Explain's plan, shown instead of the results until something runs.
+    plan: Option<Result<yadbc_core::explain::Plan, String>>,
+    _explaining: Option<Task<()>>,
+    /// Checks statements as they're typed, on a connection of its own: a failed
+    /// check would abort a transaction the user has open on theirs.
+    checker: Option<Session>,
+    _check: Option<Task<()>>,
+    /// Browsing: the rows (0), the table's structure (1) or its SQL (2).
+    table_view: usize,
+    /// The browsed table's structure, once loaded.
+    structure: Option<Result<yadbc_core::structure::Structure, String>>,
+    _structure_task: Option<Task<()>>,
+    /// The structure's SQL, read-only.
+    ddl: Option<Entity<EditorState>>,
     /// Browsing a table page by page, rather than running the editor's SQL.
     browse: Option<Browse>,
     filter: Entity<InputState>,
@@ -129,7 +155,9 @@ impl QueryView {
                 .line_number(true)
                 .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
                 ;
-            state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletions { sidebar: sidebar.downgrade() }));
+            let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade() });
+            state.lsp_mut().completion_provider = Some(sql.clone());
+            state.lsp_mut().hover_provider = Some(sql);
             state
         });
         let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
@@ -138,6 +166,7 @@ impl QueryView {
             InputEvent::Change => {
                 this.clear_error_mark(cx);
                 this.autosave(cx);
+                this.schedule_check(cx);
             }
             _ => {}
         });
@@ -184,6 +213,18 @@ impl QueryView {
                     cx.notify();
                 });
             }
+            // A browsed table remembers the columns the user resized.
+            TableEvent::ColumnWidthsChanged(widths) => {
+                let grid = table.read(cx).delegate();
+                let changed: Vec<(String, f32)> = widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, w)| grid.widths.get(*i) != Some(w))
+                    .filter_map(|(i, w)| Some((grid.rs.columns.get(i)?.clone(), f32::from(*w))))
+                    .collect();
+                table.update(cx, |t, _| t.delegate_mut().widths = widths.clone());
+                this.save_layout(|l| l.widths.extend(changed));
+            }
             TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => table.update(cx, |t, cx| {
                 let grid = t.delegate_mut();
                 (grid.anchor, grid.range) = (None, None);
@@ -214,6 +255,16 @@ impl QueryView {
             error_at: None,
             sql_start: 0,
             run_after: None,
+            confirm: None,
+            confirmed: None,
+            plan: None,
+            _explaining: None,
+            table_view: 0,
+            checker: None,
+            _check: None,
+            structure: None,
+            _structure_task: None,
+            ddl: None,
             browse: None,
             filter,
             pk: None,
@@ -348,6 +399,14 @@ impl QueryView {
             return;
         }
         self.browse = Some(Browse::new(schema, table));
+        let sort = self.saved_layout().sort;
+        if let Some(browse) = &mut self.browse {
+            browse.order = sort;
+        }
+        (self.structure, self._structure_task) = (None, None);
+        if self.table_view > 0 {
+            self.load_structure(window, cx);
+        }
         self.name = table.to_string().into();
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         self.run(Run::Browse, window, cx);
@@ -367,6 +426,48 @@ impl QueryView {
 
     fn running(&self) -> bool {
         self.exec.is_running()
+    }
+
+    /// The SQL to run from the editor, trimmed, and where it starts: the selection,
+    /// else with `current` the statement under the cursor, else everything.
+    fn editor_sql(&self, current: bool, cx: &App) -> Option<(String, usize)> {
+        let editor = self.editor.read(cx);
+        let text = editor.value();
+        let selection = editor.selected_range();
+        let range = if !selection.is_empty() {
+            selection
+        } else if current {
+            statement_at(&text, editor.cursor())?
+        } else {
+            0..text.len()
+        };
+        let sql = text[range.clone()].trim();
+        let start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
+        (!sql.is_empty()).then(|| (sql.to_string(), start))
+    }
+
+    /// Shows how the database runs the selection or the statement under the cursor.
+    fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running() || self.exec.is_paused() || self.unsaved(cx) {
+            return;
+        }
+        let Some((sql, _)) = self.editor_sql(true, cx) else { return };
+        self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
+        let Some(sql) = self.bind_parameters(sql, false, window, cx) else { return };
+        if yadbc_sql::statements(&sql).len() > 1 {
+            self.plan = Some(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
+            return cx.notify();
+        }
+        self.plan = None;
+        let session = self.session.clone();
+        self._explaining = Some(cx.spawn(async move |this, cx| {
+            let plan = yadbc_core::explain::explain(&session, &sql).await;
+            let _ = this.update(cx, |this, cx| {
+                this.plan = Some(plan);
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
@@ -395,26 +496,22 @@ impl QueryView {
             }
             (Run::Browse, None) => return,
             (Run::Editor { current }, _) => {
-                let editor = self.editor.read(cx);
-                let text = editor.value();
-                let selection = editor.selected_range();
-                let range = if !selection.is_empty() {
-                    Some(selection)
-                } else if current {
-                    statement_at(&text, editor.cursor())
-                } else {
-                    Some(0..text.len())
-                };
-                let range = range.unwrap_or_default();
-                let sql = text[range.clone()].trim().to_string();
-                if sql.is_empty() {
-                    return;
-                }
-                self.sql_start = range.start + (text[range.clone()].len() - text[range].trim_start().len());
+                let Some((sql, start)) = self.editor_sql(current, cx) else { return };
+                self.sql_start = start;
                 sql
             }
         };
+        // An update or delete with no `where` changes every row: ask first. A
+        // read-only connection would refuse it anyway.
+        let unfiltered = if browse.is_some() || self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(&sql) };
+        self.confirm = None;
+        if !unfiltered.is_empty() && self.confirmed.take().as_deref() != Some(sql.as_str()) {
+            self.confirm = Some((what, sql, unfiltered));
+            cx.notify();
+            return;
+        }
         self.last_run = what;
+        (self.plan, self._explaining) = (None, None);
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
             Some(sql) => sql,
@@ -429,7 +526,7 @@ impl QueryView {
         self.error_at = None;
         let sort = self.browse.as_ref().and_then(|b| b.order.clone());
         let sortable = self.browse.is_some();
-        self.pk = self.browse.as_ref().and_then(|b| self.primary_key(&b.schema, &b.table, cx));
+        self.pk = self.browse.as_ref().filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -516,6 +613,82 @@ impl QueryView {
         }));
     }
 
+    /// Adds the rows of a CSV file the user picks to the browsed table, all or
+    /// none, matching the header's names to its columns.
+    fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browse) = &self.browse else { return };
+        let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+            let path = match chosen.await {
+                Ok(Ok(Some(paths))) if !paths.is_empty() => paths[0].clone(),
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.notice = Some(Err(format!("Couldn't open the file dialog: {e}")));
+                        cx.notify();
+                    });
+                    return;
+                }
+                _ => return, // canceled
+            };
+            let statements = cx
+                .background_executor()
+                .spawn({
+                    let (path, session, table) = (path.clone(), session.clone(), table.clone());
+                    async move {
+                        let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+                        let rows = yadbc_core::csv::read(&text)?;
+                        Ok::<_, String>((rows.len().saturating_sub(1), yadbc_core::csv::inserts(&session, &schema, &table, &rows)?))
+                    }
+                })
+                .await;
+            let result = match statements {
+                Ok((rows, statements)) => session.apply(statements).await.map(|()| rows),
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Reload first: running clears the notice.
+                if result.is_ok() {
+                    this.run(Run::Browse, window, cx);
+                }
+                this.notice = Some(match result {
+                    Ok(rows) => Ok(format!("Imported {} rows into {table} from {}.", fmt_count(rows), path.display())),
+                    Err(e) => Err(format!("Nothing imported: {e}")),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Where a browsed table's layout is kept, and its key there; none for
+    /// connections that aren't saved.
+    fn layout_place(&self) -> Option<(PathBuf, String)> {
+        let browse = self.browse.as_ref()?;
+        let connection = &self.recorder.as_ref()?.connection;
+        let key = yadbc_core::layout::key(&browse.schema, &browse.table);
+        // One saved connection reaches every database on its server.
+        let key = self.session.database().map_or(key.clone(), |db| format!("{db}/{key}"));
+        Some((yadbc_core::layout::path(connection), key))
+    }
+
+    fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
+        self.layout_place()
+            .and_then(|(path, key)| yadbc_core::layout::load(&path).remove(&key))
+            .unwrap_or_default()
+    }
+
+    fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+        if let Some((path, key)) = self.layout_place() {
+            // ponytail: a failed write only loses the layout; not worth a notice.
+            let _ = yadbc_core::layout::update(&path, &key, change);
+        }
+    }
+
     fn load_more(&mut self, all: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }
@@ -528,6 +701,8 @@ impl QueryView {
             ColumnSort::Descending => Some((col, true)),
         };
         browse.page = 0;
+        let sort = browse.order.clone();
+        self.save_layout(|l| l.sort = sort);
         self.run(Run::Browse, window, cx);
     }
 
@@ -557,8 +732,52 @@ impl QueryView {
     }
 
     /// Underlines the word the error points at.
-    fn mark_error(&mut self, at: usize, cx: &mut Context<Self>) {
-        let message = self.exec.error().unwrap_or_default().to_string();
+    /// Once typing pauses, has the database check the statement under the
+    /// cursor and underlines what it finds wrong.
+    fn schedule_check(&mut self, cx: &mut Context<Self>) {
+        self._check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHECK_AFTER).await;
+            let Ok(Some((session, checker, sql, start))) = this.update(cx, |this, cx| {
+                if this.running() || this.exec.is_paused() {
+                    return None;
+                }
+                let (sql, start) = this.editor_sql(true, cx)?;
+                // `:name` parameters aren't SQL until bound.
+                if !parameters(&sql).is_empty() {
+                    return None;
+                }
+                Some((this.session.clone(), this.checker.clone(), sql, start))
+            }) else {
+                return;
+            };
+            let checker = match checker {
+                Some(c) => c,
+                None => match session.fork().await {
+                    Ok(c) => {
+                        let _ = this.update(cx, |this, _| this.checker = Some(c.clone()));
+                        c
+                    }
+                    Err(_) => return,
+                },
+            };
+            let Err((message, at)) = yadbc_core::check::check(&checker, &sql).await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let text = this.editor.read(cx).value();
+                // Typing went on: the result is about text that's gone.
+                if text.get(start..start + sql.len()) != Some(sql.as_str()) || this.running() {
+                    return;
+                }
+                // Probably made by an earlier statement that hasn't run yet.
+                let missing = ["does not exist", "no such table", "no such column"].iter().any(|m| message.contains(m));
+                if missing && text.to_lowercase().contains("create ") {
+                    return;
+                }
+                this.mark_error(start + at.unwrap_or(0), message, cx);
+            });
+        }));
+    }
+
+    fn mark_error(&mut self, at: usize, message: String, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| {
             let text = e.text().clone();
             let at = at.min(text.len());
@@ -591,6 +810,13 @@ impl QueryView {
         });
     }
 
+    /// "Run anyway" on the warning about a statement with no `where`.
+    fn run_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((what, sql, _)) = self.confirm.take() else { return };
+        self.confirmed = Some(sql);
+        self.run(what, window, cx);
+    }
+
     fn cancel(&mut self) {
         self.exec.cancel();
     }
@@ -600,16 +826,19 @@ impl QueryView {
             match self.exec.apply(ev) {
                 Step::Nothing => {}
                 Step::Follow(i) => self.show_result(i, cx),
-                Step::GridRows { chunk, first } => self.table.update(cx, |t, cx| {
+                Step::GridRows { chunk, first } => {
+                    let saved = if first { self.saved_layout().widths } else { Default::default() };
+                    self.table.update(cx, |t, cx| {
                     let grid = t.delegate_mut();
                     // Copies only if an export is still reading the rows.
                     Arc::make_mut(&mut grid.rs).append(chunk);
                     if first {
-                        grid.fit_widths();
+                        grid.fit_widths(&saved);
                         t.refresh(cx);
                     }
                     cx.notify();
-                }),
+                    })
+                }
                 Step::Ended { rows, error: None } => {
                     self.record(rows, None, cx);
                     if rows.is_some() && self.changes_schema {
@@ -617,11 +846,11 @@ impl QueryView {
                     }
                 }
                 Step::Ended { error: Some((message, at)), .. } => {
-                    self.record(None, Some(message), cx);
+                    self.record(None, Some(message.clone()), cx);
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
                     self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {
-                        self.mark_error(at, cx);
+                        self.mark_error(at, message, cx);
                     }
                 }
             }
@@ -645,6 +874,7 @@ impl QueryView {
 
     /// Puts result `i` of the run in the grid.
     fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
+        let saved = self.saved_layout().widths;
         let exec = &mut self.exec;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -653,7 +883,7 @@ impl QueryView {
                 Err(kept) => return grid.rs = kept,
             }
             (grid.anchor, grid.range) = (None, None);
-            grid.fit_widths();
+            grid.fit_widths(&saved);
             t.refresh(cx);
         });
         cx.notify();

@@ -1,7 +1,7 @@
 //! The connection form's values, apart from its widgets: filled from a saved
 //! connection, and checked and turned back into one.
 
-use yadbc_core::connections::{Connection, Kind, PgSettings, SslMode};
+use yadbc_core::connections::{COLORS, Connection, Kind, PgSettings, SslMode};
 use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
 
@@ -15,6 +15,8 @@ pub const DIRECT: &str = "Direct";
 pub const THROUGH_SSH: &str = "Through SSH";
 pub const PW_SAVED: &str = "Saved password";
 pub const PW_COMMAND: &str = "A command's output";
+/// The colour choices: "None", then core's [`COLORS`] capitalized.
+pub const COLOR_LABELS: [&str; 7] = ["None", "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"];
 
 /// What the form's fields hold: text as typed, choices by their label.
 /// Passwords aren't here; they live in the keyring.
@@ -39,6 +41,8 @@ pub struct ConnectionForm {
     pub ssh_port: String,
     pub ssh_user: String,
     pub ssh_key: String,
+    pub color: &'static str,
+    pub read_only: bool,
 }
 
 impl From<&Connection> for ConnectionForm {
@@ -75,6 +79,8 @@ impl From<&Connection> for ConnectionForm {
             ssh_port: ssh.port.to_string(),
             ssh_user: ssh.user,
             ssh_key: ssh.key,
+            color: COLOR_LABELS.into_iter().find(|l| conn.color.as_deref().is_some_and(|c| l.eq_ignore_ascii_case(c))).unwrap_or("None"),
+            read_only: conn.read_only,
         }
     }
 }
@@ -120,12 +126,12 @@ impl ConnectionForm {
     }
 
     /// The choices, in a fixed order the view pairs its selects with.
-    pub fn choices(&self) -> [&'static str; 5] {
-        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route]
+    pub fn choices(&self) -> [&'static str; 6] {
+        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route, self.color]
     }
 
-    pub fn choices_mut(&mut self) -> [&mut &'static str; 5] {
-        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route]
+    pub fn choices_mut(&mut self) -> [&mut &'static str; 6] {
+        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route, &mut self.color]
     }
 
     /// Checks the form and builds the connection: `id` when it updates a saved
@@ -200,6 +206,8 @@ impl ConnectionForm {
             },
         };
         let mut conn = Connection::new(name, kind);
+        conn.color = COLORS.into_iter().find(|c| c.eq_ignore_ascii_case(self.color)).map(String::from);
+        conn.read_only = self.read_only;
         if let Some(id) = id {
             conn.id = id.to_string();
         }
@@ -228,7 +236,9 @@ mod tests {
             client_cert: Some(ClientCert { cert: "/c.pem".into(), key: "/c.key".into() }),
             password_command: Some("pass db".into()),
         };
-        for conn in [Connection::new("prod".into(), Kind::Postgres(pg)), Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
+        let mut prod = Connection::new("prod".into(), Kind::Postgres(pg));
+        (prod.color, prod.read_only) = (Some("red".into()), true);
+        for conn in [prod, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
             let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();
             assert_eq!(format!("{back:?}"), format!("{conn:?}"));
         }

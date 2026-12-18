@@ -42,11 +42,15 @@ impl Grid {
             _ => None,
         }
     }
-    /// Estimate widths from the first rows instead of measuring every cell.
-    pub(super) fn fit_widths(&mut self) {
+    /// Estimate widths from the first rows instead of measuring every cell;
+    /// `saved` widths, by column name, win.
+    pub(super) fn fit_widths(&mut self, saved: &std::collections::BTreeMap<String, f32>) {
         let sample = self.rs.rows().min(200);
         self.widths = (0..self.rs.columns.len())
             .map(|c| {
+                if let Some(w) = saved.get(&self.rs.columns[c]) {
+                    return px(*w);
+                }
                 let longest = (0..sample)
                     .map(|r| self.rs.get(r, c).map_or(4, |s| s.chars().take(60).count()))
                     .chain([self.rs.columns[c].len() + 2])

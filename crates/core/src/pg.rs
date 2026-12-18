@@ -47,11 +47,26 @@ pub struct Pg {
     password_command: Option<String>,
 }
 
+const READ_ONLY: &str = "-c default_transaction_read_only=on";
+
 impl Pg {
+    /// Prepares `sql` without running it: the server parses it and checks names
+    /// and types. Err is the server's message and where in `sql` it points.
+    pub(crate) async fn check(&self, sql: String) -> Result<(), (String, Option<usize>)> {
+        let client = self.client.clone();
+        RT.spawn(async move {
+            // Dropping the statement closes it on the server.
+            client.prepare(&sql).await.map(drop).map_err(|e| (pg_position(&e, &sql), pg_err(e)))
+        })
+        .await
+        .map_err(|e| (e.to_string(), None))?
+        .map_err(|(at, message)| (message, at))
+    }
     /// Connects with saved settings: the password from the command, else
     /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
-    /// (`ssh_secret` is its key's passphrase or password). Awaitable from any executor.
-    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>) -> Result<Pg, String> {
+    /// (`ssh_secret` is its key's passphrase or password). With `read_only` the
+    /// server refuses writes. Awaitable from any executor.
+    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>, read_only: bool) -> Result<Pg, String> {
         let mut config = tokio_postgres::Config::new();
         config.host(&s.host).user(&s.user).ssl_mode(match s.ssl_mode {
             SslMode::Disable => tokio_postgres::config::SslMode::Disable,
@@ -60,6 +75,11 @@ impl Pg {
         });
         if !s.database.is_empty() {
             config.dbname(&s.database);
+        }
+        if read_only {
+            // Every transaction starts read-only. On the server, so it holds for
+            // scripts and for each new tab's connection (they reuse this config).
+            config.options(READ_ONLY);
         }
         let password = match &s.password_command {
             Some(command) => {
@@ -88,7 +108,16 @@ impl Pg {
             false => e,
         })?;
         Ok(pg.with_password_command(s.password_command.clone()))
-    
+    }
+
+    /// Whether the server refuses this connection's writes, see [`Pg::open`].
+    /// The database connected to; Postgres defaults it to the user's name.
+    pub fn database(&self) -> String {
+        self.config.get_dbname().or(self.config.get_user()).unwrap_or("postgres").to_string()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.config.get_options() == Some(READ_ONLY)
     }
 
     /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
@@ -111,16 +140,21 @@ impl Pg {
 
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Pg, String> {
-        let config = match &self.password_command {
-            None => self.config.clone(),
-            Some(command) => {
-                let command = command.clone();
-                let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
-                let mut config = (*self.config).clone();
-                config.password(password);
-                Arc::new(config)
-            }
-        };
+        self.reconnect_to(None).await
+    }
+
+    /// Another connection like this one, to `database` on the same server if given.
+    pub async fn reconnect_to(&self, database: Option<&str>) -> Result<Pg, String> {
+        let mut config = (*self.config).clone();
+        if let Some(command) = &self.password_command {
+            let command = command.clone();
+            let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
+            config.password(password);
+        }
+        if let Some(database) = database {
+            config.dbname(database);
+        }
+        let config = Arc::new(config);
         let mut pg = Self::connect_with(config, self.tls.clone()).await?;
         pg.tunnel = self.tunnel.clone();
         pg.password_command = self.password_command.clone();

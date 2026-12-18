@@ -4,8 +4,11 @@
 //!
 //! Covered: normal, insert, visual and visual line modes; counts; h j k l w b e
 //! 0 ^ $ gg G f t F T; d c y with motions, iw aw and quote/bracket text objects;
-//! dd cc yy x X D C s S Y p P J r o O i a I A u Ctrl+R.
-// ponytail: no `.` repeat, registers, marks, macros or : commands; add on request.
+//! dd cc yy x X D C s S Y p P J r o O i a I A u Ctrl+R; `.` repeats the last
+//! normal-mode change with what was typed after it; / ? n N search, ignoring case
+//! unless the pattern has a capital.
+// ponytail: no registers, marks, macros or : commands; `.` takes no count and
+// doesn't repeat visual-mode changes; add on request.
 
 mod app;
 mod editor;
@@ -59,6 +62,13 @@ pub struct Vim {
     /// Visual mode: where the selection started, and the end that moves.
     anchor: usize,
     head: usize,
+    /// For `.`: the last change's keys, and the text typed in the insert mode it began.
+    last_change: Vec<String>,
+    inserted: String,
+    /// Insert mode begun by a change: where typing started, and the text's length then.
+    typing_from: Option<(usize, usize)>,
+    /// The last search, and whether it went backwards (`?`).
+    search: Option<(String, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -89,18 +99,42 @@ impl Vim {
                     return Action::Pass;
                 }
                 self.mode = Mode::Normal;
+                // What was typed, assuming it was typed in one place.
+                // ponytail: moving the cursor while typing makes `.` replay the wrong text.
+                if let Some((start, before)) = self.typing_from.take() {
+                    let end = start + text.len().saturating_sub(before);
+                    self.inserted = text.get(start..end).filter(|_| end == cursor).unwrap_or_default().to_string();
+                }
                 Action::Move(if cursor > line_start(text, cursor) { prev(text, cursor) } else { cursor })
             }
             Mode::Normal => {
                 if key == "escape" && self.pending.is_empty() {
                     return Action::Pass;
                 }
+                if matches!(self.pending.first().map(String::as_str), Some("/" | "?")) {
+                    return self.typing_search(key, text, cursor);
+                }
                 if is_passed(key) {
                     self.pending.clear();
                     return Action::Pass;
                 }
+                if key == "." && self.pending.is_empty() {
+                    return self.repeat(text, cursor);
+                }
                 self.pending.push(key.to_string());
-                self.normal(text, cursor)
+                let keys = self.pending.clone();
+                let action = self.normal(text, cursor);
+                if self.pending.is_empty() && (matches!(action, Action::Edit { .. }) || self.mode == Mode::Insert) {
+                    self.last_change = keys;
+                    self.inserted.clear();
+                    if self.mode == Mode::Insert {
+                        self.typing_from = Some(match &action {
+                            Action::Edit { range, text: with, cursor } => (*cursor, text.len() - range.len() + with.len()),
+                            _ => (match action { Action::Move(at) => at, _ => cursor }, text.len()),
+                        });
+                    }
+                }
+                action
             }
             Mode::Visual | Mode::VisualLine => {
                 if is_passed(key) {
@@ -214,6 +248,8 @@ impl Vim {
                 _ => Action::Handled,
             },
             "u" => Action::Undo,
+            "/" | "?" => return Action::Handled, // keep pending: the pattern follows
+            "n" | "N" => self.find(rest[0] == "N", text, cursor),
             "ctrl-r" => Action::Redo,
             "v" | "V" => {
                 self.mode = if rest[0] == "v" { Mode::Visual } else { Mode::VisualLine };
@@ -227,6 +263,68 @@ impl Vim {
             },
         };
         done(self, action)
+    }
+
+    /// `.`: the last change again, with the text typed after it, back in normal mode.
+    fn repeat(&mut self, text: &str, cursor: usize) -> Action {
+        if self.last_change.is_empty() {
+            return Action::Handled;
+        }
+        self.pending = self.last_change.clone();
+        let action = self.normal(text, cursor);
+        if self.mode != Mode::Insert {
+            return action;
+        }
+        self.mode = Mode::Normal;
+        let (range, mut with, at) = match action {
+            Action::Edit { range, text, cursor } => (range, text, cursor),
+            Action::Move(at) => (at..at, String::new(), at),
+            other => return other,
+        };
+        with.insert_str(at - range.start, &self.inserted);
+        let end = at + self.inserted.len();
+        let mut out = text.to_string();
+        out.replace_range(range.clone(), &with);
+        let cursor = if end > line_start(&out, end) { prev(&out, end) } else { end };
+        Action::Edit { range, text: with, cursor }
+    }
+
+    /// A key while typing a `/` or `?` search: Enter searches, Escape gives up.
+    fn typing_search(&mut self, key: &str, text: &str, cursor: usize) -> Action {
+        match key {
+            "escape" => self.pending.clear(),
+            "backspace" => {
+                self.pending.pop();
+            }
+            "enter" => {
+                let backwards = self.pending[0] == "?";
+                let pattern = self.pending[1..].concat();
+                self.pending.clear();
+                if !pattern.is_empty() {
+                    self.search = Some((pattern, backwards));
+                }
+                return self.find(false, text, cursor);
+            }
+            k if k.chars().count() == 1 => self.pending.push(k.to_string()),
+            _ => {}
+        }
+        Action::Handled
+    }
+
+    /// The next match of the last search, wrapping around; `reverse` for `N`.
+    fn find(&self, reverse: bool, text: &str, cursor: usize) -> Action {
+        let Some((pattern, backwards)) = &self.search else { return Action::Handled };
+        // Smart case: a capital in the pattern makes it match case.
+        let fold = |s: &str| if pattern.chars().any(char::is_uppercase) { s.to_string() } else { s.to_lowercase() };
+        // ponytail: lowercasing can change byte lengths outside ASCII, shifting offsets.
+        let (hay, needle) = (fold(text), fold(pattern));
+        let starts: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).filter(|i| text.is_char_boundary(*i)).collect();
+        let hit = if *backwards != reverse {
+            starts.iter().rev().find(|&&i| i < cursor).or(starts.last())
+        } else {
+            starts.iter().find(|&&i| i > cursor).or(starts.first())
+        };
+        hit.map_or(Action::Handled, |&i| Action::Move(i))
     }
 
     fn visual(&mut self, text: &str) -> Action {
@@ -470,6 +568,30 @@ mod tests {
         assert_eq!(run("|ab cd", "v l y $ p"), "ab cda|b");
         assert_eq!(run("ab |cd", "v escape"), "ab |cd");
         // Shortcuts stay the app's.
+        assert_eq!(Vim::default().key("ctrl-enter", "ab", 0), Action::Pass);
+    }
+
+    #[test]
+    fn repeat() {
+        assert_eq!(run("|a b c", "x ."), "|b c");
+        assert_eq!(run("|a\nb\nc", "d d ."), "|c");
+        assert_eq!(run("|one two three", "c w 1 escape w ."), "1 |1 three");
+        assert_eq!(run("|a\nb", "A ; escape j ."), "a;\nb|;");
+        assert_eq!(run("|x", "o y escape ."), "x\ny\n|y");
+        assert_eq!(run("|x", "."), "|x");
+    }
+
+    #[test]
+    fn search() {
+        assert_eq!(run("|select a from t where a = 1", "/ a enter"), "select |a from t where a = 1");
+        assert_eq!(run("|select a from t where a = 1", "/ a enter n"), "select a from t where |a = 1");
+        // Wraps around; N goes the other way.
+        assert_eq!(run("|select a from t where a = 1", "/ a enter n n"), "select |a from t where a = 1");
+        assert_eq!(run("|select a from t where a = 1", "/ a enter N"), "select a from t where |a = 1");
+        assert_eq!(run("select a from |t", "? s e l enter"), "|select a from t");
+        assert_eq!(run("select a from |t", "? S e L enter"), "select a from |t");
+        assert_eq!(run("|ab ab", "/ x escape"), "|ab ab");
+        assert_eq!(run("|ab xb", "/ x y backspace enter"), "ab |xb");
         assert_eq!(Vim::default().key("ctrl-enter", "ab", 0), Action::Pass);
     }
 }

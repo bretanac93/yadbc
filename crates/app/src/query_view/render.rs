@@ -31,6 +31,15 @@ impl Render for QueryView {
             })
             .child(div().flex_1())
             .child(
+                Button::new("explain")
+                    .small()
+                    .ghost()
+                    .label("Explain")
+                    .tooltip("How the database runs the statement under the cursor (Ctrl+Shift+E)")
+                    .disabled(running)
+                    .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
+            )
+            .child(
                 Button::new("format")
                     .small()
                     .ghost()
@@ -58,6 +67,7 @@ impl Render for QueryView {
             .size_full()
             .text_sm()
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
+            .on_action(cx.listener(|this, _: &ExplainSql, window, cx| this.explain(window, cx)))
             // Esc cancels a running query; otherwise the editor gets it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {
@@ -84,12 +94,20 @@ impl Render for QueryView {
                     .child(
                         v_flex()
                             .size_full()
+                            .children(self.render_confirm(cx))
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
-                            .child(match self.exec.error() {
-                                Some(message) => self.render_error(message, cx).into_any_element(),
-                                None => div()
+                            .child(match (&self.plan, self.exec.error()) {
+                                _ if self.browse.is_some() && self.table_view > 0 => fill(self.render_structure(cx)),
+                                (Some(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
+                                (None, _) if self._explaining.is_some() => div()
+                                    .p_3()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Explaining…")
+                                    .into_any_element(),
+                                (None, Some(message)) => self.render_error(message, cx).into_any_element(),
+                                (None, None) => div()
                                     .flex_1()
                                     .min_h_0()
                                     .font_family(cx.theme().mono_font_family.clone())
@@ -162,8 +180,70 @@ impl QueryView {
         )
     }
 
+    /// Asks before running an update or delete that has no `where`.
+    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (_, _, statements) = self.confirm.as_ref()?;
+        let what = statements.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().warning.opacity(0.15))
+                .child(div().flex_1().min_w(px(200.)).child(format!("{what} has no `where`: it changes every row.")))
+                .child(
+                    Button::new("cancel-run")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("run-anyway")
+                        .small()
+                        .danger()
+                        .label("Run anyway")
+                        .on_click(cx.listener(|this, _, window, cx| this.run_anyway(window, cx))),
+                ),
+        )
+    }
+
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let browse = self.browse.as_ref()?;
+        let view = TabBar::new("data-structure")
+            .segmented()
+            .small()
+            .selected_index(self.table_view)
+            .on_click(cx.listener(|this, ix: &usize, window, cx| this.show_table_view(*ix, window, cx)))
+            .children([Tab::new().label("Data"), Tab::new().label("Structure"), Tab::new().label("SQL")]);
+        if self.table_view > 0 {
+            return Some(
+                h_flex()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(view)
+                    .child(div().flex_1())
+                    .child(self.structure_actions(cx))
+                    .child(
+                        Button::new("reload-structure")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Redo)
+                            .accessibility_label("Reload structure")
+                            .on_click(cx.listener(|this, _, window, cx| this.load_structure(window, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
         let rows = self.table.read(cx).delegate().rs.rows();
         let first = browse.page * Browse::PAGE_ROWS;
         let finished = self.exec.is_done();
@@ -178,11 +258,22 @@ impl QueryView {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
+                .child(view)
+                .when(finished && !self.session.is_read_only(), |bar| {
+                    bar.child(
+                        Button::new("import-csv")
+                            .small()
+                            .ghost()
+                            .label("Import CSV")
+                            .tooltip("Add the rows of a CSV file; its header names the columns")
+                            .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
+                    )
+                })
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .map(|bar| match &self.pk {
-                    None if finished => bar.child(
-                        div().text_color(cx.theme().muted_foreground).child("Read-only: no primary key"),
-                    ),
+                    None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
+                        if self.session.is_read_only() { "Read-only connection" } else { "Read-only: no primary key" },
+                    )),
                     None => bar,
                     Some(_) => {
                         let changes = self.table.read(cx).delegate().changes.count();
@@ -232,7 +323,8 @@ impl QueryView {
                                 .disabled(!finished || rows < Browse::PAGE_ROWS)
                                 .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
                         ),
-                ),
+                )
+                .into_any_element(),
         )
     }
 
@@ -263,4 +355,10 @@ impl QueryView {
                     )
             }))
     }
+}
+
+/// `content` in the space left, out of the layout's flow: content taller than
+/// the space scrolls inside it rather than growing the panel past the window.
+fn fill(content: AnyElement) -> AnyElement {
+    div().flex_1().min_h_0().relative().child(v_flex().absolute().inset_0().child(content)).into_any_element()
 }

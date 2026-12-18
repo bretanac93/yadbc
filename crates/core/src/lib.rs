@@ -2,15 +2,19 @@
 //! future MCP server can all share it.
 
 pub mod auth;
+pub mod check;
 pub mod connections;
 pub mod csv;
 pub mod edit;
+pub mod explain;
 pub mod history;
+pub mod layout;
 pub mod params;
 pub mod schema;
 pub mod scripts;
 pub mod session;
 pub mod settings;
+pub mod structure;
 pub mod ssh;
 
 mod pg;

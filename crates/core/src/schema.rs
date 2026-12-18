@@ -139,7 +139,7 @@ impl Session {
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
         let (sql, objects) = match self {
             Session::Pg(_) => (PG, PG_OBJECTS),
-            Session::Sqlite(_) => (SQLITE, SQLITE_OBJECTS),
+            Session::Sqlite { .. } => (SQLITE, SQLITE_OBJECTS),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
         let mut schemas = build(&collect(self.query(sql.to_string())).await?);
@@ -250,7 +250,7 @@ pub fn quote_ident(name: &str) -> String {
 /// `"schema"."table"`, or just `"table"` on SQLite, whose only schema here is "main".
 pub fn qualified(session: &Session, schema: &str, table: &str) -> String {
     match session {
-        Session::Sqlite(_) => quote_ident(table),
+        Session::Sqlite { .. } => quote_ident(table),
         _ => format!("{}.{}", quote_ident(schema), quote_ident(table)),
     }
 }
@@ -325,7 +325,7 @@ mod tests {
         )
         .unwrap();
         drop(conn);
-        let session = Session::Sqlite(path.to_string_lossy().into());
+        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
         let schemas = RT.block_on(session.schema()).unwrap();
         assert_eq!(schemas.len(), 1);
         let tables = &schemas[0].tables;

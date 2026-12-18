@@ -36,6 +36,12 @@ pub fn bind_keys(cx: &mut App) {
 /// Asks the shell to go back to the connections screen.
 pub struct Back;
 
+/// Asks the shell to open the workspace again on this session: the same
+/// connection, another database.
+pub struct Reopen(pub Session);
+
+type DatabasePicker = Entity<gpui_kit::component::select::SelectState<Vec<SharedString>>>;
+
 /// What a new tab starts with.
 enum Opening {
     /// A new query tab, in a new script when there's a scripts folder. Runs the SQL if `run`.
@@ -56,6 +62,8 @@ pub struct Workspace {
     /// The sidebar's connection; tabs get their own, forked from it.
     session: Session,
     name: SharedString,
+    /// The connection's colour tag, drawn across the top.
+    color: Option<String>,
     sidebar: Entity<SchemaTree>,
     history: Option<Entity<HistoryPanel>>,
     recorder: Option<Recorder>,
@@ -71,16 +79,22 @@ pub struct Workspace {
     error: Option<String>,
     _opening: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
+    /// Postgres: the server's databases, to switch to another.
+    databases: Option<DatabasePicker>,
+    /// Why switching databases failed.
+    switch_error: Option<String>,
+    _switching: Option<Task<()>>,
 }
 
 impl EventEmitter<Back> for Workspace {}
+impl EventEmitter<Reopen> for Workspace {}
 
 impl Workspace {
     pub fn new(
         session: Session,
         name: SharedString,
         sql: Option<String>,
-        connection: Option<String>,
+        saved: Option<yadbc_core::connections::Connection>,
         recorder: Option<Recorder>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -93,6 +107,8 @@ impl Workspace {
                 None => this.open(vec![Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }], window, cx),
             }
         });
+        let color = saved.as_ref().and_then(|c| c.color.clone());
+        let connection = saved.map(|c| c.id);
         let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
         // An index, trigger or function's definition, to read or change.
         let open_definition = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenSql, window, cx| {
@@ -114,6 +130,7 @@ impl Workspace {
         let mut this = Self {
             session,
             name,
+            color,
             sidebar,
             history,
             recorder,
@@ -126,7 +143,11 @@ impl Workspace {
             error: None,
             _opening: vec![],
             _subscriptions: subscriptions,
+            databases: None,
+            switch_error: None,
+            _switching: None,
         };
+        this.load_databases(window, cx);
         // The script tabs open last time come back; else one new tab.
         let restored: Vec<Opening> = match (&sql, &this.scripts) {
             (None, Some((dir, _))) => scripts::open_tabs(dir).into_iter().map(Opening::Script).collect(),
@@ -203,13 +224,14 @@ impl Workspace {
         });
         // Tab titles follow what the tab shows.
         self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
-        self._subscriptions.push(cx.subscribe(&tab, |this, _, ev: &TabEvent, cx| match ev {
+        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, ev: &TabEvent, window, cx| match ev {
             TabEvent::Recorded => {
                 if let Some(history) = &this.history {
                     history.update(cx, |h, cx| h.reload(cx));
                 }
             }
             TabEvent::Saved => this.reload_scripts(cx),
+            TabEvent::OpenSql(sql) => this.open(vec![Opening::Query { sql: sql.clone(), run: false }], window, cx),
         }));
         self.tabs.push(tab);
         self.error = None;
@@ -286,6 +308,51 @@ impl Workspace {
             tab.update(cx, |t, cx| t.focus_editor(window, cx));
         }
         cx.notify();
+    }
+
+    /// Lists the server's databases for the picker: only when there's another to switch to.
+    fn load_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        self._switching = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(Ok((current, all))) = session.databases().await else { return };
+            if all.len() < 2 {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let items: Vec<SharedString> = all.into_iter().map(SharedString::from).collect();
+                let at = items.iter().position(|d| *d == current).map(IndexPath::new);
+                let picker = cx.new(|cx| gpui_kit::component::select::SelectState::new(items, at, window, cx));
+                let sub = cx.subscribe_in(&picker, window, |this, _, ev: &gpui_kit::component::select::SelectEvent<Vec<SharedString>>, window, cx| {
+                    let gpui_kit::component::select::SelectEvent::Confirm(Some(name)) = ev else { return };
+                    this.switch_database(name.to_string(), window, cx);
+                });
+                this._subscriptions.push(sub);
+                this.databases = Some(picker);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Opens the workspace again on `database`, once connected; unless a tab has
+    /// unsaved edits: that tab shows instead, as on going back.
+    fn switch_database(&mut self, database: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
+            self.switch_error = Some("Save or discard the edits in this tab first.".into());
+            self.activate(ix, window, cx);
+            return;
+        }
+        let session = self.session.clone();
+        self.switch_error = None;
+        self._switching = Some(cx.spawn(async move |this, cx| {
+            let result = session.with_database(&database).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(session) => cx.emit(Reopen(session)),
+                Err(e) => {
+                    this.switch_error = Some(format!("Couldn't open {database}: {e}"));
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Back to the connections screen, unless a tab has unsaved edits: that tab shows instead.
@@ -403,6 +470,25 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
             .child(div().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .children(self.databases.as_ref().map(|picker| {
+                div().w(px(180.)).child(
+                    gpui_kit::component::select::Select::new(picker).small().accessibility_label("Database"),
+                )
+            }))
+            .children(self.switch_error.clone().map(|e| div().text_xs().text_color(cx.theme().danger).child(e)))
+            .when(self.session.is_read_only(), |header| {
+                header.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Read-only"),
+                )
+            })
             .child(div().flex_1().min_w_0().overflow_x_hidden().child(tab_bar))
             .child(
                 Button::new("new-tab")
@@ -421,8 +507,10 @@ impl Render for Workspace {
                 .child(self.error.clone().unwrap_or_else(|| "Connecting…".into()))
                 .into_any_element(),
         };
+        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
         let main = v_flex()
             .size_full()
+            .when_some(tag, |main, color| main.child(div().flex_shrink_0().h(px(3.)).bg(color)))
             .child(header)
             .when_some(self.error.clone().filter(|_| !self.tabs.is_empty()), |el, e| {
                 el.child(div().px_2().py_1().text_sm().text_color(cx.theme().danger).child(e))

@@ -51,6 +51,41 @@ fn has_dollar_quote(sql: &str) -> bool {
     sql.match_indices('$').any(|(i, _)| skip_dollar_quote(sql, i) != i + 1)
 }
 
+/// Statements that update or delete every row of a table, having no `where`:
+/// the start of each, such as `delete from orders`.
+// ponytail: a `where` anywhere counts, even one in a subquery; `with … delete` isn't looked at.
+pub fn unfiltered_writes(sql: &str) -> Vec<String> {
+    statements(sql)
+        .into_iter()
+        .filter_map(|r| {
+            let text = &sql[r];
+            let words = words(text);
+            let head = match words.first().map(String::as_str) {
+                Some("update") => 2,
+                Some("delete") => 3,
+                _ => return None,
+            };
+            (!words.iter().any(|w| w == "where")).then(|| text.split_whitespace().take(head).collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
+/// The words of `sql` outside quotes and comments, lowercased.
+fn words(sql: &str) -> Vec<String> {
+    let b = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut out = vec![];
+    scan(sql, |i| {
+        if !word(b[i]) {
+            return i + 1;
+        }
+        let end = b[i..].iter().position(|&c| !word(c)).map_or(b.len(), |n| i + n);
+        out.push(sql[i..end].to_ascii_lowercase());
+        end
+    });
+    out
+}
+
 /// Calls `code` with the index of each byte outside quotes, comments and dollar
 /// quotes; it returns where to continue.
 fn scan(sql: &str, mut code: impl FnMut(usize) -> usize) {
@@ -194,6 +229,14 @@ fn skip_dollar_quote(sql: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_updates_and_deletes_without_where() {
+        let sql = "UPDATE users SET a = 1; update t set a = 'where'; delete from orders -- where\n;\
+                   delete from x where id = 1; update y set b = 2 where c; select 1 where true";
+        assert_eq!(unfiltered_writes(sql), ["UPDATE users", "update t", "delete from orders"]);
+        assert!(unfiltered_writes("insert into t values (1); select * from t").is_empty());
+    }
 
     #[test]
     fn formats_statements_and_leaves_function_bodies_alone() {

@@ -17,7 +17,7 @@ pub enum Change {
 
 /// Values go in as quoted text: both databases convert a quoted literal to the
 /// column's type (Postgres treats it as `unknown`, SQLite applies affinity).
-fn literal(v: &Value) -> String {
+pub(crate) fn literal(v: &Value) -> String {
     match v {
         None => "NULL".into(),
         Some(s) => format!("'{}'", s.replace('\'', "''")),
@@ -95,7 +95,7 @@ mod tests {
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap();
-        let session = Session::Sqlite(path.to_string_lossy().into());
+        let session = Session::Sqlite { path: path.to_string_lossy().into(), read_only: false };
         roundtrip(
             &session,
             "main",
