@@ -110,6 +110,8 @@ pub struct QueryView {
     vim: crate::vim::Vim,
     /// Normal mode's block cursor: the kit's caret is a 1px line, so a fill over the character.
     vim_block: gpui_kit::component::input::RangeDecorationCollection,
+    /// The character under the block, redrawn in the background color.
+    vim_block_text: gpui_kit::component::input::TextDecorationCollection,
     /// What `vim_block` shows now. Setting it notifies the editor, which calls us
     /// again, so only set it when it changes.
     vim_block_at: Option<std::ops::Range<usize>>,
@@ -205,7 +207,9 @@ impl QueryView {
             }),
             _ => {}
         });
-        let vim_block = editor.update(cx, |e, cx| e.create_range_decorations_collection(vec![], cx));
+        let (vim_block, vim_block_text) = editor.update(cx, |e, cx| {
+            (e.create_range_decorations_collection(vec![], cx), e.create_decorations_collection(vec![], cx))
+        });
         // Cursor moves by mouse or arrows too, so follow every editor change.
         let follow_cursor = cx.observe(&editor, |this, _, cx| this.update_vim_block(cx));
         Self {
@@ -246,6 +250,7 @@ impl QueryView {
             _reader: None,
             vim: Default::default(),
             vim_block,
+            vim_block_text,
             vim_block_at: None,
             _subscriptions: vec![
                 follow_cursor,
@@ -775,7 +780,7 @@ impl QueryView {
     }
 
     fn update_vim_block(&mut self, cx: &mut Context<Self>) {
-        use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
+        use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle, TextDecoration};
         let mut at_range = None;
         if crate::vim::enabled(cx) && self.vim.mode == crate::vim::Mode::Normal {
             let editor = self.editor.read(cx);
@@ -789,9 +794,13 @@ impl QueryView {
             return;
         }
         self.vim_block_at = at_range.clone();
-        let color = cx.theme().caret.opacity(0.45);
-        let blocks = at_range.map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color));
+        // Solid, in the caret's color: the kit's 1px caret (which can't be hidden)
+        // blinks inside it unseen, and the character shows inverted, as in a terminal.
+        let (caret, background) = (cx.theme().caret, cx.theme().highlight_theme.style.editor_background.unwrap_or(cx.theme().background));
+        let blocks = at_range.clone().map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(caret));
+        let text = at_range.map(|r| TextDecoration::new(r, HighlightStyle { color: Some(background), ..Default::default() }));
         self.vim_block.set(blocks.into_iter().collect(), cx);
+        self.vim_block_text.set(text.into_iter().collect(), cx);
     }
 }
 
