@@ -15,17 +15,17 @@ pub enum Change {
     Insert { values: Vec<(String, Value)> },
 }
 
-/// Values go in as quoted text: both databases convert a quoted literal to the
+/// Values go in as quoted text: the databases convert a quoted literal to the
 /// column's type (Postgres treats it as `unknown`, SQLite applies affinity).
-pub(crate) fn literal(v: &Value) -> String {
+pub(crate) fn literal(dialect: Dialect, v: &Value) -> String {
     match v {
         None => "NULL".into(),
-        Some(s) => format!("'{}'", s.replace('\'', "''")),
+        Some(s) => dialect.literal(s),
     }
 }
 
 fn condition(dialect: Dialect, key: &[(String, Value)]) -> String {
-    key.iter().map(|(c, v)| format!("{} = {}", dialect.ident(c), literal(v))).collect::<Vec<_>>().join(" and ")
+    key.iter().map(|(c, v)| format!("{} = {}", dialect.ident(c), literal(dialect, v))).collect::<Vec<_>>().join(" and ")
 }
 
 pub fn change_sql(session: &Session, schema: &str, table: &str, change: &Change) -> String {
@@ -33,14 +33,14 @@ pub fn change_sql(session: &Session, schema: &str, table: &str, change: &Change)
     let t = d.table(schema, table);
     match change {
         Change::Update { key, set } => {
-            let set = set.iter().map(|(c, v)| format!("{} = {}", d.ident(c), literal(v))).collect::<Vec<_>>().join(", ");
+            let set = set.iter().map(|(c, v)| format!("{} = {}", d.ident(c), literal(d, v))).collect::<Vec<_>>().join(", ");
             format!("update {t} set {set} where {}", condition(d, key))
         }
         Change::Delete { key } => format!("delete from {t} where {}", condition(d, key)),
         Change::Insert { values } if values.is_empty() => format!("insert into {t} default values"),
         Change::Insert { values } => {
             let cols = values.iter().map(|(c, _)| d.ident(c)).collect::<Vec<_>>().join(", ");
-            let vals = values.iter().map(|(_, v)| literal(v)).collect::<Vec<_>>().join(", ");
+            let vals = values.iter().map(|(_, v)| literal(d, v)).collect::<Vec<_>>().join(", ");
             format!("insert into {t} ({cols}) values ({vals})")
         }
     }
@@ -102,6 +102,18 @@ mod tests {
             "main",
             "create table t (id text primary key, n integer default 7, v text default 'dflt');
              insert into t (id, n, v) values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
+        );
+    }
+
+    #[test]
+    fn mysql_changes_apply_in_one_transaction() {
+        let Some(my) = crate::tests::mysql() else { return };
+        roundtrip(
+            &Session::Mysql(my),
+            "yadbc_edit",
+            "drop database if exists yadbc_edit; create database yadbc_edit;
+             create table yadbc_edit.t (id varchar(20) primary key, n int default 7, v text default ('dflt'));
+             insert into yadbc_edit.t values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
     }
 

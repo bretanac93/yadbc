@@ -1,6 +1,6 @@
 //! Query plans: how the database runs a statement, as a tree with timings.
 
-use crate::drivers::{pg, sqlite};
+use crate::drivers::{mysql, pg, sqlite};
 use crate::{Event, Query, ResultSet, Session};
 
 /// A statement's plan.
@@ -50,6 +50,7 @@ pub async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
     let sql = sql.trim().trim_end_matches(';');
     match session {
         Session::Pg(_) => pg::explain::explain(session, sql).await,
+        Session::Mysql(my) => mysql::explain::explain(my, sql).await,
         Session::Sqlite { .. } => sqlite::explain::explain(session, sql).await,
         Session::Synthetic { .. } => Err("Generated rows have no plan.".into()),
     }
@@ -88,6 +89,27 @@ mod tests {
         assert!(titles.iter().any(|t| t.starts_with("SCAN t")), "{titles:?}");
         assert!(plan.roots.iter().any(|n| !n.children.is_empty()), "the subquery nests: {plan:?}");
         assert!(RT.block_on(explain(&session, "select * from nope")).unwrap_err().contains("nope"));
+    }
+
+    /// YADBC_TEST_MYSQL: a query is measured; a write is only planned, and
+    /// leaves nothing behind; an error leaves the connection usable.
+    #[test]
+    fn mysql_explain_rolls_back() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let session = Session::Mysql(my);
+        let count = || RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_explain".into()))).unwrap();
+        RT.block_on(session.apply(vec!["drop table if exists yadbc_explain".into(), "create table yadbc_explain (x int)".into()])).unwrap();
+        let plan = RT.block_on(explain(&session, "select * from yadbc_explain a join yadbc_explain b on a.x = b.x where a.x > 1")).unwrap();
+        assert!(plan.execution_ms.is_some(), "{plan:?}");
+        assert!(plan.roots[0].title.contains("join"), "{plan:?}");
+        let plan = RT.block_on(explain(&session, "insert into yadbc_explain values (1)")).unwrap();
+        assert_eq!(plan.execution_ms, None);
+        let plan = RT.block_on(explain(&session, "update yadbc_explain set x = 2 where x = 1")).unwrap();
+        assert!(!plan.roots.is_empty(), "{plan:?}");
+        assert_eq!(count().get(0, 0), Some("0"));
+        assert!(RT.block_on(explain(&session, "select * from nope")).is_err());
+        assert_eq!(count().get(0, 0), Some("0"));
+        RT.block_on(session.apply(vec!["drop table yadbc_explain".into()])).unwrap();
     }
 
     /// YADBC_TEST_PG: EXPLAIN ANALYZE measures a write and leaves nothing behind,

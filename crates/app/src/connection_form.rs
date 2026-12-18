@@ -6,6 +6,7 @@ use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
 
 pub const POSTGRES: &str = "PostgreSQL";
+pub const MYSQL: &str = "MySQL";
 pub const SQLITE: &str = "SQLite";
 pub const SSL_MODES: [(&str, SslMode); 3] = [("Prefer", SslMode::Prefer), ("Require", SslMode::Require), ("Disable", SslMode::Disable)];
 pub const TRUST_SYSTEM: &str = "Trusted CAs";
@@ -17,6 +18,11 @@ pub const PW_SAVED: &str = "Saved password";
 pub const PW_COMMAND: &str = "A command's output";
 /// The colour choices: "None", then core's [`COLORS`] capitalized.
 pub const COLOR_LABELS: [&str; 7] = ["None", "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"];
+
+/// A server driver's usual port and user, as the form's text.
+pub fn defaults(driver: &str) -> (&'static str, &'static str) {
+    if driver == MYSQL { ("3306", "root") } else { ("5432", "postgres") }
+}
 
 /// What the form's fields hold: text as typed, choices by their label.
 /// Passwords aren't here; they live in the keyring.
@@ -49,6 +55,7 @@ impl From<&Connection> for ConnectionForm {
     fn from(conn: &Connection) -> Self {
         let (driver, sqlite_path, pg) = match &conn.kind {
             Kind::Postgres(pg) => (POSTGRES, String::new(), pg.clone()),
+            Kind::Mysql(my) => (MYSQL, String::new(), my.clone()),
             Kind::Sqlite { path } => (SQLITE, path.clone(), ServerSettings::default()),
         };
         let (trust, ca_file) = match pg.trust {
@@ -148,7 +155,9 @@ impl ConnectionForm {
             Kind::Sqlite { path }
         } else {
             let port = text(&self.port);
-            let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("Port must be a number from 1 to 65535, not “{port}”."))? };
+            let mysql = self.driver == MYSQL;
+            let (default_port, default_user) = defaults(self.driver);
+            let port = if port.is_empty() { default_port.parse().expect("a port") } else { port.parse().map_err(|_| format!("Port must be a number from 1 to 65535, not “{port}”."))? };
             let trust = match self.trust {
                 TRUST_FILE => match text(&self.ca_file) {
                     path if path.is_empty() => return Err("Choose the certificate file to trust.".into()),
@@ -186,17 +195,18 @@ impl ConnectionForm {
                 },
                 _ => None,
             };
-            Kind::Postgres(ServerSettings {
+            let settings = ServerSettings {
                 host: or(text(&self.host), "localhost"),
                 port,
-                user: or(text(&self.user), "postgres"),
+                user: or(text(&self.user), default_user),
                 database: text(&self.database),
                 ssl_mode,
                 trust,
                 ssh,
                 client_cert,
                 password_command,
-            })
+            };
+            if mysql { Kind::Mysql(settings) } else { Kind::Postgres(settings) }
         };
         let name = match text(&self.name) {
             name if !name.is_empty() => name,
@@ -239,7 +249,8 @@ mod tests {
         };
         let mut prod = Connection::new("prod".into(), Kind::Postgres(pg));
         (prod.color, prod.read_only) = (Some("red".into()), true);
-        for conn in [prod, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
+        let my = Connection::new("my".into(), Kind::Mysql(ServerSettings { port: 3307, ..ServerSettings::default() }));
+        for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
             let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();
             assert_eq!(format!("{back:?}"), format!("{conn:?}"));
         }
@@ -253,6 +264,9 @@ mod tests {
         assert_eq!(conn.name, "postgres@localhost");
         let Kind::Postgres(ServerSettings { ssh: Some(ssh), .. }) = conn.kind else { panic!() };
         assert_eq!((ssh.port, ssh.user.as_str()), (22, "me"));
+        let my = ConnectionForm { driver: MYSQL, port: String::new(), user: String::new(), ..blank_pg() }.to_connection(None, "").unwrap();
+        let Kind::Mysql(s) = &my.kind else { panic!("{my:?}") };
+        assert_eq!((s.port, s.user.as_str(), my.name.as_str()), (3306, "root", "root@localhost"));
         let lite = ConnectionForm { driver: SQLITE, sqlite_path: "/data/app.db".into(), ..blank_pg() };
         assert_eq!(lite.to_connection(None, "").unwrap().name, "app.db");
         // Client cert fields are ignored with TLS off.

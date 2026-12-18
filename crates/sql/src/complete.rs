@@ -77,7 +77,7 @@ fn context(stmt_before: &str) -> (Ctx, String) {
         "," if clause == "from" => Ctx::Table,
         ")" | "*" => Ctx::AfterName,
         t if VALUE_WORDS.contains(&t) => Ctx::AfterName,
-        t if t.starts_with(|c: char| is_ident(c) || c == '"' || c == '\'') && !KEYWORDS.contains(&t) => Ctx::AfterName,
+        t if t.starts_with(|c: char| is_ident(c) || c == '"' || c == '`' || c == '\'') && !KEYWORDS.contains(&t) => Ctx::AfterName,
         _ => Ctx::Expr,
     };
     (ctx, clause)
@@ -99,7 +99,7 @@ fn tokens(sql: &str) -> Vec<String> {
                 word.extend(c.to_lowercase());
             }
             out.push(word);
-        } else if c == '"' || c == '\'' {
+        } else if c == '"' || c == '`' || c == '\'' {
             let mut tok = c.to_string();
             for (_, d) in chars.by_ref() {
                 tok.push(d);
@@ -207,7 +207,7 @@ fn with_schemas(relations: Vec<Relation>, schemas: &[Schema]) -> Vec<Relation> {
 
 /// What the name at byte `offset` is, for a hover: the word's range and a short
 /// Markdown description of the table or column it names.
-pub fn describe(text: &str, offset: usize, schemas: &[Schema]) -> Option<(Range<usize>, String)> {
+pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect) -> Option<(Range<usize>, String)> {
     let offset = offset.min(text.len());
     let word_start = text[..offset].rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
     let word_end = text[offset..].find(|c: char| !is_ident(c)).map_or(text.len(), |i| offset + i);
@@ -216,10 +216,10 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema]) -> Option<(Range<
     }
     let word = sql_name(&text[word_start..word_end]);
     let qualifier = text[..word_start].strip_suffix('.').map(|q| {
-        let start = q.rfind(|c: char| !is_ident(c) && c != '"').map_or(0, |i| i + 1);
+        let start = q.rfind(|c: char| !is_ident(c) && c != '"' && c != '`').map_or(0, |i| i + 1);
         sql_name(&q[start..])
     });
-    let stmt = statement_at(text, offset)?;
+    let stmt = statement_at(text, offset, dialect)?;
     let relations = with_schemas(relations(&text[stmt]), schemas);
     let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
     let outer: Vec<&Relation> = relations.iter().filter(|r| !r.cte).collect();
@@ -304,7 +304,7 @@ fn describe_column(schema: &Schema, t: &yadbc_core::schema::Table, c: &yadbc_cor
     let name = c.name.to_lowercase();
     for fk in t.foreign_keys.iter().filter(|fk| {
         let cols = fk.detail.split(')').next().unwrap_or("").trim_start_matches('(');
-        cols.split(',').any(|x| x.trim().trim_matches('"').to_lowercase() == name)
+        cols.split(',').any(|x| x.trim().trim_matches(['"', '`']).to_lowercase() == name)
     }) {
         out += &format!("\n\nreferences {}", fk.detail.split('→').nth(1).unwrap_or(&fk.detail).trim());
     }
@@ -392,12 +392,14 @@ fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8)
     out
 }
 
-/// `"Name"` → `Name`, `Name` → `name`.
+/// `"Name"` (or MySQL's `` `Name` ``) → `Name`, `Name` → `name`.
 fn sql_name(ident: &str) -> String {
-    match ident.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\"\"", "\""),
-        None => ident.to_lowercase(),
+    for q in ['"', '`'] {
+        if let Some(quoted) = ident.strip_prefix(q).and_then(|s| s.strip_suffix(q)) {
+            return quoted.replace(&format!("{q}{q}"), &q.to_string());
+        }
     }
+    ident.to_lowercase()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -437,7 +439,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], di
     let prefix = before[prefix_start..].to_lowercase();
     // `name.` narrows to that table's columns, or that schema's tables.
     let qualifier = before[..prefix_start].strip_suffix('.').map(|q| {
-        let start = q.rfind(|c: char| !is_ident(c) && c != '"').map_or(0, |i| i + 1);
+        let start = q.rfind(|c: char| !is_ident(c) && c != '"' && c != '`').map_or(0, |i| i + 1);
         sql_name(&q[start..])
     });
     if prefix.is_empty() && qualifier.is_none() && !invoked {
@@ -445,14 +447,14 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], di
     }
 
     // The statement the cursor is in: before it for context, all of it for its tables.
-    let stmt_start = match statements(before).last() {
+    let stmt_start = match statements(before, dialect).last() {
         Some(r) if !before[r.end..].contains(';') => r.start,
         _ => before.rfind(';').map_or(0, |i| i + 1),
     };
     let (ctx, clause) = context(&before[stmt_start.min(prefix_start)..prefix_start]);
     // Parsed with a name typed at the cursor: `u.` and `select  from` alone confuse the parser.
     let at = before.len();
-    let found_relations = statement_at(text, offset).map_or_else(Vec::new, |r| match r.start <= at {
+    let found_relations = statement_at(text, offset, dialect).map_or_else(Vec::new, |r| match r.start <= at {
         true => relations(&format!("{}x{}", &text[r.start..at], &text[at..r.end.max(at)])),
         false => relations(&text[r]),
     });
@@ -653,7 +655,7 @@ mod tests {
         // Hovers: tables, columns through aliases, CTE columns.
         let hover = |sql: &str| {
             let at = sql.find('|').unwrap();
-            describe(&sql.replace('|', ""), at, &schemas).map(|(r, s)| (sql.replace('|', "")[r].to_string(), s))
+            describe(&sql.replace('|', ""), at, &schemas, Dialect::POSTGRES).map(|(r, s)| (sql.replace('|', "")[r].to_string(), s))
         };
         let (word, text) = hover("select o.to|tal from orders o").unwrap();
         assert_eq!(word, "total");

@@ -61,7 +61,7 @@ fn schemas<'a>(sidebar: Option<&Entity<SchemaTree>>, cx: &'a App) -> &'a [yadbc_
 impl HoverProvider for SqlCompletions {
     fn hover(&self, rope: &Rope, offset: usize, _: &mut Window, cx: &mut App) -> Task<Result<Option<lsp_types::Hover>>> {
         let sidebar = self.sidebar.upgrade();
-        let hover = describe(&rope.to_string(), offset, schemas(sidebar.as_ref(), cx)).map(|(range, text)| lsp_types::Hover {
+        let hover = describe(&rope.to_string(), offset, schemas(sidebar.as_ref(), cx), self.dialect).map(|(range, text)| lsp_types::Hover {
             contents: lsp_types::HoverContents::Markup(lsp_types::MarkupContent { kind: lsp_types::MarkupKind::Markdown, value: text }),
             range: Some(lsp_types::Range::new(rope.offset_to_position(range.start), rope.offset_to_position(range.end))),
         });

@@ -1,6 +1,6 @@
 //! `yadbc-mcp`: an MCP server over stdio for the connections saved in yadbc.
-//! Read-only: Postgres runs one statement in a read-only transaction that is
-//! rolled back, SQLite files are opened read-only.
+//! Read-only: Postgres and MySQL run one statement in a read-only transaction
+//! that is rolled back, SQLite files are opened read-only.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -120,7 +120,11 @@ impl Server {
     fn run_query(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
-        let query = self.session(args)?.query_read_only(sql);
+        let session = self.session(args)?;
+        if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
+            return Err("Run one statement at a time.".into());
+        }
+        let query = session.query_read_only(sql);
         let (mut results, mut stopped) = (Vec::<Value>::new(), false);
         while let Ok(ev) = query.events.recv_blocking() {
             match ev {
@@ -146,9 +150,6 @@ impl Server {
                 // Our own stop at max_rows: the rows so far are the answer.
                 Event::Canceled | Event::Error { .. } if stopped => break,
                 Event::Canceled => return Err("Canceled.".into()),
-                Event::Error { message, .. } if message.contains("multiple commands") => {
-                    return Err("Postgres: run one statement at a time.".into());
-                }
                 Event::Error { message, .. } => return Err(message),
             }
         }
@@ -193,13 +194,13 @@ fn tools() -> Value {
             "description": "Tables and views of a connection, with each column's type, primary key and nullability.",
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
-                "schema": {"type": "string", "description": "Only this schema (Postgres; SQLite has \"main\")."}
+                "schema": {"type": "string", "description": "Only this schema (a database, on MySQL; SQLite has \"main\")."}
             }, "required": ["connection"]},
             "annotations": {"readOnlyHint": true}
         },
         {
             "name": "run_query",
-            "description": "Runs one SQL statement that can't change anything (Postgres: in a read-only transaction, rolled back; SQLite: the file opened read-only). Returns JSON: a list of results, each with columns and rows (null for SQL NULL), and more_rows when cut at max_rows.",
+            "description": "Runs one SQL statement that can't change anything (Postgres, MySQL: in a read-only transaction, rolled back; SQLite: the file opened read-only). Returns JSON: a list of results, each with columns and rows (null for SQL NULL), and more_rows when cut at max_rows.",
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
                 "sql": {"type": "string"},

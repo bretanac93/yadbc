@@ -151,6 +151,15 @@ fn errors_point_into_the_sql() {
     if let Some(pg) = pg() {
         assert_eq!(error_at(&pg.query(sql.into())), sql.find("nope"));
     }
+    if let Some(my) = mysql() {
+        assert_eq!(error_at(&my.query(sql.into())), sql.find("nope"));
+        // A syntax error's `near '…' at line 2`.
+        let sql = "select 1;\nselect * frm t";
+        let (results, error) = all_results(&my.query(sql.into()));
+        assert_eq!(results.len(), 1);
+        let (_, at) = error.expect("syntax error");
+        assert_eq!(&sql[at.unwrap()..], "frm t", "points into the second statement");
+    }
 }
 
 /// Set YADBC_TEST_PG=postgres://... to run the Postgres tests.
@@ -236,4 +245,76 @@ fn pg_cancel_stops_the_server() {
     assert!(took < Duration::from_millis(500), "{took:?}");
     // The connection is still usable afterwards.
     assert_eq!(collect(&pg.query("select 1".into())).unwrap().get(0, 0), Some("1"));
+}
+
+/// YADBC_TEST_MYSQL=mysql://user:password@host:port runs the MySQL tests, in a
+/// database `yadbc_test` they create.
+pub(crate) fn mysql() -> Option<Mysql> {
+    let url = std::env::var("YADBC_TEST_MYSQL").ok()?;
+    let url = url.trim_end_matches('/');
+    let admin = RT.block_on(Mysql::connect_url(url)).expect("connect");
+    collect(&admin.query("create database if not exists yadbc_test".into())).unwrap();
+    Some(RT.block_on(Mysql::connect_url(&format!("{url}/yadbc_test"))).expect("connect"))
+}
+
+#[test]
+fn mysql_streams_and_reuses_connection() {
+    let Some(my) = mysql() else { return };
+    let sql = "set cte_max_recursion_depth = 20000;
+               with recursive g(n) as (select 1 union all select n + 1 from g where n < 10000) select n, null from g";
+    let rs = collect(&my.query(sql.into())).unwrap();
+    assert_eq!((rs.rows(), rs.get(9_999, 0), rs.get(0, 1)), (10_000, Some("10000"), None));
+    let err = collect(&my.query("select nope".into())).err().unwrap();
+    assert!(err.contains("nope"), "{err}");
+    assert_eq!(collect(&my.query("select 1".into())).unwrap().get(0, 0), Some("1"));
+    assert_eq!(done_rows(&my.query("create temporary table t as select 1 x union all select 2 union all select 3 union all select 4 union all select 5".into())), 5);
+    assert_eq!(done_rows(&my.query("update t set x = 0 where x > 2".into())), 3);
+    assert_eq!(done_rows(&my.query("select * from t".into())), 5);
+    let sql = "create temporary table bits (b bit(3)); insert into bits values (b'101');
+               select 1 as i, 2.5 as f, 'x' as t, null as n, x'0102' as b, (select b from bits) as bits, cast('é' as char) as u, now() is not null as d";
+    let rs = collect(&my.query(sql.into())).unwrap();
+    let row: Vec<_> = (0..8).map(|c| rs.get(0, c)).collect();
+    assert_eq!(row, [Some("1"), Some("2.5"), Some("x"), None, Some("<blob 2 bytes>"), Some("5"), Some("é"), Some("1")]);
+}
+
+#[test]
+fn mysql_cancel_stops_the_server() {
+    let Some(my) = mysql() else { return };
+    let (err, took) = cancel_after(my.query("select sleep(30)".into()), Duration::from_millis(200));
+    assert_eq!(err, "canceled");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(collect(&my.query("select 1".into())).unwrap().get(0, 0), Some("1"));
+}
+
+#[test]
+fn mysql_read_only_query_cannot_write() {
+    let Some(my) = mysql() else { return };
+    let table = format!("yadbc_ro_{}", std::process::id());
+    collect(&my.query(format!("create table {table} (x int)"))).unwrap();
+    let ro = |sql: String| collect(&my.query_read_only(sql));
+    assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("0"));
+    for sql in [
+        format!("insert into {table} values (1)"),
+        format!("commit; insert into {table} values (1)"),
+        format!("set transaction read write; insert into {table} values (1)"),
+        "set transaction read write".into(),
+    ] {
+        assert!(ro(sql.clone()).is_err(), "{sql} should be refused");
+    }
+    collect(&my.query(format!("insert into {table} values (1)"))).unwrap();
+    assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("1"));
+    collect(&my.query(format!("drop table {table}"))).unwrap();
+}
+
+#[test]
+fn mysql_reconnect_opens_an_independent_connection() {
+    let Some(my) = mysql() else { return };
+    let other = RT.block_on(my.reconnect()).unwrap();
+    let slow = my.query("select sleep(1)".into());
+    let started = Instant::now();
+    let id = |m: &Mysql| collect(&m.query("select connection_id()".into())).unwrap().get(0, 0).unwrap().to_string();
+    let other_id = id(&other);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    collect(&slow).unwrap();
+    assert_ne!(id(&my), other_id);
 }

@@ -3,7 +3,7 @@
 //! demand, unlike the sidebar's [`crate::schema`] overview.
 
 use crate::Session;
-use crate::drivers::{pg, sqlite};
+use crate::drivers::{mysql, pg, sqlite};
 use crate::schema::{Object, collect};
 
 #[derive(Debug, Default, PartialEq)]
@@ -37,6 +37,7 @@ pub struct Column {
 pub async fn structure(session: &Session, schema: &str, table: &str) -> Result<Structure, String> {
     match session {
         Session::Pg(_) => pg::structure::structure(session, schema, table).await,
+        Session::Mysql(_) => mysql::structure::structure(session, schema, table).await,
         Session::Sqlite { .. } => sqlite::structure::structure(session, table).await,
         Session::Synthetic { .. } => Err("Generated rows have no table.".into()),
     }
@@ -99,6 +100,45 @@ mod tests {
     }
 
     /// YADBC_TEST_PG: the DDL recreates the table as it was.
+    /// YADBC_TEST_MYSQL.
+    #[test]
+    fn mysql_structure_round_trips() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let session = Session::Mysql(my);
+        let run = |sql: &str| RT.block_on(session.apply(vec![sql.into()])).unwrap();
+        run("drop database if exists yadbc_s");
+        run("create database yadbc_s;
+             create table yadbc_s.users (id bigint auto_increment primary key, email varchar(200) not null unique);
+             create table yadbc_s.`Orders` (
+               id int auto_increment primary key,
+               user_id bigint,
+               total decimal(10, 2) not null default 0 check (total >= 0),
+               doubled decimal(12, 2) generated always as (total * 2) stored,
+               note text comment 'free text',
+               foreign key (user_id) references yadbc_s.users(id) on delete cascade
+             ) comment 'it''s orders';
+             create index orders_user on yadbc_s.`Orders` (user_id, note(10));
+             create trigger yadbc_s.orders_touch before update on yadbc_s.`Orders` for each row set new.note = coalesce(new.note, '')");
+        let before = RT.block_on(structure(&session, "yadbc_s", "Orders")).unwrap();
+        assert_eq!(before.kind, "table");
+        assert_eq!(before.comment.as_deref(), Some("it's orders"));
+        let kinds: Vec<&str> = before.constraints.iter().map(|c| c.detail.as_str()).collect();
+        assert_eq!(kinds, ["primary key", "foreign key", "check"]);
+        assert!(before.constraints[1].definition.starts_with("FOREIGN KEY (user_id) REFERENCES users(id)"), "{:?}", before.constraints);
+        assert_eq!(before.columns[0].default.as_deref(), Some("auto_increment"));
+        assert_eq!(before.columns[2].default.as_deref(), Some("'0.00'"));
+        assert_eq!(before.columns[3].default.as_deref(), Some("generated always as ((`total` * 2)) stored"));
+        assert_eq!(before.columns[4].comment.as_deref(), Some("free text"));
+        assert_eq!(before.triggers[0].name, "orders_touch");
+        assert!(before.ddl.starts_with("CREATE TABLE `yadbc_s`.`Orders`"), "{}", before.ddl);
+
+        run("drop table yadbc_s.`Orders`");
+        run(&before.ddl);
+        let after = RT.block_on(structure(&session, "yadbc_s", "Orders")).unwrap();
+        assert_eq!(after, before, "DDL:\n{}", before.ddl);
+        run("drop database yadbc_s");
+    }
+
     #[test]
     fn pg_structure_round_trips() {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };

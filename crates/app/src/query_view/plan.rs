@@ -41,6 +41,7 @@ impl QueryView {
         };
         let summary = match (plan.planning_ms, plan.execution_ms) {
             (Some(p), Some(e)) => format!("Plan · ran in {} (planning {}) · changes rolled back", ms(e), ms(p)),
+            (None, Some(e)) => format!("Plan · ran in {} · changes rolled back", ms(e)),
             _ => "Plan · estimated, not run".into(),
         };
         // Each step's share of the run, from its own time.

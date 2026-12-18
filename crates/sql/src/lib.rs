@@ -5,10 +5,12 @@ pub mod complete;
 
 use std::ops::Range;
 
+pub use yadbc_core::Dialect;
+
 /// Byte ranges of the statements in `sql`, split on `;` outside quotes,
 /// comments and Postgres dollar quotes. Each range is trimmed and has no `;`.
 /// Blank statements are left out.
-pub fn statements(sql: &str) -> Vec<Range<usize>> {
+pub fn statements(sql: &str, dialect: Dialect) -> Vec<Range<usize>> {
     let b = sql.as_bytes();
     let mut out = vec![];
     let mut start = 0;
@@ -20,7 +22,7 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
             out.push(s + lead..s + lead + body.len());
         }
     };
-    scan(sql, |i| {
+    scan(sql, dialect, |i| {
         if b[i] == b';' {
             push(start, i);
             start = i + 1;
@@ -34,11 +36,11 @@ pub fn statements(sql: &str) -> Vec<Range<usize>> {
 /// `sql` laid out one clause per line, statements a blank line apart. Keywords
 /// keep their case. A statement with a dollar-quoted body (a function, a `do`
 /// block) is left as written: its body is text the formatter would reflow.
-pub fn format(sql: &str) -> String {
+pub fn format(sql: &str, dialect: Dialect) -> String {
     let options = sqlformat::FormatOptions { lines_between_queries: 2, ..Default::default() };
-    let formatted: Vec<String> = statements(sql)
+    let formatted: Vec<String> = statements(sql, dialect)
         .into_iter()
-        .map(|r| match has_dollar_quote(&sql[r.clone()]) {
+        .map(|r| match dialect.dollar_quotes && has_dollar_quote(&sql[r.clone()]) {
             true => sql[r].to_string(),
             false => sqlformat::format(&sql[r], &sqlformat::QueryParams::None, &options),
         })
@@ -54,12 +56,12 @@ fn has_dollar_quote(sql: &str) -> bool {
 /// Statements that update or delete every row of a table, having no `where`:
 /// the start of each, such as `delete from orders`.
 // ponytail: a `where` anywhere counts, even one in a subquery; `with … delete` isn't looked at.
-pub fn unfiltered_writes(sql: &str) -> Vec<String> {
-    statements(sql)
+pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
+    statements(sql, dialect)
         .into_iter()
         .filter_map(|r| {
             let text = &sql[r];
-            let words = words(text);
+            let words = words(text, dialect);
             let head = match words.first().map(String::as_str) {
                 Some("update") => 2,
                 Some("delete") => 3,
@@ -71,11 +73,11 @@ pub fn unfiltered_writes(sql: &str) -> Vec<String> {
 }
 
 /// The words of `sql` outside quotes and comments, lowercased.
-fn words(sql: &str) -> Vec<String> {
+fn words(sql: &str, dialect: Dialect) -> Vec<String> {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let mut out = vec![];
-    scan(sql, |i| {
+    scan(sql, dialect, |i| {
         if !word(b[i]) {
             return i + 1;
         }
@@ -88,15 +90,18 @@ fn words(sql: &str) -> Vec<String> {
 
 /// Calls `code` with the index of each byte outside quotes, comments and dollar
 /// quotes; it returns where to continue.
-fn scan(sql: &str, mut code: impl FnMut(usize) -> usize) {
+fn scan(sql: &str, dialect: Dialect, mut code: impl FnMut(usize) -> usize) {
     let b = sql.as_bytes();
+    let line_end = |i: usize| b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1);
     let mut i = 0;
     while i < b.len() {
         i = match b[i] {
-            q @ (b'\'' | b'"' | b'`') => skip_quoted(b, i + 1, q),
-            b'-' if b.get(i + 1) == Some(&b'-') => b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1),
+            q @ (b'\'' | b'"') => skip_quoted(b, i + 1, q, dialect.backslash_escapes),
+            b'`' => skip_quoted(b, i + 1, b'`', false),
+            b'-' if b.get(i + 1) == Some(&b'-') => line_end(i),
+            b'#' if dialect.hash_comments => line_end(i),
             b'/' if b.get(i + 1) == Some(&b'*') => sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2),
-            b'$' => skip_dollar_quote(sql, i),
+            b'$' if dialect.dollar_quotes => skip_dollar_quote(sql, i),
             _ => code(i),
         };
     }
@@ -105,11 +110,11 @@ fn scan(sql: &str, mut code: impl FnMut(usize) -> usize) {
 /// `:name` parameters: byte range of each (colon included) and the name.
 /// `::type` casts and anything in strings or comments are not parameters.
 // ponytail: `arr[a:b]` slices with a name after the colon read as a parameter; rare enough.
-pub fn parameters(sql: &str) -> Vec<(Range<usize>, String)> {
+pub fn parameters(sql: &str, dialect: Dialect) -> Vec<(Range<usize>, String)> {
     let b = sql.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
     let mut out = vec![];
-    scan(sql, |i| {
+    scan(sql, dialect, |i| {
         if b[i] != b':' {
             return i + 1;
         }
@@ -154,7 +159,7 @@ impl Bound {
 
 /// How a parameter value goes into SQL: as text, quoted, unless it's a number,
 /// `true`/`false`/`null`, already quoted, or an expression in parentheses.
-pub fn param_literal(value: &str) -> String {
+pub fn param_literal(value: &str, dialect: Dialect) -> String {
     let v = value.trim();
     let keyword = ["true", "false", "null"].iter().any(|k| v.eq_ignore_ascii_case(k));
     let number = v.parse::<f64>().is_ok_and(f64::is_finite) && !v.ends_with('.') && !v.starts_with('.');
@@ -163,15 +168,15 @@ pub fn param_literal(value: &str) -> String {
     if keyword || number || quoted || expression {
         v.to_string()
     } else {
-        format!("'{}'", value.replace('\'', "''"))
+        dialect.literal(value)
     }
 }
 
 /// Fills in `:name` parameters from `value`; the names without a value are the error.
-pub fn bind(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<Bound, Vec<String>> {
+pub fn bind(sql: &str, value: impl Fn(&str) -> Option<String>, dialect: Dialect) -> Result<Bound, Vec<String>> {
     let mut out = String::with_capacity(sql.len());
     let (mut spans, mut missing, mut last) = (vec![], vec![], 0);
-    for (range, name) in parameters(sql) {
+    for (range, name) in parameters(sql, dialect) {
         let Some(v) = value(&name) else {
             if !missing.contains(&name) {
                 missing.push(name);
@@ -180,7 +185,7 @@ pub fn bind(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<Bound, 
         };
         out.push_str(&sql[last..range.start]);
         let start = out.len();
-        out.push_str(&param_literal(&v));
+        out.push_str(&param_literal(&v, dialect));
         spans.push((start..out.len(), range.clone()));
         last = range.end;
     }
@@ -192,15 +197,20 @@ pub fn bind(sql: &str, value: impl Fn(&str) -> Option<String>) -> Result<Bound, 
 }
 
 /// The statement the cursor at byte `offset` is in, or right after.
-pub fn statement_at(sql: &str, offset: usize) -> Option<Range<usize>> {
-    let all = statements(sql);
+pub fn statement_at(sql: &str, offset: usize, dialect: Dialect) -> Option<Range<usize>> {
+    let all = statements(sql, dialect);
     // A cursor between statements belongs to the one before it, as after typing `;`.
     all.iter().rev().find(|r| r.start <= offset).or(all.first()).cloned()
 }
 
-/// Index after the closing quote `q`; a doubled quote is an escaped one.
-fn skip_quoted(b: &[u8], mut i: usize, q: u8) -> usize {
+/// Index after the closing quote `q`; a doubled quote is an escaped one, and
+/// with `backslash` so is one after a backslash.
+fn skip_quoted(b: &[u8], mut i: usize, q: u8, backslash: bool) -> usize {
     while i < b.len() {
+        if backslash && b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
         if b[i] == q {
             if b.get(i + 1) == Some(&q) {
                 i += 2;
@@ -229,13 +239,14 @@ fn skip_dollar_quote(sql: &str, i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const PG: Dialect = Dialect::POSTGRES;
 
     #[test]
     fn finds_updates_and_deletes_without_where() {
         let sql = "UPDATE users SET a = 1; update t set a = 'where'; delete from orders -- where\n;\
                    delete from x where id = 1; update y set b = 2 where c; select 1 where true";
-        assert_eq!(unfiltered_writes(sql), ["UPDATE users", "update t", "delete from orders"]);
-        assert!(unfiltered_writes("insert into t values (1); select * from t").is_empty());
+        assert_eq!(unfiltered_writes(sql, PG), ["UPDATE users", "update t", "delete from orders"]);
+        assert!(unfiltered_writes("insert into t values (1); select * from t", PG).is_empty());
     }
 
     #[test]
@@ -243,18 +254,18 @@ mod tests {
         let body = "create function f() returns int as $$ select  1 $$ language sql";
         let sql = format!("select a, :p::int from t where x = 'a;b' order by a;\n{body};");
         assert_eq!(
-            format(&sql),
+            format(&sql, PG),
             format!("select\n  a,\n  :p::int\nfrom\n  t\nwhere\n  x = 'a;b'\norder by\n  a;\n\n{body};")
         );
-        assert_eq!(format("  "), "");
+        assert_eq!(format("  ", PG), "");
     }
 
     #[test]
     fn parameters_skip_casts_strings_and_comments() {
         let sql = "select :a::int, ':no', \"x:no\", x:y, $$ :no $$ -- :no\n/* :no */ from t where c = :cat_2 and d = :é";
-        let names: Vec<_> = parameters(sql).into_iter().map(|(r, n)| (sql[r].to_string(), n)).collect();
+        let names: Vec<_> = parameters(sql, PG).into_iter().map(|(r, n)| (sql[r].to_string(), n)).collect();
         assert_eq!(names, [(":a".into(), "a".into()), (":cat_2".into(), "cat_2".into()), (":é".into(), "é".into())]);
-        assert!(parameters("select 1::text, now()::date, a[1:2]").is_empty());
+        assert!(parameters("select 1::text, now()::date, a[1:2]", PG).is_empty());
     }
 
     #[test]
@@ -265,15 +276,15 @@ mod tests {
             "n" => Some("10".to_string()),
             _ => None,
         };
-        let b = bind(sql, values).unwrap();
+        let b = bind(sql, values, PG).unwrap();
         assert_eq!(b.sql, "select * from m where c = 'magnets' and n > 10 and 'magnets' <> ''");
         // Before any value, in a value, and after values.
         assert_eq!(b.original_offset(7), 7);
         assert_eq!(b.original_offset(b.sql.find("magnets").unwrap()), sql.find(":cat").unwrap());
         assert_eq!(b.original_offset(b.sql.find("and n").unwrap()), sql.find("and n").unwrap());
         assert_eq!(b.original_offset(b.sql.find("<>").unwrap()), sql.find("<>").unwrap());
-        assert_eq!(bind("select :x, :y, :x", |_| None).err().unwrap(), ["x", "y"]);
-        assert_eq!(bind("select :c", |_| Some("magnets".into())).unwrap().sql, "select 'magnets'");
+        assert_eq!(bind("select :x, :y, :x", |_| None, PG).err().unwrap(), ["x", "y"]);
+        assert_eq!(bind("select :c", |_| Some("magnets".into()), PG).unwrap().sql, "select 'magnets'");
     }
 
     #[test]
@@ -292,13 +303,13 @@ mod tests {
             ("2024-01-01", "'2024-01-01'"),
             ("", "''"),
         ] {
-            assert_eq!(param_literal(value), sql, "{value:?}");
+            assert_eq!(param_literal(value, PG), sql, "{value:?}");
         }
-        assert_eq!(bind("select 1", |_| None).unwrap().sql, "select 1");
+        assert_eq!(bind("select 1", |_| None, PG).unwrap().sql, "select 1");
     }
 
     fn texts(sql: &str) -> Vec<&str> {
-        statements(sql).into_iter().map(|r| &sql[r]).collect()
+        statements(sql, PG).into_iter().map(|r| &sql[r]).collect()
     }
 
     #[test]
@@ -315,18 +326,30 @@ mod tests {
         );
         assert_eq!(texts(" ;; "), Vec::<&str>::new());
         assert_eq!(texts("select 'it''s;'"), ["select 'it''s;'"]);
+        // Postgres reads `$` names as dollar quotes; a backslash is plain text.
+        assert_eq!(texts(r"select 'C:\'; select 2"), [r"select 'C:\'", "select 2"]);
+    }
+
+    #[test]
+    fn mysql_strings_comments_and_names() {
+        let my = Dialect::MYSQL;
+        let sql = "select 'it\\'s; ok', `a;b` # one; two\nfrom t; select a$b$c from u; select :p, '\\\\'";
+        let texts: Vec<&str> = statements(sql, my).into_iter().map(|r| &sql[r]).collect();
+        assert_eq!(texts, ["select 'it\\'s; ok', `a;b` # one; two\nfrom t", "select a$b$c from u", "select :p, '\\\\'"]);
+        assert_eq!(parameters("select ':no', # :no\n :yes", my).len(), 1);
+        assert_eq!(param_literal(r"a\b", my), r"'a\\b'");
     }
 
     #[test]
     fn statement_under_cursor() {
         let sql = "select 1;\nselect 2;\n\nselect 3";
-        let at = |o| statement_at(sql, o).map(|r| &sql[r]);
+        let at = |o| statement_at(sql, o, PG).map(|r| &sql[r]);
         assert_eq!(at(0), Some("select 1"));
         assert_eq!(at(9), Some("select 1")); // right after the `;`
         assert_eq!(at(12), Some("select 2"));
         assert_eq!(at(20), Some("select 2")); // blank line between
         assert_eq!(at(sql.len()), Some("select 3"));
-        assert_eq!(statement_at("  ", 1), None);
+        assert_eq!(statement_at("  ", 1, PG), None);
     }
 }
 

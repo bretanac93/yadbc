@@ -76,8 +76,8 @@ impl ConnectionsView {
         let (name, host, port, user, database, ca_file, sqlite_path) = (
             input("My database"),
             input("localhost"),
-            input("5432"),
-            input("postgres"),
+            input("5432 (MySQL: 3306)"),
+            input("postgres (MySQL: root)"),
             input("Same as user"),
             input("/path/to/server-or-ca.pem"),
             input("/path/to/file.db"),
@@ -91,7 +91,7 @@ impl ConnectionsView {
         let mut choice = |items: Vec<&'static str>| {
             cx.new(|cx| SelectState::new(items, Some(IndexPath::default()), window, cx))
         };
-        let driver = choice(vec![POSTGRES, SQLITE]);
+        let driver = choice(vec![POSTGRES, MYSQL, SQLITE]);
         let ssl_mode = choice(SSL_MODES.iter().map(|(label, _)| *label).collect());
         let trust = choice(vec![TRUST_SYSTEM, TRUST_FILE, TRUST_NONE]);
         let route = choice(vec![DIRECT, THROUGH_SSH]);
@@ -103,7 +103,18 @@ impl ConnectionsView {
             cx.notify()
         };
         let subscriptions = vec![
-            cx.subscribe_in(&driver, window, rerender),
+            // A server's usual port and user follow the driver, unless changed.
+            cx.subscribe_in(&driver, window, |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, window, cx| {
+                let (port, user) = defaults(Self::chosen(&this.driver, cx));
+                let all = [defaults(POSTGRES), defaults(MYSQL)];
+                for (input, new, old) in [(&this.port, port, all.map(|d| d.0)), (&this.user, user, all.map(|d| d.1))] {
+                    if old.contains(&input.read(cx).value().as_ref()) {
+                        input.update(cx, |s, cx| s.set_value(new, window, cx));
+                    }
+                }
+                this.status = None;
+                cx.notify()
+            }),
             cx.subscribe_in(&trust, window, rerender),
             cx.subscribe_in(&route, window, rerender),
             cx.subscribe_in(&password_from, window, rerender),
@@ -412,6 +423,7 @@ impl ConnectionsView {
 impl Render for ConnectionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sqlite = Self::chosen(&self.driver, cx) == SQLITE;
+        let pgpass = Self::chosen(&self.driver, cx) == POSTGRES;
         let trust_file = Self::chosen(&self.trust, cx) == TRUST_FILE;
         let insecure = Self::chosen(&self.trust, cx) == TRUST_NONE;
         let ssh = Self::chosen(&self.route, cx) == THROUGH_SSH;
@@ -438,7 +450,7 @@ impl Render for ConnectionsView {
                     false => form.child(
                         Field::new()
                             .label("Password")
-                            .description("Empty: ~/.pgpass, if a line matches.")
+                            .when(pgpass, |field| field.description("Empty: ~/.pgpass, if a line matches."))
                             .child(Input::new(&self.password).aria_label("Password").mask_toggle()),
                     ),
                 })

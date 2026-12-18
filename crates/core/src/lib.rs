@@ -25,6 +25,7 @@ mod tls;
 #[cfg(test)]
 mod tests;
 
+pub use drivers::mysql::Mysql;
 pub use drivers::pg::Pg;
 pub use dialect::Dialect;
 pub use session::Session;

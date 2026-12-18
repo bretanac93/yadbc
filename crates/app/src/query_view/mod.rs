@@ -312,13 +312,14 @@ impl QueryView {
 
     /// Formats the selection, or all of the editor's SQL; Undo takes it back.
     fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = self.session.dialect();
         self.editor.update(cx, |e, cx| {
             let text = e.value().to_string();
             let range = match e.selected_range() {
                 r if r.is_empty() => 0..text.len(),
                 r => r,
             };
-            let formatted = yadbc_sql::format(&text[range.clone()]);
+            let formatted = yadbc_sql::format(&text[range.clone()], dialect);
             if formatted.is_empty() || formatted == text[range.clone()] {
                 return;
             }
@@ -438,7 +439,7 @@ impl QueryView {
         let range = if !selection.is_empty() {
             selection
         } else if current {
-            statement_at(&text, editor.cursor())?
+            statement_at(&text, editor.cursor(), self.session.dialect())?
         } else {
             0..text.len()
         };
@@ -455,7 +456,7 @@ impl QueryView {
         let Some((sql, _)) = self.editor_sql(true, cx) else { return };
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let Some(sql) = self.bind_parameters(sql, false, window, cx) else { return };
-        if yadbc_sql::statements(&sql).len() > 1 {
+        if yadbc_sql::statements(&sql, self.session.dialect()).len() > 1 {
             self.plan = Some(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
             return cx.notify();
         }
@@ -504,7 +505,7 @@ impl QueryView {
         };
         // An update or delete with no `where` changes every row: ask first. A
         // read-only connection would refuse it anyway.
-        let unfiltered = if browse.is_some() || self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(&sql) };
+        let unfiltered = if browse.is_some() || self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(&sql, self.session.dialect()) };
         self.confirm = None;
         if !unfiltered.is_empty() && self.confirmed.take().as_deref() != Some(sql.as_str()) {
             self.confirm = Some((what, sql, unfiltered));
@@ -744,7 +745,7 @@ impl QueryView {
                 }
                 let (sql, start) = this.editor_sql(true, cx)?;
                 // `:name` parameters aren't SQL until bound.
-                if !parameters(&sql).is_empty() {
+                if !parameters(&sql, this.session.dialect()).is_empty() {
                     return None;
                 }
                 Some((this.session.clone(), this.checker.clone(), sql, start))

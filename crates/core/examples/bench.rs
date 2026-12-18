@@ -1,6 +1,7 @@
 //! Streams big results through the same path the app reads them and reports
 //! how fast. `cargo run --release -p yadbc-core --example bench [rows]`; set
-//! YADBC_TEST_PG to a Postgres URL to include Postgres.
+//! YADBC_TEST_PG to a Postgres URL to include Postgres, YADBC_TEST_MYSQL to a
+//! `mysql://` URL for MySQL.
 
 use std::time::Instant;
 
@@ -17,6 +18,13 @@ const SQLITE_SQL: &str = "with recursive g(n) as (select 1 union all select n + 
   select n as id, 'customer ' || n as name, hex(randomblob(16)) as hash,
     datetime('now', '-' || n || ' minutes') as created, n * 1.25 as total,
     n % 3 = 0 as flag, case when n % 5 = 0 then null else n % 97 end as maybe
+  from g";
+
+const MYSQL_SQL: &str = "set cte_max_recursion_depth = {N};
+  with recursive g(n) as (select 1 union all select n + 1 from g where n < {N})
+  select n as id, concat('customer ', n) as name, md5(n) as hash,
+    now() - interval n minute as created, cast(n * 1.25 as decimal(12, 2)) as total,
+    n % 3 = 0 as flag, if(n % 5 = 0, null, n % 97) as maybe
   from g";
 
 fn rss_mb() -> u64 {
@@ -66,6 +74,10 @@ fn main() {
     if let Ok(url) = std::env::var("YADBC_TEST_PG") {
         let pg = Session::Pg(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(yadbc_core::Pg::connect_url(&url)).unwrap());
         run("postgres", &pg, &PG_SQL.replace("{N}", &n.to_string()));
+    }
+    if let Ok(url) = std::env::var("YADBC_TEST_MYSQL") {
+        let my = Session::Mysql(tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(yadbc_core::Mysql::connect_url(&url)).unwrap());
+        run("mysql", &my, &MYSQL_SQL.replace("{N}", &n.to_string()));
     }
     let _ = std::fs::remove_dir_all(dir);
 }

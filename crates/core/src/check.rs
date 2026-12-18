@@ -17,6 +17,7 @@ pub async fn check(session: &Session, sql: &str) -> Result<(), (String, Option<u
     let result = match session {
         Session::Pg(pg) => pg.check(sql.to_string()).await,
         Session::Sqlite { path, .. } => crate::drivers::sqlite::check(path.clone(), sql.to_string()).await,
+        Session::Mysql(my) => my.check(sql.to_string()).await,
         Session::Synthetic { .. } => Ok(()),
     };
     result.map_err(|(message, at)| {
@@ -28,7 +29,11 @@ pub async fn check(session: &Session, sql: &str) -> Result<(), (String, Option<u
 /// Where the object an error names ("no such column: nme") is in `sql`, for
 /// errors that don't say.
 fn named(message: &str, sql: &str) -> Option<usize> {
-    let name = message.rsplit(": ").next()?.trim().trim_matches('"');
+    find_name(message.rsplit(": ").next()?.trim().trim_matches('"'), sql)
+}
+
+/// Where `name` first appears in `sql` as a whole word.
+pub(crate) fn find_name(name: &str, sql: &str) -> Option<usize> {
     let word = |c: char| c.is_alphanumeric() || c == '_';
     if name.is_empty() || !name.chars().all(word) {
         return None;
@@ -71,6 +76,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap().execute_batch("create table yadbc_check (a int)").unwrap();
         checks(&Session::Sqlite { path: path.to_string_lossy().into(), read_only: false });
+    }
+
+    /// YADBC_TEST_MYSQL.
+    #[test]
+    fn mysql_checks() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let session = Session::Mysql(my);
+        RT.block_on(session.apply(vec!["drop table if exists yadbc_check".into(), "create table yadbc_check (a int)".into()])).unwrap();
+        checks(&session);
+        RT.block_on(session.apply(vec!["drop table yadbc_check".into()])).unwrap();
     }
 
     /// YADBC_TEST_PG.

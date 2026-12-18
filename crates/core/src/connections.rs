@@ -30,6 +30,7 @@ pub const COLORS: [&str; 6] = ["red", "yellow", "green", "cyan", "blue", "magent
 #[allow(clippy::large_enum_variant, reason = "a few per app, read from a file")]
 pub enum Kind {
     Postgres(ServerSettings),
+    Mysql(ServerSettings),
     Sqlite { path: String },
 }
 
@@ -37,7 +38,7 @@ impl Kind {
     /// How to reach the database server; None for a database file.
     pub fn server(&self) -> Option<&ServerSettings> {
         match self {
-            Kind::Postgres(s) => Some(s),
+            Kind::Postgres(s) | Kind::Mysql(s) => Some(s),
             Kind::Sqlite { .. } => None,
         }
     }
@@ -46,6 +47,7 @@ impl Kind {
     pub fn label(&self) -> &'static str {
         match self {
             Kind::Postgres(_) => "PostgreSQL",
+            Kind::Mysql(_) => "MySQL",
             Kind::Sqlite { .. } => "SQLite",
         }
     }

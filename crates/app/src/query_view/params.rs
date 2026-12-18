@@ -43,7 +43,8 @@ impl QueryView {
             return Some(sql);
         }
         let mut names: Vec<String> = vec![];
-        for (_, name) in parameters(&sql) {
+        let dialect = self.session.dialect();
+        for (_, name) in parameters(&sql, dialect) {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -55,7 +56,7 @@ impl QueryView {
             return Some(sql);
         }
         let store = self.params.read(cx);
-        match bind(&sql, |name| store.get(name)) {
+        match bind(&sql, |name| store.get(name), dialect) {
             Ok(bound) => {
                 let sql = bound.sql.clone();
                 self.bound = Some(bound);

@@ -72,7 +72,7 @@ pub fn inserts(session: &Session, schema: &str, table: &str, rows: &[Vec<Option<
         .map(|chunk| {
             let values: Vec<String> = chunk
                 .iter()
-                .map(|r| format!("({})", r.iter().map(crate::edit::literal).collect::<Vec<_>>().join(", ")))
+                .map(|r| format!("({})", r.iter().map(|v| crate::edit::literal(session.dialect(), v)).collect::<Vec<_>>().join(", ")))
                 .collect();
             into.clone() + &values.join(",\n")
         })
@@ -137,10 +137,13 @@ mod tests {
         if let Ok(url) = std::env::var("YADBC_TEST_PG") {
             sessions.push((Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap()), "public"));
         }
+        if let Some(my) = crate::tests::mysql() {
+            sessions.push((Session::Mysql(my), "yadbc_test"));
+        }
         for (session, schema) in sessions {
             let run = |sql: &str| RT.block_on(session.apply(vec![sql.into()])).unwrap();
             run("drop table if exists yadbc_csv");
-            run("create table yadbc_csv (id int primary key, note text, n numeric)");
+            run("create table yadbc_csv (id int primary key, note text, n double precision)");
             let mut csv = "note,id,n\n".to_string();
             for i in 0..1200 {
                 csv += &format!("\"line {i}, \"\"q\"\"\nnext\",{i},{}.5\n", i * 2);

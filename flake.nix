@@ -1,5 +1,5 @@
 {
-  description = "yadbc: a native SQL client (PostgreSQL, SQLite) in Rust with GPUI";
+  description = "yadbc: a native SQL client (PostgreSQL, MySQL, SQLite) in Rust with GPUI";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -102,7 +102,7 @@
             '';
 
             meta = {
-              description = "A native SQL client (PostgreSQL, SQLite) in Rust with GPUI";
+              description = "A native SQL client (PostgreSQL, MySQL, SQLite) in Rust with GPUI";
               homepage = "https://github.com/bretanac93/yadbc";
               mainProgram = "yadbc";
               platforms = pkgs.lib.platforms.linux;

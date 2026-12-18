@@ -2,7 +2,7 @@
 //! foreign keys and triggers; and functions.
 
 use crate::Session;
-use crate::drivers::{pg, sqlite};
+use crate::drivers::{mysql, pg, sqlite};
 use crate::{Event, Query, ResultSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,7 @@ impl Session {
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
         let (sql, objects) = match self {
             Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS),
+            Session::Mysql(_) => (mysql::schema::COLUMNS, mysql::schema::OBJECTS),
             Session::Sqlite { .. } => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
@@ -255,6 +256,46 @@ mod tests {
         b = Browse { filter: "id > 0 -- comment".into(), order: Some(("id".into(), true)), page: 2, ..Browse::new("main", "users") };
         assert_eq!(b.sql(&session), "select * from \"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
         RT.block_on(collect(session.query(b.sql(&session)))).unwrap();
+    }
+
+    /// YADBC_TEST_MYSQL: databases are listed as schemas, the connected one first.
+    #[test]
+    fn mysql_schema() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let session = Session::Mysql(my);
+        let setup = "drop database if exists yadbc_m;
+            create database yadbc_m;
+            create table yadbc_m.orders (id bigint, line int, note varchar(20), primary key (id, line));
+            create table yadbc_m.lines (order_id bigint, line int, foreign key (order_id, line) references yadbc_m.orders (id, line));
+            create view yadbc_m.totals as select id, count(*) n from yadbc_m.orders group by id;
+            create trigger yadbc_m.lines_touch before insert on yadbc_m.lines for each row set new.line = new.line;
+            create function yadbc_m.twice(n int) returns int deterministic return n * 2;
+            create procedure yadbc_m.noop(in n int, out m int) select 1;
+            create table if not exists yadbc_test.yadbc_schema_here (x int);";
+        RT.block_on(collect(session.query(setup.into()))).unwrap();
+        let schemas = RT.block_on(session.schema()).unwrap();
+        assert_eq!(schemas[0].name, "yadbc_test", "the connected database comes first");
+        assert!(!schemas.iter().any(|s| ["mysql", "sys", "information_schema", "performance_schema"].contains(&s.name.as_str())));
+        let s = schemas.iter().find(|s| s.name == "yadbc_m").expect("database listed");
+        let names: Vec<_> = s.tables.iter().map(|t| (t.name.as_str(), t.kind)).collect();
+        assert_eq!(names, [("lines", TableKind::Table), ("orders", TableKind::Table), ("totals", TableKind::View)]);
+        assert_eq!(
+            s.tables[1].columns,
+            [col("id", "bigint", false, true), col("line", "int", false, true), col("note", "varchar(20)", true, false)]
+        );
+        fn objs(objects: &[Object]) -> Vec<(&str, &str)> {
+            objects.iter().map(|o| (o.name.as_str(), o.detail.as_str())).collect()
+        }
+        let (lines, orders) = (&s.tables[0], &s.tables[1]);
+        assert_eq!(objs(&orders.indexes), [("PRIMARY", "unique (id, line)")]);
+        assert_eq!(objs(&lines.foreign_keys), [("lines_ibfk_1", "(order_id, line) → orders(id, line)")]);
+        assert_eq!(objs(&lines.triggers), [("lines_touch", "before insert")]);
+        assert_eq!(objs(&s.functions), [("noop(n int, out m int)", "procedure"), ("twice(n int)", "int")]);
+        assert!(s.functions[1].definition.starts_with("create function `twice`(n int) returns int\nreturn n * 2"), "{}", s.functions[1].definition);
+        // The definitions run.
+        let fk = lines.foreign_keys[0].definition.clone();
+        RT.block_on(collect(session.query(format!("alter table yadbc_m.lines drop foreign key lines_ibfk_1; {fk}")))).unwrap();
+        RT.block_on(collect(session.query("drop database yadbc_m".into()))).unwrap();
     }
 
     #[test]

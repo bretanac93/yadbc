@@ -2,12 +2,14 @@
 //! everything that differs between the drivers.
 
 use crate::connections::{Connection, Kind};
+use crate::drivers::mysql::Mysql;
 use crate::{Pg, Query};
 
 /// An open connection that queries can run on.
 #[derive(Clone)]
 pub enum Session {
     Pg(Pg),
+    Mysql(Mysql),
     /// A database file; `read_only` opens it so.
     Sqlite { path: String, read_only: bool },
     /// Generated rows for benchmarks; ignores the SQL.
@@ -20,12 +22,14 @@ impl Session {
     pub async fn fork(&self) -> Result<Session, String> {
         Ok(match self {
             Session::Pg(pg) => Session::Pg(pg.reconnect().await?),
+            Session::Mysql(my) => Session::Mysql(my.reconnect().await?),
             other => other.clone(),
         })
     }
 
     /// For Postgres: the database connected to, and the others on the server
-    /// that can be connected to. None for SQLite, whose file is the database.
+    /// that can be connected to. None for SQLite, whose file is the database, and
+    /// MySQL, whose databases are listed as schemas.
     pub async fn databases(&self) -> Option<Result<(String, Vec<String>), String>> {
         let Session::Pg(pg) = self else { return None };
         Some(pg.databases().await.map(|names| (pg.database(), names)))
@@ -53,6 +57,7 @@ impl Session {
     pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
         match &conn.kind {
             Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?)),
+            Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?)),
             Kind::Sqlite { path } => {
                 crate::drivers::sqlite::check_database(path).await?;
                 Ok(Session::Sqlite { path: path.clone(), read_only: conn.read_only })
@@ -63,6 +68,7 @@ impl Session {
     pub fn query(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query(sql),
+            Session::Mysql(my) => my.query(sql),
             Session::Sqlite { path, read_only } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, *read_only),
             Session::Synthetic { rows, cols } => crate::synthetic(*rows, *cols),
         }
@@ -73,6 +79,7 @@ impl Session {
     pub fn query_read_only(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
+            Session::Mysql(my) => my.query_read_only(sql),
             Session::Sqlite { path, .. } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, true),
             Session::Synthetic { .. } => self.query(sql),
         }
@@ -82,19 +89,25 @@ impl Session {
     pub fn dialect(&self) -> crate::Dialect {
         match self {
             Session::Pg(_) | Session::Synthetic { .. } => crate::Dialect::POSTGRES,
+            Session::Mysql(_) => crate::Dialect::MYSQL,
             Session::Sqlite { .. } => crate::Dialect::SQLITE,
         }
     }
 
     /// Whether the server closed the connection, so queries need a new session.
     pub fn is_closed(&self) -> bool {
-        matches!(self, Session::Pg(pg) if pg.is_closed())
+        match self {
+            Session::Pg(pg) => pg.is_closed(),
+            Session::Mysql(my) => my.is_closed(),
+            _ => false,
+        }
     }
 
     /// Whether writes are refused, as the connection's settings asked.
     pub fn is_read_only(&self) -> bool {
         match self {
             Session::Pg(pg) => pg.is_read_only(),
+            Session::Mysql(my) => my.is_read_only(),
             Session::Sqlite { read_only, .. } => *read_only,
             Session::Synthetic { .. } => false,
         }
@@ -108,6 +121,7 @@ impl Session {
         let sql = statements.join(";\n");
         match self {
             Session::Pg(pg) => pg.execute_atomically(sql).await,
+            Session::Mysql(my) => my.execute_atomically(sql).await,
             Session::Sqlite { path, .. } => crate::drivers::sqlite::execute_atomically(path.clone(), sql).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
@@ -192,6 +206,31 @@ mod tests {
         let session = RT.block_on(Session::open(&conn, password, None)).unwrap();
         check(&session);
         check(&RT.block_on(session.fork()).unwrap());
+    }
+
+    /// YADBC_TEST_MYSQL: a read-only MySQL connection, and a forked one, refuse writes.
+    #[test]
+    fn mysql_read_only_connections_refuse_writes() {
+        let Ok(url) = std::env::var("YADBC_TEST_MYSQL") else { return };
+        crate::tests::mysql().unwrap();
+        let opts = mysql_async::Opts::from_url(&url).unwrap();
+        let settings = crate::connections::ServerSettings {
+            host: opts.ip_or_hostname().into(),
+            port: opts.tcp_port(),
+            user: opts.user().unwrap().into(),
+            database: "yadbc_test".into(),
+            ssl_mode: SslMode::Disable,
+            ..crate::connections::ServerSettings::default()
+        };
+        let mut conn = Connection::new("my".into(), Kind::Mysql(settings));
+        conn.read_only = true;
+        let session = RT.block_on(Session::open(&conn, opts.pass().map(String::from), None)).unwrap();
+        for session in [session.clone(), RT.block_on(session.fork()).unwrap()] {
+            assert!(session.is_read_only());
+            assert!(RT.block_on(crate::schema::collect(session.query("select 1; select 2".into()))).is_ok());
+            let error = RT.block_on(crate::schema::collect(session.query("create table yadbc_ro (x int)".into()))).err().expect("refused");
+            assert!(error.contains("READ ONLY"), "{error}");
+        }
     }
 
     #[test]

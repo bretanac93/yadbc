@@ -1,10 +1,9 @@
 //! How each database spells the SQL that yadbc writes for you: table pages,
-//! edits, CSV imports, a table's DDL, names inserted by autocomplete.
+//! edits, CSV imports, a table's DDL, names inserted by autocomplete; and how
+//! the editor reads its scripts: where statements end, which text is quoted.
 //!
 //! Plain data, one constant per driver; [`crate::Session::dialect`] gives a
-//! session's. What's the same everywhere isn't here: `limit`/`offset` paging,
-//! and string literals with `''` for a quote (a driver whose server reads
-//! backslashes in strings, as MySQL does, turns that off when it connects).
+//! session's. What's the same everywhere isn't here: `limit`/`offset` paging.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dialect {
@@ -13,11 +12,28 @@ pub struct Dialect {
     /// Whether table names are written with their schema. Not on SQLite,
     /// whose one schema here is "main".
     pub schemas: bool,
+    /// Whether a backslash in a string escapes the next character, as in MySQL.
+    pub backslash_escapes: bool,
+    /// Whether `#` starts a comment, as in MySQL.
+    pub hash_comments: bool,
+    /// Whether `$tag$ … $tag$` quotes text, as in Postgres. Elsewhere `$` can be in names.
+    pub dollar_quotes: bool,
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true };
-    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false };
+    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, dollar_quotes: true };
+    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, dollar_quotes: false };
+    /// A MySQL "database" is what the others call a schema.
+    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, dollar_quotes: false };
+
+    /// `text` as a string literal.
+    pub fn literal(&self, text: &str) -> String {
+        let text = text.replace('\'', "''");
+        match self.backslash_escapes {
+            true => format!("'{}'", text.replace('\\', "\\\\")),
+            false => format!("'{text}'"),
+        }
+    }
 
     /// `name` quoted, inner quotes doubled.
     pub fn ident(&self, name: &str) -> String {
@@ -43,7 +59,8 @@ mod tests {
         assert_eq!(Dialect::POSTGRES.ident(r#"we"ird"#), r#""we""ird""#);
         assert_eq!(Dialect::POSTGRES.table("s", "t"), r#""s"."t""#);
         assert_eq!(Dialect::SQLITE.table("main", "t"), r#""t""#);
-        let backtick = Dialect { quote: '`', schemas: true };
-        assert_eq!(backtick.table("db", "a`b"), "`db`.`a``b`");
+        assert_eq!(Dialect::MYSQL.table("db", "a`b"), "`db`.`a``b`");
+        assert_eq!(Dialect::POSTGRES.literal(r"it's C:\"), r"'it''s C:\'");
+        assert_eq!(Dialect::MYSQL.literal(r"it's C:\"), r"'it''s C:\\'");
     }
 }

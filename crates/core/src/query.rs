@@ -35,6 +35,7 @@ pub(crate) enum Interrupt {
     None,
     Pg(tokio_postgres::CancelToken, Tls),
     Sqlite(rusqlite::InterruptHandle),
+    Mysql(mysql_async::Opts, u32),
 }
 
 impl Query {
@@ -55,6 +56,7 @@ impl Query {
                 });
             }
             Interrupt::Sqlite(handle) => handle.interrupt(),
+            Interrupt::Mysql(opts, id) => crate::drivers::mysql::cancel(opts.clone(), *id),
         }
     }
 }
