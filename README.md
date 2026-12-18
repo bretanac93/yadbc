@@ -54,10 +54,12 @@ claude mcp add yadbc -- "$PWD/target/release/yadbc-mcp"
 
 ## Layout
 
-- `crates/core`: drivers, chunked result storage, saved connections. No UI.
+- `crates/core`: drivers, chunked result storage, saved connections. No UI. `Session` is an open connection and routes each call to its driver (`pg.rs`, `sqlite.rs`); `query.rs` streams a running query's events, `result.rs` stores them.
 - `crates/sql`: SQL text understanding: statements, `:name` parameters, autocomplete (tree-sitter for the tables a statement uses). No UI.
 - `crates/mcp`: the MCP server, on top of core.
-- `crates/app`: the GPUI app (`gpui-kit`). `query_view/` holds a tab: grid, parameters, editing, rendering.
+- `crates/app`: the GPUI app (`gpui-kit`). `query_view/` holds a tab: grid, parameters, editing, rendering, and `Execution`, a run's state with no UI. `vim/` is vim mode: the key logic on plain text, and the editor glue. `connection_form.rs` checks the connection form's values.
+
+The rule throughout: logic that can be plain data in, data out (query runs, vim keys, the connection form, SQL parsing) lives apart from the UI and has tests; views only move values between it and their widgets.
 
 ## Tests
 

@@ -9,9 +9,9 @@ use gpui_kit::component::input::{
 use gpui_kit::component::*;
 use gpui_kit::*;
 
-use crate::vim::{self, Action, Mode, Vim};
+use super::{Action, Mode, Vim, app as vim};
 
-pub(super) struct VimCursor {
+pub struct VimCursor {
     vim: Vim,
     /// Normal mode's block cursor: the kit's caret is a 1px line, so a fill over the character.
     block: RangeDecorationCollection,
@@ -26,7 +26,7 @@ pub(super) struct VimCursor {
 }
 
 impl VimCursor {
-    pub(super) fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
+    pub fn new(editor: &Entity<EditorState>, cx: &mut App) -> Self {
         let (block, block_text) = editor.update(cx, |e, cx| {
             (e.create_range_decorations_collection(vec![], cx), e.create_decorations_collection(vec![], cx))
         });
@@ -34,16 +34,16 @@ impl VimCursor {
     }
 
     /// Mode and pending keys, for the toolbar.
-    pub(super) fn label(&self) -> String {
+    pub fn label(&self) -> String {
         format!("{} {}", self.vim.mode.label(), self.vim.pending())
     }
 
-    pub(super) fn is_bare(&self) -> bool {
+    pub fn is_bare(&self) -> bool {
         self.bare
     }
 
     /// A key typed in the focused editor; true if the toolbar label or the bare block changed.
-    pub(super) fn key(&mut self, ev: &KeystrokeEvent, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
+    pub fn key(&mut self, ev: &KeystrokeEvent, editor: &Entity<EditorState>, window: &mut Window, cx: &mut App) -> bool {
         if !vim::enabled(cx) || !editor.focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -74,7 +74,7 @@ impl VimCursor {
     }
 
     /// Puts the block where the editor's cursor is; true if the bare block came or went.
-    pub(super) fn follow(&mut self, editor: &Entity<EditorState>, cx: &mut App) -> bool {
+    pub fn follow(&mut self, editor: &Entity<EditorState>, cx: &mut App) -> bool {
         let mut at_range = None;
         let normal = vim::enabled(cx) && self.vim.mode == Mode::Normal;
         if normal {
@@ -103,7 +103,7 @@ impl VimCursor {
     /// The block where there's no character to cover: one character wide at the
     /// editor's caret, painted after the editor so the caret (in the same color)
     /// disappears under it.
-    pub(super) fn bare_block(editor: &Entity<EditorState>, cx: &App) -> impl IntoElement {
+    pub fn bare_block(editor: &Entity<EditorState>, cx: &App) -> impl IntoElement {
         let editor = editor.clone();
         let (color, family, size) = (cx.theme().caret, cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
         canvas(

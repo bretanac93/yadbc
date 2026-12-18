@@ -33,11 +33,10 @@ mod execution;
 mod grid;
 mod params;
 mod render;
-mod vim_cursor;
 
 use execution::{Execution, Step};
 use grid::Grid;
-use vim_cursor::VimCursor;
+use crate::vim::VimCursor;
 pub use params::ParamStore;
 
 /// Rows loaded before a query pauses for "Load more". The database waits,
