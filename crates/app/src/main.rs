@@ -20,7 +20,7 @@ use history_panel::Recorder;
 use workspace::{Back, Workspace};
 use yadbc_core::history::{self, History};
 use yadbc_core::Pg;
-use yadbc_core::connections::Session;
+use yadbc_core::Session;
 
 /// gpui-kit's assets, plus the few Lucide icons it doesn't embed.
 struct Assets;

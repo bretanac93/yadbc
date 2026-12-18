@@ -11,7 +11,8 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::{ClientCert, Trust};
-use yadbc_core::connections::{self, Connection, Kind, PgSettings, Session, SslMode};
+use yadbc_core::Session;
+use yadbc_core::connections::{self, Connection, Kind, PgSettings, SslMode};
 use yadbc_core::ssh::SshSettings;
 
 const POSTGRES: &str = "PostgreSQL";

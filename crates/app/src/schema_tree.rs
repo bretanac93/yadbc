@@ -10,7 +10,7 @@ use gpui_kit::component::list::ListItem;
 use gpui_kit::component::tree::{TreeItem, TreeState, tree};
 use gpui_kit::component::*;
 use gpui_kit::*;
-use yadbc_core::connections::Session;
+use yadbc_core::Session;
 use yadbc_core::schema::{Object, Schema, TableKind};
 
 use crate::history_panel::OpenSql;

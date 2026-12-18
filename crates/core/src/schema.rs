@@ -1,7 +1,7 @@
 //! What's in a database: schemas, tables and views, and their columns, indexes,
 //! foreign keys and triggers; and functions.
 
-use crate::connections::Session;
+use crate::Session;
 use crate::{Event, Query, ResultSet};
 
 #[derive(Clone, Debug, PartialEq)]

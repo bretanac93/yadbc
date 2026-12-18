@@ -7,7 +7,8 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 use yadbc_core::Event;
-use yadbc_core::connections::{self, Connection, Kind, Session};
+use yadbc_core::Session;
+use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 
 const DEFAULT_ROWS: u64 = 100;

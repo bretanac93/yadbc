@@ -9,6 +9,7 @@ pub mod history;
 pub mod params;
 pub mod schema;
 pub mod scripts;
+pub mod session;
 pub mod settings;
 pub mod ssh;
 
@@ -21,6 +22,7 @@ mod tls;
 mod tests;
 
 pub use pg::Pg;
+pub use session::Session;
 pub use query::{Query, synthetic};
 pub use result::{Chunk, Event, ResultSet};
 pub use sqlite::sqlite;

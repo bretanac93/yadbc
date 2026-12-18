@@ -5,6 +5,7 @@ use std::thread;
 
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
+use crate::connections::{PgSettings, SslMode};
 use crate::{auth, ssh};
 
 /// Postgres reports a 1-based character position; turn it into a byte offset.
@@ -47,6 +48,49 @@ pub struct Pg {
 }
 
 impl Pg {
+    /// Connects with saved settings: the password from the command, else
+    /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
+    /// (`ssh_secret` is its key's passphrase or password). Awaitable from any executor.
+    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>) -> Result<Pg, String> {
+        let mut config = tokio_postgres::Config::new();
+        config.host(&s.host).user(&s.user).ssl_mode(match s.ssl_mode {
+            SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+            SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+            SslMode::Require => tokio_postgres::config::SslMode::Require,
+        });
+        if !s.database.is_empty() {
+            config.dbname(&s.database);
+        }
+        let password = match &s.password_command {
+            Some(command) => {
+                let command = command.clone();
+                let run = crate::query::RT.spawn_blocking(move || crate::auth::run_password_command(&command));
+                Some(run.await.map_err(|e| e.to_string())??)
+            }
+            None => password.or_else(|| {
+                let database = if s.database.is_empty() { &s.user } else { &s.database };
+                crate::auth::pgpass(&crate::auth::pgpass_path(), &s.host, s.port, database, &s.user)
+            }),
+        };
+        if let Some(pw) = password {
+            config.password(pw);
+        }
+        let client = s.client_cert.as_ref();
+        let pg = match &s.ssh {
+            Some(tunnel) => {
+                let tunnel = ssh::open(tunnel, ssh_secret, s.host.clone(), s.port).await?;
+                Pg::connect_via(config, &s.trust, client, tunnel).await
+            }
+            None => Pg::connect_tls(config.port(s.port).clone(), &s.trust, client).await,
+        };
+        let pg = pg.map_err(|e| match e.contains("password missing") {
+            true => format!("The server wants a password. Enter it, or add a line for it to {} (readable only by you).", crate::auth::pgpass_path().display()),
+            false => e,
+        })?;
+        Ok(pg.with_password_command(s.password_command.clone()))
+    
+    }
+
     /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the
     /// default, or `require`). Awaitable from any executor.
     pub async fn connect(config: tokio_postgres::Config, trust: &Trust) -> Result<Pg, String> {

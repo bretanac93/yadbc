@@ -8,7 +8,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::connections::Session;
+use yadbc_core::Session;
 
 use crate::history_panel::{HistoryPanel, OpenSql, Recorder};
 use std::path::PathBuf;

@@ -2,6 +2,7 @@
 
 use std::thread;
 
+use crate::Event;
 use crate::query::{Interrupt, Query, RT, Sink};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
@@ -89,4 +90,15 @@ pub(crate) async fn execute_atomically(path: String, sql: String) -> Result<(), 
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
+}
+
+/// Fails unless the file at `path` exists and is a SQLite database. Awaitable from any executor.
+pub(crate) async fn check_database(path: &str) -> Result<(), String> {
+    let query = sqlite(path.to_string(), "select count(*) from sqlite_master".into());
+    while let Ok(ev) = query.events.recv().await {
+        if let Event::Error { message, .. } = ev {
+            return Err(message);
+        }
+    }
+    Ok(())
 }

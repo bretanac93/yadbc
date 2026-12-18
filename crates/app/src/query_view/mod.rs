@@ -14,7 +14,7 @@ use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, T
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::connections::Session;
+use yadbc_core::Session;
 use yadbc_core::edit::change_sql;
 use yadbc_core::history::{self, Entry};
 use yadbc_core::schema::{Browse, TableKind};

@@ -1,6 +1,6 @@
 //! Changes to table rows, turned into SQL and applied in one transaction.
 
-use crate::connections::Session;
+use crate::Session;
 use crate::schema::{qualified, quote_ident};
 
 /// A cell value: `None` is NULL.
@@ -41,18 +41,6 @@ pub fn change_sql(session: &Session, schema: &str, table: &str, change: &Change)
             let cols = values.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");
             let vals = values.iter().map(|(_, v)| literal(v)).collect::<Vec<_>>().join(", ");
             format!("insert into {t} ({cols}) values ({vals})")
-        }
-    }
-}
-
-impl Session {
-    /// Runs `statements` in one transaction: all of them, or none if one fails.
-    pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
-        let sql = statements.join(";\n");
-        match self {
-            Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Sqlite(path) => crate::sqlite::execute_atomically(path.clone(), sql).await,
-            Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
     }
 }
