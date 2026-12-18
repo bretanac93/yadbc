@@ -50,6 +50,18 @@ pub struct Pg {
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
 
 impl Pg {
+    /// Prepares `sql` without running it: the server parses it and checks names
+    /// and types. Err is the server's message and where in `sql` it points.
+    pub(crate) async fn check(&self, sql: String) -> Result<(), (String, Option<usize>)> {
+        let client = self.client.clone();
+        RT.spawn(async move {
+            // Dropping the statement closes it on the server.
+            client.prepare(&sql).await.map(drop).map_err(|e| (pg_position(&e, &sql), pg_err(e)))
+        })
+        .await
+        .map_err(|e| (e.to_string(), None))?
+        .map_err(|(at, message)| (message, at))
+    }
     /// Connects with saved settings: the password from the command, else
     /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
     /// (`ssh_secret` is its key's passphrase or password). With `read_only` the

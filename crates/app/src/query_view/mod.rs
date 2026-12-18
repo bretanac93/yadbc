@@ -58,6 +58,9 @@ pub enum TabEvent {
     OpenSql(String),
 }
 
+/// How long typing pauses before the statement under the cursor is checked.
+const CHECK_AFTER: Duration = Duration::from_millis(400);
+
 /// How long typing pauses before the script is written.
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
 
@@ -98,6 +101,10 @@ pub struct QueryView {
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Option<Result<yadbc_core::explain::Plan, String>>,
     _explaining: Option<Task<()>>,
+    /// Checks statements as they're typed, on a connection of its own: a failed
+    /// check would abort a transaction the user has open on theirs.
+    checker: Option<Session>,
+    _check: Option<Task<()>>,
     /// Browsing: the rows (0), the table's structure (1) or its SQL (2).
     table_view: usize,
     /// The browsed table's structure, once loaded.
@@ -157,6 +164,7 @@ impl QueryView {
             InputEvent::Change => {
                 this.clear_error_mark(cx);
                 this.autosave(cx);
+                this.schedule_check(cx);
             }
             _ => {}
         });
@@ -250,6 +258,8 @@ impl QueryView {
             plan: None,
             _explaining: None,
             table_view: 0,
+            checker: None,
+            _check: None,
             structure: None,
             _structure_task: None,
             ddl: None,
@@ -717,8 +727,52 @@ impl QueryView {
     }
 
     /// Underlines the word the error points at.
-    fn mark_error(&mut self, at: usize, cx: &mut Context<Self>) {
-        let message = self.exec.error().unwrap_or_default().to_string();
+    /// Once typing pauses, has the database check the statement under the
+    /// cursor and underlines what it finds wrong.
+    fn schedule_check(&mut self, cx: &mut Context<Self>) {
+        self._check = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CHECK_AFTER).await;
+            let Ok(Some((session, checker, sql, start))) = this.update(cx, |this, cx| {
+                if this.running() || this.exec.is_paused() {
+                    return None;
+                }
+                let (sql, start) = this.editor_sql(true, cx)?;
+                // `:name` parameters aren't SQL until bound.
+                if !parameters(&sql).is_empty() {
+                    return None;
+                }
+                Some((this.session.clone(), this.checker.clone(), sql, start))
+            }) else {
+                return;
+            };
+            let checker = match checker {
+                Some(c) => c,
+                None => match session.fork().await {
+                    Ok(c) => {
+                        let _ = this.update(cx, |this, _| this.checker = Some(c.clone()));
+                        c
+                    }
+                    Err(_) => return,
+                },
+            };
+            let Err((message, at)) = yadbc_core::check::check(&checker, &sql).await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let text = this.editor.read(cx).value();
+                // Typing went on: the result is about text that's gone.
+                if text.get(start..start + sql.len()) != Some(sql.as_str()) || this.running() {
+                    return;
+                }
+                // Probably made by an earlier statement that hasn't run yet.
+                let missing = ["does not exist", "no such table", "no such column"].iter().any(|m| message.contains(m));
+                if missing && text.to_lowercase().contains("create ") {
+                    return;
+                }
+                this.mark_error(start + at.unwrap_or(0), message, cx);
+            });
+        }));
+    }
+
+    fn mark_error(&mut self, at: usize, message: String, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| {
             let text = e.text().clone();
             let at = at.min(text.len());
@@ -787,11 +841,11 @@ impl QueryView {
                     }
                 }
                 Step::Ended { error: Some((message, at)), .. } => {
-                    self.record(None, Some(message), cx);
+                    self.record(None, Some(message.clone()), cx);
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
                     self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {
-                        self.mark_error(at, cx);
+                        self.mark_error(at, message, cx);
                     }
                 }
             }

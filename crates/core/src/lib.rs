@@ -2,6 +2,7 @@
 //! future MCP server can all share it.
 
 pub mod auth;
+pub mod check;
 pub mod connections;
 pub mod csv;
 pub mod edit;
