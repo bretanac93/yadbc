@@ -25,3 +25,9 @@ cargo fmt --all --check
 Formatting is advisory while existing files differ from rustfmt. Avoid unrelated
 formatting changes. For database changes, use a disposable database and see the
 [optional PostgreSQL tests](README.md#tests). Mention any checks you skipped.
+
+## Licensing
+
+Unless you explicitly state otherwise, you submit contributions under the
+[Apache License 2.0](LICENSE). Only submit work you have permission to license.
+See [NOTICE](NOTICE) for attribution and exceptions.

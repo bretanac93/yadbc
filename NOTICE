@@ -1,0 +1,10 @@
+yadbc
+Copyright 2026 Cesar Bretana
+https://github.com/bretanac93/yadbc
+
+Cesar Bretana licenses his contributions to yadbc under the Apache License,
+Version 2.0. New contributions are covered as described in CONTRIBUTING.md.
+
+This grant excludes Luis Ángel Méndez Gort's Nix contribution in PR #2
+(flake.nix, flake.lock and the related README.md and .gitignore changes).
+The Lucide icons retain their own license in crates/app/assets/icons/LICENSE-LUCIDE.
