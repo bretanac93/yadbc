@@ -183,7 +183,12 @@ async fn authenticate(handle: &mut client::Handle<Client>, ssh: &SshSettings, se
             false => Err(format!("The SSH server didn't accept {} for {user}.", path.display())),
         };
     }
-    if let Ok(mut agent) = AgentClient::connect_env().await
+    // Windows' own OpenSSH agent listens on this pipe; SSH_AUTH_SOCK isn't set there.
+    #[cfg(windows)]
+    let agent = AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await;
+    #[cfg(not(windows))]
+    let agent = AgentClient::connect_env().await;
+    if let Ok(mut agent) = agent
         && let Ok(identities) = agent.request_identities().await
     {
         for id in identities {
