@@ -16,7 +16,7 @@ impl QueryView {
             .ghost()
             .label("Back to results")
             .on_click(cx.listener(|this, _, _, cx| {
-                (this.plan, this._explaining) = (None, None);
+                this.plan = Load::Idle;
                 cx.notify();
             }));
         let header = |summary: String| {

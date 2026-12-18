@@ -100,14 +100,14 @@ impl Render for QueryView {
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
                                 _ if self.browse.is_some() && self.table_view > 0 => fill(self.render_structure(cx)),
-                                (Some(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
-                                (None, _) if self._explaining.is_some() => div()
+                                (Load::Ready(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
+                                (Load::Loading(_), _) => div()
                                     .p_3()
                                     .text_color(cx.theme().muted_foreground)
                                     .child("Explaining…")
                                     .into_any_element(),
-                                (None, Some(message)) => self.render_error(message, cx).into_any_element(),
-                                (None, None) => div()
+                                (Load::Idle, Some(message)) => self.render_error(message, cx).into_any_element(),
+                                (Load::Idle, None) => div()
                                     .flex_1()
                                     .min_h_0()
                                     .font_family(cx.theme().mono_font_family.clone())

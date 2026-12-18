@@ -65,6 +65,24 @@ const CHECK_AFTER: Duration = Duration::from_millis(400);
 /// How long typing pauses before the script is written.
 const AUTOSAVE_AFTER: Duration = Duration::from_millis(500);
 
+/// Something the tab loads in the background: Explain's plan, a table's
+/// structure. One value, so a result can't sit beside a load still running.
+pub(super) enum Load<T> {
+    Idle,
+    /// Dropping the task (going back to Idle) stops it.
+    Loading(#[allow(dead_code, reason = "held, not read")] Task<()>),
+    Ready(Result<T, String>),
+}
+
+impl<T> Load<T> {
+    fn loaded(&self) -> Option<&T> {
+        match self {
+            Load::Ready(Ok(t)) => Some(t),
+            _ => None,
+        }
+    }
+}
+
 pub struct QueryView {
     session: Session,
     recorder: Option<Recorder>,
@@ -100,8 +118,7 @@ pub struct QueryView {
     /// SQL the user chose to run anyway; it runs without asking again.
     confirmed: Option<String>,
     /// The last Explain's plan, shown instead of the results until something runs.
-    plan: Option<Result<yadbc_core::explain::Plan, String>>,
-    _explaining: Option<Task<()>>,
+    plan: Load<yadbc_core::explain::Plan>,
     /// Checks statements as they're typed, on a connection of its own: a failed
     /// check would abort a transaction the user has open on theirs.
     checker: Option<Session>,
@@ -109,8 +126,7 @@ pub struct QueryView {
     /// Browsing: the rows (0), the table's structure (1) or its SQL (2).
     table_view: usize,
     /// The browsed table's structure, once loaded.
-    structure: Option<Result<yadbc_core::structure::Structure, String>>,
-    _structure_task: Option<Task<()>>,
+    structure: Load<yadbc_core::structure::Structure>,
     /// The structure's SQL, read-only.
     ddl: Option<Entity<EditorState>>,
     /// Browsing a table page by page, rather than running the editor's SQL.
@@ -259,13 +275,11 @@ impl QueryView {
             run_after: None,
             confirm: None,
             confirmed: None,
-            plan: None,
-            _explaining: None,
+            plan: Load::Idle,
             table_view: 0,
             checker: None,
             _check: None,
-            structure: None,
-            _structure_task: None,
+            structure: Load::Idle,
             ddl: None,
             browse: None,
             filter,
@@ -406,7 +420,7 @@ impl QueryView {
         if let Some(browse) = &mut self.browse {
             browse.order = sort;
         }
-        (self.structure, self._structure_task) = (None, None);
+        self.structure = Load::Idle;
         if self.table_view > 0 {
             self.load_structure(window, cx);
         }
@@ -458,15 +472,14 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let Some(sql) = self.bind_parameters(sql, false, window, cx) else { return };
         if yadbc_sql::statements(&sql, self.session.dialect()).len() > 1 {
-            self.plan = Some(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
+            self.plan = Load::Ready(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
             return cx.notify();
         }
-        self.plan = None;
         let session = self.session.clone();
-        self._explaining = Some(cx.spawn(async move |this, cx| {
+        self.plan = Load::Loading(cx.spawn(async move |this, cx| {
             let plan = yadbc_core::explain::explain(&session, &sql).await;
             let _ = this.update(cx, |this, cx| {
-                this.plan = Some(plan);
+                this.plan = Load::Ready(plan);
                 cx.notify();
             });
         }));
@@ -514,7 +527,7 @@ impl QueryView {
             return;
         }
         self.last_run = what;
-        (self.plan, self._explaining) = (None, None);
+        self.plan = Load::Idle;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
             Some(sql) => sql,

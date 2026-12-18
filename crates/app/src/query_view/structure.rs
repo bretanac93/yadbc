@@ -11,7 +11,7 @@ impl QueryView {
     /// structure once.
     pub(super) fn show_table_view(&mut self, view: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.table_view = view;
-        if view > 0 && self.structure.is_none() && self._structure_task.is_none() {
+        if view > 0 && matches!(self.structure, Load::Idle) {
             self.load_structure(window, cx);
         }
         cx.notify();
@@ -20,7 +20,7 @@ impl QueryView {
     pub(super) fn load_structure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(browse) = &self.browse else { return };
         let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
-        self._structure_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.structure = Load::Loading(cx.spawn_in(window, async move |this, cx| {
             let structure = yadbc_core::structure::structure(&session, &schema, &table).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if let Ok(s) = &structure {
@@ -30,8 +30,7 @@ impl QueryView {
                     });
                     editor.update(cx, |e, cx| e.set_value(ddl, window, cx));
                 }
-                this.structure = Some(structure);
-                this._structure_task = None;
+                this.structure = Load::Ready(structure);
                 cx.notify();
             });
         }));
@@ -39,16 +38,16 @@ impl QueryView {
 
     /// Copy and open the structure's SQL, for the bar above it.
     pub(super) fn structure_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loaded = matches!(self.structure, Some(Ok(_)));
+        let loaded = self.structure.loaded().is_some();
         h_flex()
             .gap_1()
             .child(Button::new("copy-ddl").small().ghost().label("Copy SQL").disabled(!loaded).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(Ok(s)) = &this.structure {
+                if let Some(s) = this.structure.loaded() {
                     cx.write_to_clipboard(ClipboardItem::new_string(s.ddl.clone()));
                 }
             })))
             .child(Button::new("open-ddl").small().ghost().label("Open in new tab").disabled(!loaded).on_click(cx.listener(|this, _, _, cx| {
-                if let Some(Ok(s)) = &this.structure {
+                if let Some(s) = this.structure.loaded() {
                     cx.emit(TabEvent::OpenSql(s.ddl.clone()));
                 }
             })))
@@ -57,9 +56,11 @@ impl QueryView {
     pub(super) fn render_structure(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let structure = match &self.structure {
-            None => return div().p_3().text_color(theme.muted_foreground).child("Loading the structure…").into_any_element(),
-            Some(Err(e)) => return div().p_3().text_color(theme.danger).child(e.clone()).into_any_element(),
-            Some(Ok(s)) => s,
+            Load::Idle | Load::Loading(_) => {
+                return div().p_3().text_color(theme.muted_foreground).child("Loading the structure…").into_any_element();
+            }
+            Load::Ready(Err(e)) => return div().p_3().text_color(theme.danger).child(e.clone()).into_any_element(),
+            Load::Ready(Ok(s)) => s,
         };
         if self.table_view == 2 {
             return match &self.ddl {
