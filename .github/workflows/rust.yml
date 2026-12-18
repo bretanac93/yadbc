@@ -39,7 +39,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_INCREMENTAL: 0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Install Linux build dependencies
@@ -65,7 +65,7 @@ jobs:
           mkdir yadbc
           cp target/release/{yadbc,yadbc-mcp}"$suffix" LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
           tar -czf "yadbc-$RUNNER_OS-$RUNNER_ARCH.tar.gz" yadbc
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.ref_type == 'tag'
         with:
           name: yadbc-${{ runner.os }}-${{ runner.arch }}
@@ -80,7 +80,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
       - name: Publish binaries and checksums

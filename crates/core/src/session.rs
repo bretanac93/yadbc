@@ -188,6 +188,8 @@ mod tests {
 
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
         let config: tokio_postgres::Config = url.parse().unwrap();
+        // Windows has no Unix-socket hosts, so there the pattern can't fail.
+        #[cfg_attr(windows, allow(irrefutable_let_patterns))]
         let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else { panic!("TCP host") };
         let pg = ServerSettings {
             host: host.clone(),
