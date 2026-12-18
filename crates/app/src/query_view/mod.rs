@@ -108,6 +108,11 @@ pub struct QueryView {
     changes_schema: bool,
     _reader: Option<Task<()>>,
     vim: crate::vim::Vim,
+    /// Normal mode's block cursor: the kit's caret is a 1px line, so a fill over the character.
+    vim_block: gpui_kit::component::input::RangeDecorationCollection,
+    /// What `vim_block` shows now. Setting it notifies the editor, which calls us
+    /// again, so only set it when it changes.
+    vim_block_at: Option<std::ops::Range<usize>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -200,6 +205,9 @@ impl QueryView {
             }),
             _ => {}
         });
+        let vim_block = editor.update(cx, |e, cx| e.create_range_decorations_collection(vec![], cx));
+        // Cursor moves by mouse or arrows too, so follow every editor change.
+        let follow_cursor = cx.observe(&editor, |this, _, cx| this.update_vim_block(cx));
         Self {
             session,
             recorder,
@@ -237,7 +245,11 @@ impl QueryView {
             changes_schema: false,
             _reader: None,
             vim: Default::default(),
+            vim_block,
+            vim_block_at: None,
             _subscriptions: vec![
+                follow_cursor,
+                cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
                 {
                     // Before the editor's own key bindings, so normal mode can take keys like Enter.
                     let weak = cx.entity().downgrade();
@@ -759,6 +771,27 @@ impl QueryView {
         if before != (self.vim.mode, self.vim.pending()) {
             cx.notify();
         }
+        self.update_vim_block(cx);
+    }
+
+    fn update_vim_block(&mut self, cx: &mut Context<Self>) {
+        use gpui_kit::component::input::{RangeDecoration, RangeDecorationStyle};
+        let mut at_range = None;
+        if crate::vim::enabled(cx) && self.vim.mode == crate::vim::Mode::Normal {
+            let editor = self.editor.read(cx);
+            let (text, at) = (editor.text(), editor.cursor());
+            // Nothing to cover on an empty line or at the end: the thin caret shows there.
+            if let Some(c) = (at < text.len()).then(|| text.char(at)).filter(|c| *c != '\n') {
+                at_range = Some(at..at + c.len_utf8());
+            }
+        }
+        if at_range == self.vim_block_at {
+            return;
+        }
+        self.vim_block_at = at_range.clone();
+        let color = cx.theme().caret.opacity(0.45);
+        let blocks = at_range.map(|r| RangeDecoration::new(r).with_style(RangeDecorationStyle::Fill).with_color(color));
+        self.vim_block.set(blocks.into_iter().collect(), cx);
     }
 }
 
