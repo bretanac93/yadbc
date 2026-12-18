@@ -670,7 +670,10 @@ impl QueryView {
     fn layout_place(&self) -> Option<(PathBuf, String)> {
         let browse = self.browse.as_ref()?;
         let connection = &self.recorder.as_ref()?.connection;
-        Some((yadbc_core::layout::path(connection), yadbc_core::layout::key(&browse.schema, &browse.table)))
+        let key = yadbc_core::layout::key(&browse.schema, &browse.table);
+        // One saved connection reaches every database on its server.
+        let key = self.session.database().map_or(key.clone(), |db| format!("{db}/{key}"));
+        Some((yadbc_core::layout::path(connection), key))
     }
 
     fn saved_layout(&self) -> yadbc_core::layout::TableLayout {

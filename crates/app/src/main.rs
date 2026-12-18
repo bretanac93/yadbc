@@ -65,6 +65,7 @@ struct Shell {
     /// `None` if the history file couldn't be opened; queries still run.
     history: Option<Arc<History>>,
     _subscription: Option<Subscription>,
+    _reopen: Option<Subscription>,
 }
 
 impl Shell {
@@ -88,9 +89,15 @@ impl Shell {
     ) {
         // History and scripts belong to a saved connection.
         let recorder = saved.as_ref().zip(self.history.clone()).map(|(c, history)| Recorder { history, connection: c.id.clone() });
+        let (name_for_reopen, saved_for_reopen) = (name.clone(), saved.clone());
         let view = cx.new(|cx| Workspace::new(session, name, sql, saved, recorder, window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
             this.show_connections(window, cx);
+        }));
+        // Another database on the same server: the same connection, opened again.
+        let (name, saved) = (name_for_reopen, saved_for_reopen);
+        self._reopen = Some(cx.subscribe_in(&view, window, move |this, _, ev: &workspace::Reopen, window, cx| {
+            this.show_query(ev.0.clone(), name.clone(), None, saved.clone(), window, cx);
         }));
         self.screen = Screen::Query(view);
         cx.notify();
@@ -197,7 +204,7 @@ fn main() {
                     }
                 })
                 .detach();
-                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None };
+                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None, _reopen: None };
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
                     Start::Query { title, open, sql } => {

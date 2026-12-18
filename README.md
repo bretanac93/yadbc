@@ -37,6 +37,8 @@ Tables with a primary key can be edited while browsing: double-click a cell to c
 
 Set `YADBC_FPS=1` to show the frame-time overlay.
 
+On Postgres, a **Database** picker next to the connection's name lists the server's other databases you may connect to; picking one opens the workspace again on it, with the same credentials, TLS and SSH tunnel (and read-only, if set). Tabs, scripts and history stay with the saved connection; remembered table layouts are kept per database.
+
 Production safety, per connection: a **Color** draws a strip across the top of its tabs (and a dot in the list), so production stands out. **Read-only** makes the database refuse writes: Postgres connections start every transaction read-only (`default_transaction_read_only`, new tabs included), SQLite files open read-only, and tables can't be edited. On any connection, an `update` or `delete` with no `where` waits for "Run anyway" before it runs.
 
 Saved connections live in `~/.config/yadbc/connections.toml`; passwords live in the OS keyring (Secret Service on Linux), never in that file.

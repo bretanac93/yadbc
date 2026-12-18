@@ -36,6 +36,12 @@ pub fn bind_keys(cx: &mut App) {
 /// Asks the shell to go back to the connections screen.
 pub struct Back;
 
+/// Asks the shell to open the workspace again on this session: the same
+/// connection, another database.
+pub struct Reopen(pub Session);
+
+type DatabasePicker = Entity<gpui_kit::component::select::SelectState<Vec<SharedString>>>;
+
 /// What a new tab starts with.
 enum Opening {
     /// A new query tab, in a new script when there's a scripts folder. Runs the SQL if `run`.
@@ -73,9 +79,15 @@ pub struct Workspace {
     error: Option<String>,
     _opening: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
+    /// Postgres: the server's databases, to switch to another.
+    databases: Option<DatabasePicker>,
+    /// Why switching databases failed.
+    switch_error: Option<String>,
+    _switching: Option<Task<()>>,
 }
 
 impl EventEmitter<Back> for Workspace {}
+impl EventEmitter<Reopen> for Workspace {}
 
 impl Workspace {
     pub fn new(
@@ -131,7 +143,11 @@ impl Workspace {
             error: None,
             _opening: vec![],
             _subscriptions: subscriptions,
+            databases: None,
+            switch_error: None,
+            _switching: None,
         };
+        this.load_databases(window, cx);
         // The script tabs open last time come back; else one new tab.
         let restored: Vec<Opening> = match (&sql, &this.scripts) {
             (None, Some((dir, _))) => scripts::open_tabs(dir).into_iter().map(Opening::Script).collect(),
@@ -294,6 +310,51 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Lists the server's databases for the picker: only when there's another to switch to.
+    fn load_databases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        self._switching = Some(cx.spawn_in(window, async move |this, cx| {
+            let Some(Ok((current, all))) = session.databases().await else { return };
+            if all.len() < 2 {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let items: Vec<SharedString> = all.into_iter().map(SharedString::from).collect();
+                let at = items.iter().position(|d| *d == current).map(IndexPath::new);
+                let picker = cx.new(|cx| gpui_kit::component::select::SelectState::new(items, at, window, cx));
+                let sub = cx.subscribe_in(&picker, window, |this, _, ev: &gpui_kit::component::select::SelectEvent<Vec<SharedString>>, window, cx| {
+                    let gpui_kit::component::select::SelectEvent::Confirm(Some(name)) = ev else { return };
+                    this.switch_database(name.to_string(), window, cx);
+                });
+                this._subscriptions.push(sub);
+                this.databases = Some(picker);
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Opens the workspace again on `database`, once connected; unless a tab has
+    /// unsaved edits: that tab shows instead, as on going back.
+    fn switch_database(&mut self, database: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
+            self.switch_error = Some("Save or discard the edits in this tab first.".into());
+            self.activate(ix, window, cx);
+            return;
+        }
+        let session = self.session.clone();
+        self.switch_error = None;
+        self._switching = Some(cx.spawn(async move |this, cx| {
+            let result = session.with_database(&database).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(session) => cx.emit(Reopen(session)),
+                Err(e) => {
+                    this.switch_error = Some(format!("Couldn't open {database}: {e}"));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Back to the connections screen, unless a tab has unsaved edits: that tab shows instead.
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
@@ -409,6 +470,12 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
             .child(div().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .children(self.databases.as_ref().map(|picker| {
+                div().w(px(180.)).child(
+                    gpui_kit::component::select::Select::new(picker).small().accessibility_label("Database"),
+                )
+            }))
+            .children(self.switch_error.clone().map(|e| div().text_xs().text_color(cx.theme().danger).child(e)))
             .when(self.session.is_read_only(), |header| {
                 header.child(
                     div()

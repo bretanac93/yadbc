@@ -24,6 +24,34 @@ impl Session {
         })
     }
 
+    /// For Postgres: the database connected to, and the others on the server
+    /// that can be connected to. None for SQLite, whose file is the database.
+    pub async fn databases(&self) -> Option<Result<(String, Vec<String>), String>> {
+        let Session::Pg(pg) = self else { return None };
+        let names = crate::schema::collect(self.query(
+            "select datname from pg_database where datallowconn and not datistemplate and has_database_privilege(datname, 'connect') order by datname".into(),
+        ))
+        .await
+        .map(|rs| (0..rs.rows()).filter_map(|r| rs.get(r, 0).map(String::from)).collect());
+        Some(names.map(|names| (pg.database(), names)))
+    }
+
+    /// The Postgres database connected to; None for SQLite.
+    pub fn database(&self) -> Option<String> {
+        match self {
+            Session::Pg(pg) => Some(pg.database()),
+            _ => None,
+        }
+    }
+
+    /// The same connection to another database on the server.
+    pub async fn with_database(&self, database: &str) -> Result<Session, String> {
+        match self {
+            Session::Pg(pg) => Ok(Session::Pg(pg.reconnect_to(Some(database)).await?)),
+            _ => Err("Only Postgres has other databases.".into()),
+        }
+    }
+
     /// Connects, or for SQLite checks that the file is a database. Awaitable
     /// from any executor.
     /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
@@ -87,6 +115,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::connections::{PgSettings, SslMode};
+    use crate::query::RT;
     use crate::{ClientCert, Trust};
     use std::path::PathBuf;
 
@@ -98,6 +127,30 @@ mod tests {
 
     /// A read-only connection refuses writes and edits, scripts of reads still run,
     /// and for Postgres a forked session (a new tab) is read-only too.
+    /// YADBC_TEST_PG: lists the server's databases and switches to another,
+    /// keeping the connection's settings (read-only here).
+    #[test]
+    fn switches_postgres_databases() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let pg = Session::Pg(RT.block_on(Pg::connect_url(&url)).unwrap());
+        let _ = RT.block_on(pg.apply(vec!["drop database if exists yadbc_other".into()]));
+        RT.block_on(pg.apply(vec!["create database yadbc_other".into()])).unwrap();
+        let (current, all) = RT.block_on(pg.databases()).unwrap().unwrap();
+        assert_eq!(current, "postgres");
+        assert!(all.contains(&"yadbc_other".to_string()) && !all.iter().any(|d| d.starts_with("template")), "{all:?}");
+
+        let mut config: tokio_postgres::Config = url.parse().unwrap();
+        config.options("-c default_transaction_read_only=on");
+        let read_only = Session::Pg(RT.block_on(Pg::connect(config, &Trust::System)).unwrap());
+        let other = RT.block_on(read_only.with_database("yadbc_other")).unwrap();
+        let rs = RT.block_on(crate::schema::collect(other.query("select current_database()".into()))).unwrap();
+        assert_eq!(rs.get(0, 0), Some("yadbc_other"));
+        assert!(other.is_read_only());
+        drop(other);
+        assert!(RT.block_on(Session::Sqlite { path: String::new(), read_only: false }.databases()).is_none());
+        RT.block_on(pg.apply(vec!["drop database yadbc_other".into()])).unwrap();
+    }
+
     #[test]
     fn read_only_connections_refuse_writes() {
         use crate::query::RT;
