@@ -1,0 +1,192 @@
+name: Release
+
+# Push a tag like v0.2.0 (matching crates/app/Cargo.toml) from a master commit
+# that passed CI. This builds every package, publishes the GitHub release, then
+# updates the Homebrew tap and Chocolatey when their secrets are set:
+#   HOMEBREW_TAP_TOKEN: a token that can push to bretanac93/homebrew-tap
+#   CHOCO_API_KEY: a chocolatey.org API key
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        # 22.04's glibc (2.35) keeps the binaries running on older distros.
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check the tag matches the version
+        run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig1-dev libvulkan-dev libssl-dev libclang-dev
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked --workspace
+      - name: Tarball (for install.sh)
+        run: |
+          arch=$(uname -m)
+          d=yadbc
+          install -Dm755 -t $d/bin target/release/yadbc target/release/yadbc-mcp
+          install -Dm644 -t $d/share/applications packaging/linux/com.cesarbretana.yadbc.desktop
+          install -Dm644 -t $d/share/icons/hicolor/scalable/apps packaging/linux/com.cesarbretana.yadbc.svg
+          install -Dm644 -t $d/share/doc/yadbc LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE
+          tar -czf yadbc-linux-$arch.tar.gz $d
+      - name: AppImage
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          arch=$(uname -m)
+          curl -fsSLo linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-$arch.AppImage
+          chmod +x linuxdeploy
+          LDAI_OUTPUT=yadbc-$arch.AppImage ./linuxdeploy --appdir AppDir \
+            -e target/release/yadbc \
+            -d packaging/linux/com.cesarbretana.yadbc.desktop \
+            -i packaging/linux/com.cesarbretana.yadbc.svg \
+            --output appimage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.os }}
+          path: |
+            yadbc-linux-*.tar.gz
+            yadbc-*.AppImage
+          if-no-files-found: error
+          retention-days: 1
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin && rustup default stable
+      - name: Build both architectures
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --workspace --target $t
+          done
+      - name: Universal yadbc.app
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          app=yadbc.app/Contents
+          mkdir -p $app/MacOS $app/Resources
+          for bin in yadbc yadbc-mcp; do
+            lipo -create -output $app/MacOS/$bin target/{aarch64,x86_64}-apple-darwin/release/$bin
+          done
+          sed "s/VERSION/$version/g" packaging/macos/Info.plist > $app/Info.plist
+          cp LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE $app/Resources/
+          mkdir yadbc.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s packaging/macos/yadbc.png --out yadbc.iconset/icon_${s}x${s}.png
+            sips -z $((s*2)) $((s*2)) packaging/macos/yadbc.png --out yadbc.iconset/icon_${s}x${s}@2x.png
+          done
+          iconutil -c icns yadbc.iconset -o $app/Resources/yadbc.icns
+          # Ad-hoc signature: Apple silicon refuses unsigned code.
+          # ponytail: sign with a Developer ID and notarize once there is one.
+          codesign --force --deep --sign - yadbc.app
+          ditto -c -k --keepParent yadbc.app yadbc-macos-universal.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: yadbc-macos-universal.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked --workspace
+      - name: Zip and Chocolatey package
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          mkdir yadbc
+          cp target/release/yadbc.exe target/release/yadbc-mcp.exe LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
+          7z a yadbc-windows-x86_64.zip ./yadbc/*
+          tools=packaging/chocolatey/tools
+          cp target/release/yadbc.exe target/release/yadbc-mcp.exe $tools/
+          cp LICENSE $tools/LICENSE.txt
+          sed -i "s/VERSION/$version/g" packaging/chocolatey/yadbc.nuspec
+          choco pack packaging/chocolatey/yadbc.nuspec --outdir .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            yadbc-windows-x86_64.zip
+            yadbc.*.nupkg
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum yadbc-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes yadbc-* SHA256SUMS
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+        if: env.TOKEN != ''
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        if: env.TOKEN != ''
+        with:
+          name: macos
+      - name: Update the cask in bretanac93/homebrew-tap
+        if: env.TOKEN != ''
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          sha=$(sha256sum yadbc-macos-universal.zip | cut -d' ' -f1)
+          git clone "https://x-access-token:$TOKEN@github.com/bretanac93/homebrew-tap" tap
+          mkdir -p tap/Casks
+          sed "s/VERSION/$version/; s/SHA256/$sha/" packaging/homebrew/yadbc.rb > tap/Casks/yadbc.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks/yadbc.rb
+          git commit -m "yadbc $version"
+          git push
+
+  chocolatey:
+    needs: release
+    runs-on: windows-2025
+    env:
+      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+    steps:
+      - uses: actions/download-artifact@v8
+        if: env.CHOCO_API_KEY != ''
+        with:
+          name: windows
+      - name: Push to chocolatey.org
+        if: env.CHOCO_API_KEY != ''
+        shell: bash
+        run: choco push yadbc.*.nupkg --source https://push.chocolatey.org/ --api-key "$CHOCO_API_KEY"

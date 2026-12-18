@@ -1,7 +1,6 @@
 name: Rust
 
-# Docs-only changes skip CI. Tag pushes (releases) always run: GitHub doesn't
-# apply path filters to tags.
+# Docs-only changes skip CI. Releases (tags) are built by release.yml.
 on:
   pull_request:
     branches: [master]
@@ -12,7 +11,6 @@ on:
       - 'LICENSE'
       - 'NOTICE'
   push:
-    tags: ['v[0-9]*']
     branches: [master]
     paths-ignore:
       - '**/*.md'
@@ -23,7 +21,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -60,38 +58,4 @@ jobs:
         continue-on-error: true
         run: cargo +stable fmt --all --check
       - name: Test workspace
-        run: cargo +stable test --locked --workspace ${{ github.ref_type == 'tag' && '--release' || '' }}
-      - name: Package app and MCP server
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          cargo +stable build --release --locked --workspace
-          suffix=''
-          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
-          mkdir yadbc
-          cp target/release/{yadbc,yadbc-mcp}"$suffix" LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
-          tar -czf "yadbc-$RUNNER_OS-$RUNNER_ARCH.tar.gz" yadbc
-      - uses: actions/upload-artifact@v7
-        if: github.ref_type == 'tag'
-        with:
-          name: yadbc-${{ runner.os }}-${{ runner.arch }}
-          path: yadbc-*.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  release:
-    if: github.ref_type == 'tag'
-    needs: test
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          merge-multiple: true
-      - name: Publish binaries and checksums
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum yadbc-*.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes yadbc-*.tar.gz SHA256SUMS
+        run: cargo +stable test --locked --workspace
