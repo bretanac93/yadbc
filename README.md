@@ -201,7 +201,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents start with [AGENTS.md](AGE
 - `crates/app`: the GPUI app (`gpui-kit`). `query_view/` is a tab: grid, parameters, editing, browsing, rendering, and `Execution`, a run's state with no UI. `vim/` is vim mode: key logic on plain text, plus the editor glue. `connection_form.rs` checks the connection form.
 - `crates/mcp`: the MCP server, on top of core and sql.
 
-The rule throughout: logic that can be plain data in, data out lives apart from the UI and has tests; views only move values between it and their widgets. Adding a database? See the [add-database skill](.claude/skills/add-database/SKILL.md).
+The rule throughout: logic that can be plain data in, data out lives apart from the UI and has tests; views only move values between it and their widgets. Adding a database? See the [add-database skill](.agents/skills/add-database/SKILL.md).
 
 ### Tests
 
