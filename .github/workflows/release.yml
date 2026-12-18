@@ -95,12 +95,7 @@ jobs:
           done
           sed "s/VERSION/$version/g" packaging/macos/Info.plist > $app/Info.plist
           cp LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE $app/Resources/
-          mkdir yadbc.iconset
-          for s in 16 32 128 256 512; do
-            sips -z $s $s packaging/macos/yadbc.png --out yadbc.iconset/icon_${s}x${s}.png
-            sips -z $((s*2)) $((s*2)) packaging/macos/yadbc.png --out yadbc.iconset/icon_${s}x${s}@2x.png
-          done
-          iconutil -c icns yadbc.iconset -o $app/Resources/yadbc.icns
+          cp packaging/macos/yadbc.icns $app/Resources/
           # Ad-hoc signature: Apple silicon refuses unsigned code.
           # ponytail: sign with a Developer ID and notarize once there is one.
           codesign --force --deep --sign - yadbc.app

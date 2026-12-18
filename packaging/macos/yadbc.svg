@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="base" x2=".8" y2="1">
+      <stop stop-color="#527eff"/><stop offset="1" stop-color="#2439b8"/>
+    </linearGradient>
+    <linearGradient id="middle" x2=".8" y2="1">
+      <stop stop-color="#56cfff"/><stop offset="1" stop-color="#2166f0"/>
+    </linearGradient>
+    <linearGradient id="top" x2=".65" y2="1">
+      <stop stop-color="#bcfbff"/><stop offset="1" stop-color="#48cafa"/>
+    </linearGradient>
+    <path id="layer" d="M115 20Q128 14 141 20L231 62Q249 71 231 80L141 122Q128 128 115 122L25 80Q7 71 25 62Z"/>
+  </defs>
+  <linearGradient id="tile" x2="0" y2="1">
+    <stop stop-color="#253653"/><stop offset="1" stop-color="#0b1225"/>
+  </linearGradient>
+  <path id="plate" d="M25 128C25 84 25 62 36 46Q40 40 46 36C62 25 84 25 128 25S194 25 210 36Q216 40 220 46C231 62 231 84 231 128S231 194 220 210Q216 216 210 220C194 231 172 231 128 231S62 231 46 220Q40 216 36 210C25 194 25 172 25 128Z"/>
+  <use xlink:href="#plate" y="2" fill="#060b17" opacity=".22"/>
+  <use xlink:href="#plate" fill="url(#tile)" stroke="#ffffff" stroke-opacity=".14" stroke-width=".8"/>
+  <g transform="translate(39.68 39.68) scale(.69)">
+    <use xlink:href="#layer" y="115" fill="#192b8c"/>
+    <use xlink:href="#layer" y="108" fill="url(#base)"/>
+    <use xlink:href="#layer" y="61" fill="#1442bf"/>
+    <use xlink:href="#layer" y="54" fill="url(#middle)"/>
+    <use xlink:href="#layer" y="7" fill="#207ad7"/>
+    <use xlink:href="#layer" fill="url(#top)"/>
+    <path fill="#102954" d="M63 61L86 50L128 70L170 50L193 61L141 86V110L128 116L115 110V86Z"/>
+  </g>
+</svg>

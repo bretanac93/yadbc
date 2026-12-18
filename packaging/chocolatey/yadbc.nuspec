@@ -12,7 +12,7 @@
     <bugTrackerUrl>https://github.com/bretanac93/yadbc/issues</bugTrackerUrl>
     <releaseNotes>https://github.com/bretanac93/yadbc/releases/tag/vVERSION</releaseNotes>
     <licenseUrl>https://github.com/bretanac93/yadbc/blob/master/LICENSE</licenseUrl>
-    <iconUrl>https://raw.githubusercontent.com/bretanac93/yadbc/master/packaging/macos/yadbc.png</iconUrl>
+    <iconUrl>https://raw.githubusercontent.com/bretanac93/yadbc/master/packaging/yadbc.png</iconUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <tags>sql database postgresql mysql sqlite client gui</tags>
     <summary>Native SQL client for PostgreSQL, MySQL and SQLite</summary>
