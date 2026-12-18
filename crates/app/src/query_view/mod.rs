@@ -230,7 +230,11 @@ impl QueryView {
                     // Before the editor's own key bindings, so normal mode can take keys like Enter.
                     let weak = cx.entity().downgrade();
                     cx.intercept_keystrokes(move |ev, window, cx| {
-                        let _ = weak.update(cx, |this, cx| this.vim_key(ev, window, cx));
+                        let _ = weak.update(cx, |this, cx| {
+                            if !this.completion_key(ev, window, cx) {
+                                this.vim_key(ev, window, cx);
+                            }
+                        });
                     })
                 },
                 run_on_ctrl_enter,
@@ -658,6 +662,22 @@ fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usi
 }
 
 impl QueryView {
+    /// Ctrl+N and Ctrl+P move through the open completion menu, as Down and Up do.
+    fn completion_key(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        use gpui_kit::component::input::{MoveDown, MoveUp};
+        let m = &ev.keystroke.modifiers;
+        if !m.control || m.shift || m.alt || m.platform || !self.editor.read(cx).completion_menu_state().open {
+            return false;
+        }
+        match ev.keystroke.key.as_str() {
+            "n" => window.dispatch_action(Box::new(MoveDown), cx),
+            "p" => window.dispatch_action(Box::new(MoveUp), cx),
+            _ => return false,
+        }
+        cx.stop_propagation();
+        true
+    }
+
     fn vim_key(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.vim.key(ev, &self.editor, window, cx) {
             cx.notify();
