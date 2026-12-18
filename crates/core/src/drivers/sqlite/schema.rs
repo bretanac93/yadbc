@@ -1,0 +1,28 @@
+//! The catalog queries behind [`crate::schema`].
+
+pub(crate) const COLUMNS: &str = "
+select 'main', m.name, m.type, p.name, p.type, not p.\"notnull\", p.pk > 0
+from sqlite_master m
+left join pragma_table_info(m.name) p
+where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\'
+order by m.name, p.cid";
+
+pub(crate) const OBJECTS: &str = "
+select 'main', m.name, 'index', il.name,
+       case when il.\"unique\" then 'unique ' else '' end
+         || '(' || (select group_concat(ii.name, ', ') from pragma_index_info(il.name) ii) || ')',
+       coalesce((select s.sql || ';' from sqlite_master s where s.type = 'index' and s.name = il.name),
+                '-- Made by SQLite for a primary key or unique constraint of ' || m.name || '.')
+from sqlite_master m join pragma_index_list(m.name) il
+where m.type = 'table' and m.name not like 'sqlite\\_%' escape '\\'
+union all
+select 'main', m.name, 'foreign key',
+       '(' || group_concat(fk.\"from\", ', ') || ') → ' || fk.\"table\" || coalesce('(' || group_concat(fk.\"to\", ', ') || ')', ''),
+       '',
+       '-- In the definition of ' || m.name || ':' || char(10) || m.sql || ';'
+from sqlite_master m join pragma_foreign_key_list(m.name) fk
+where m.type = 'table'
+group by m.name, fk.id
+union all
+select 'main', tbl_name, 'trigger', name, '', sql || ';' from sqlite_master where type = 'trigger'
+order by 1, 2, 3, 4";

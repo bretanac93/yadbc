@@ -2,6 +2,7 @@
 //! foreign keys and triggers; and functions.
 
 use crate::Session;
+use crate::drivers::{pg, sqlite};
 use crate::{Event, Query, ResultSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,98 +49,23 @@ pub struct Column {
     pub primary_key: bool,
 }
 
-/// One row per column (or per table with no columns), sorted by schema (those on
-/// the session's search_path first, in its order), then table, then column position. Every value is text: `kind` is one of
-/// table/view/matview/foreign, booleans are 1/0.
+// Each driver's `schema::COLUMNS` query gives (schema, table, kind, column, type,
+// nullable, primary key): one row per column (or per table with no columns),
+// sorted by schema (those on the session's search path first, in its order),
+// then table, then column position. Every value is text: `kind` is one of
+// table/view/matview/foreign, booleans are 1/0.
+//
+// Its `schema::OBJECTS` query gives (schema, table or "" for a function, kind,
+// name, detail, definition), kind being index, foreign key, trigger or function.
+//
 // ponytail: loads every column of every table in one query; fine up to tens of
 // thousands of tables. Load columns per table on expand if that gets slow.
-const PG: &str = "
-select n.nspname, c.relname,
-       case c.relkind when 'v' then 'view' when 'm' then 'matview' when 'f' then 'foreign' else 'table' end,
-       a.attname, format_type(a.atttypid, a.atttypmod),
-       (not a.attnotnull)::int,
-       (pk.indkey is not null)::int
-from pg_class c
-join pg_namespace n on n.oid = c.relnamespace
-left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary and a.attnum = any(pk.indkey)
-where c.relkind in ('r', 'p', 'v', 'm', 'f')
-  and not c.relispartition
-  and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-order by array_position(current_schemas(false), n.nspname) nulls last, n.nspname, c.relname, a.attnum";
-
-const SQLITE: &str = "
-select 'main', m.name, m.type, p.name, p.type, not p.\"notnull\", p.pk > 0
-from sqlite_master m
-left join pragma_table_info(m.name) p
-where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\'
-order by m.name, p.cid";
-
-/// Rows of (schema, table or "" for a function, kind, name, detail, definition).
-// ponytail: loads every definition up front, function bodies included; fetch on
-// demand if databases with many thousands of functions make this slow.
-const PG_OBJECTS: &str = "
-select n.nspname, t.relname, 'index', i.relname,
-       case when ix.indisunique then 'unique ' else '' end
-         || regexp_replace(pg_get_indexdef(ix.indexrelid), '^.*? USING \\w+ ', ''),
-       pg_get_indexdef(ix.indexrelid) || ';'
-from pg_index ix
-join pg_class i on i.oid = ix.indexrelid
-join pg_class t on t.oid = ix.indrelid
-join pg_namespace n on n.oid = t.relnamespace
-where n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-union all
-select n.nspname, t.relname, 'foreign key', c.conname,
-       replace(regexp_replace(pg_get_constraintdef(c.oid), '^FOREIGN KEY ', ''), ' REFERENCES ', ' → '),
-       format('alter table %I.%I add constraint %I %s;', n.nspname, t.relname, c.conname, pg_get_constraintdef(c.oid))
-from pg_constraint c
-join pg_class t on t.oid = c.conrelid
-join pg_namespace n on n.oid = t.relnamespace
-where c.contype = 'f' and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-union all
-select n.nspname, t.relname, 'trigger', tg.tgname, '', pg_get_triggerdef(tg.oid, true) || ';'
-from pg_trigger tg
-join pg_class t on t.oid = tg.tgrelid
-join pg_namespace n on n.oid = t.relnamespace
-where not tg.tgisinternal and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-union all
-select n.nspname, '', 'function',
-       -- Procedures spell out the default IN: `noop(IN n integer)`.
-       p.proname || '(' || regexp_replace(pg_get_function_arguments(p.oid), '(^|, )IN ', '\\1', 'g') || ')',
-       case p.prokind when 'p' then 'procedure' else pg_get_function_result(p.oid) end,
-       pg_get_functiondef(p.oid) || ';'
-from pg_proc p
-join pg_namespace n on n.oid = p.pronamespace
-where p.prokind <> 'a' and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-  and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
-order by 1, 2, 3, 4";
-
-const SQLITE_OBJECTS: &str = "
-select 'main', m.name, 'index', il.name,
-       case when il.\"unique\" then 'unique ' else '' end
-         || '(' || (select group_concat(ii.name, ', ') from pragma_index_info(il.name) ii) || ')',
-       coalesce((select s.sql || ';' from sqlite_master s where s.type = 'index' and s.name = il.name),
-                '-- Made by SQLite for a primary key or unique constraint of ' || m.name || '.')
-from sqlite_master m join pragma_index_list(m.name) il
-where m.type = 'table' and m.name not like 'sqlite\\_%' escape '\\'
-union all
-select 'main', m.name, 'foreign key',
-       '(' || group_concat(fk.\"from\", ', ') || ') → ' || fk.\"table\" || coalesce('(' || group_concat(fk.\"to\", ', ') || ')', ''),
-       '',
-       '-- In the definition of ' || m.name || ':' || char(10) || m.sql || ';'
-from sqlite_master m join pragma_foreign_key_list(m.name) fk
-where m.type = 'table'
-group by m.name, fk.id
-union all
-select 'main', tbl_name, 'trigger', name, '', sql || ';' from sqlite_master where type = 'trigger'
-order by 1, 2, 3, 4";
-
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
         let (sql, objects) = match self {
-            Session::Pg(_) => (PG, PG_OBJECTS),
-            Session::Sqlite { .. } => (SQLITE, SQLITE_OBJECTS),
+            Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS),
+            Session::Sqlite { .. } => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
         let mut schemas = build(&collect(self.query(sql.to_string())).await?);
@@ -198,7 +124,7 @@ fn build(rs: &ResultSet) -> Vec<Schema> {
     schemas
 }
 
-/// Puts each object row of [`PG_OBJECTS`]/[`SQLITE_OBJECTS`] on its table or schema.
+/// Puts each row of a driver's `schema::OBJECTS` on its table or schema.
 // ponytail: a linear search for each row's table; a map if schemas with
 // thousands of tables make loading slow.
 fn attach(schemas: &mut Vec<Schema>, rs: &ResultSet) {

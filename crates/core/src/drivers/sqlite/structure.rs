@@ -1,0 +1,61 @@
+//! Loading [`crate::structure`].
+
+use crate::Session;
+use crate::schema::{Object, quote_ident};
+use crate::structure::{Column, Structure, flag, lit, rows, text};
+
+pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structure, String> {
+    let t = lit(table);
+    let info = rows(session, format!("select type, sql from sqlite_master where name = {t} and type in ('table', 'view')")).await?;
+    let info = info.first().ok_or_else(|| format!("No table {table}."))?;
+    let columns: Vec<Column> = rows(session, format!("select name, type, not \"notnull\", pk > 0, dflt_value from pragma_table_info({t}) order by cid"))
+        .await?
+        .iter()
+        .map(|r| Column { name: text(r, 0), data_type: text(r, 1), nullable: flag(r, 2), primary_key: flag(r, 3), default: r[4].clone(), comment: None })
+        .collect();
+    let mut constraints = vec![];
+    let pk: Vec<String> = rows(session, format!("select name from pragma_table_info({t}) where pk > 0 order by pk"))
+        .await?
+        .iter()
+        .map(|r| quote_ident(&text(r, 0)))
+        .collect();
+    if !pk.is_empty() {
+        constraints.push(Object { name: String::new(), detail: "primary key".into(), definition: format!("PRIMARY KEY ({})", pk.join(", ")) });
+    }
+    let fks = rows(session, format!(
+        "select group_concat(quote(\"from\"), ', '), \"table\", group_concat(quote(\"to\"), ', ')
+         from pragma_foreign_key_list({t}) group by id order by id"
+    ))
+    .await?;
+    constraints.extend(fks.iter().map(|r| Object {
+        name: String::new(),
+        detail: "foreign key".into(),
+        // quote() makes 'literals'; identifiers want double quotes.
+        definition: format!("FOREIGN KEY ({}) REFERENCES {}({})", text(r, 0).replace('\'', "\""), quote_ident(&text(r, 1)), text(r, 2).replace('\'', "\"")),
+    }));
+    let indexes: Vec<Object> = rows(session, format!(
+        "select l.name, case when l.\"unique\" then 'unique' else '' end, m.sql, l.origin
+         from pragma_index_list({t}) l left join sqlite_master m on m.name = l.name order by l.name"
+    ))
+    .await?
+    .iter()
+    .map(|r| Object {
+        name: text(r, 0),
+        detail: text(r, 1),
+        definition: r[2].clone().unwrap_or_else(|| match text(r, 3).as_str() {
+            "pk" => "-- made by SQLite for the primary key".into(),
+            _ => "-- made by SQLite for a unique constraint".into(),
+        }),
+    })
+    .collect();
+    let triggers: Vec<Object> = rows(session, format!("select name, '', sql from sqlite_master where type = 'trigger' and tbl_name = {t} order by name"))
+        .await?
+        .iter()
+        .map(|r| Object { name: text(r, 0), detail: text(r, 1), definition: text(r, 2) })
+        .collect();
+    let mut ddl = format!("{};\n", text(info, 1));
+    for sql in indexes.iter().map(|i| &i.definition).chain(triggers.iter().map(|t| &t.definition)).filter(|d| !d.starts_with("--")) {
+        ddl += &format!("\n{sql};");
+    }
+    Ok(Structure { kind: text(info, 0), comment: None, columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
+}

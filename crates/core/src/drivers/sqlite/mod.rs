@@ -1,5 +1,9 @@
 //! The SQLite driver.
 
+pub(crate) mod explain;
+pub(crate) mod schema;
+pub(crate) mod structure;
+
 use std::thread;
 
 use crate::Event;
@@ -101,4 +105,23 @@ pub(crate) async fn check_database(path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Prepares `sql` without running it, on a read-only connection; see [`crate::check`].
+pub(crate) async fn check(path: String, sql: String) -> Result<(), (String, Option<usize>)> {
+    RT.spawn_blocking(move || {
+        let conn = sqlite_open(&path, true).map_err(|e| (e.to_string(), None))?;
+        match conn.prepare(&sql) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // Its message without the statement and offset it repeats.
+                Err(match &e {
+                    rusqlite::Error::SqlInputError { offset, msg, .. } => (msg.clone(), usize::try_from(*offset).ok()),
+                    _ => (e.to_string(), None),
+                })
+            }
+        }
+    })
+    .await
+    .map_err(|e| (e.to_string(), None))?
 }

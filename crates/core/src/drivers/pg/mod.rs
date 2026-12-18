@@ -1,5 +1,9 @@
 //! The Postgres driver.
 
+pub(crate) mod explain;
+pub(crate) mod schema;
+pub(crate) mod structure;
+
 use std::sync::Arc;
 use std::thread;
 
@@ -62,6 +66,15 @@ impl Pg {
         .map_err(|e| (e.to_string(), None))?
         .map_err(|(at, message)| (message, at))
     }
+    /// The databases on the server this user can connect to.
+    pub(crate) async fn databases(&self) -> Result<Vec<String>, String> {
+        let rs = crate::schema::collect(self.query(
+            "select datname from pg_database where datallowconn and not datistemplate and has_database_privilege(datname, 'connect') order by datname".into(),
+        ))
+        .await?;
+        Ok((0..rs.rows()).filter_map(|r| rs.get(r, 0).map(String::from)).collect())
+    }
+
     /// Connects with saved settings: the password from the command, else
     /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
     /// (`ssh_secret` is its key's passphrase or password). With `read_only` the

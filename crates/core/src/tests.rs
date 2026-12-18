@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::query::RT;
-use crate::sqlite::sqlite_query;
+use crate::drivers::sqlite::sqlite_query;
 use std::thread;
 use std::time::{Duration, Instant};
 

@@ -28,12 +28,7 @@ impl Session {
     /// that can be connected to. None for SQLite, whose file is the database.
     pub async fn databases(&self) -> Option<Result<(String, Vec<String>), String>> {
         let Session::Pg(pg) = self else { return None };
-        let names = crate::schema::collect(self.query(
-            "select datname from pg_database where datallowconn and not datistemplate and has_database_privilege(datname, 'connect') order by datname".into(),
-        ))
-        .await
-        .map(|rs| (0..rs.rows()).filter_map(|r| rs.get(r, 0).map(String::from)).collect());
-        Some(names.map(|names| (pg.database(), names)))
+        Some(pg.databases().await.map(|names| (pg.database(), names)))
     }
 
     /// The Postgres database connected to; None for SQLite.
@@ -59,7 +54,7 @@ impl Session {
         match &conn.kind {
             Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?)),
             Kind::Sqlite { path } => {
-                crate::sqlite::check_database(path).await?;
+                crate::drivers::sqlite::check_database(path).await?;
                 Ok(Session::Sqlite { path: path.clone(), read_only: conn.read_only })
             }
         }
@@ -68,7 +63,7 @@ impl Session {
     pub fn query(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query(sql),
-            Session::Sqlite { path, read_only } => crate::sqlite::sqlite_query(path.clone(), sql, *read_only),
+            Session::Sqlite { path, read_only } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, *read_only),
             Session::Synthetic { rows, cols } => crate::synthetic(*rows, *cols),
         }
     }
@@ -78,7 +73,7 @@ impl Session {
     pub fn query_read_only(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
-            Session::Sqlite { path, .. } => crate::sqlite::sqlite_query(path.clone(), sql, true),
+            Session::Sqlite { path, .. } => crate::drivers::sqlite::sqlite_query(path.clone(), sql, true),
             Session::Synthetic { .. } => self.query(sql),
         }
     }
@@ -105,7 +100,7 @@ impl Session {
         let sql = statements.join(";\n");
         match self {
             Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Sqlite { path, .. } => crate::sqlite::execute_atomically(path.clone(), sql).await,
+            Session::Sqlite { path, .. } => crate::drivers::sqlite::execute_atomically(path.clone(), sql).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
     }

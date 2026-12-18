@@ -2,8 +2,6 @@
 //! it and resolves its names and types, without running it.
 
 use crate::Session;
-use crate::query::RT;
-use crate::sqlite::sqlite_open;
 
 /// Statements that can be prepared. Others (create, alter…) are checked
 /// only when run: Postgres can't prepare them.
@@ -18,24 +16,7 @@ pub async fn check(session: &Session, sql: &str) -> Result<(), (String, Option<u
     }
     let result = match session {
         Session::Pg(pg) => pg.check(sql.to_string()).await,
-        Session::Sqlite { path, .. } => {
-            let (path, sql) = (path.clone(), sql.to_string());
-            RT.spawn_blocking(move || {
-                let conn = sqlite_open(&path, true).map_err(|e| (e.to_string(), None))?;
-                match conn.prepare(&sql) {
-                    Ok(_) => Ok(()),
-                    Err(e) => {
-                        // Its message without the statement and offset it repeats.
-                        Err(match &e {
-                            rusqlite::Error::SqlInputError { offset, msg, .. } => (msg.clone(), usize::try_from(*offset).ok()),
-                            _ => (e.to_string(), None),
-                        })
-                    }
-                }
-            })
-            .await
-            .map_err(|e| (e.to_string(), None))?
-        }
+        Session::Sqlite { path, .. } => crate::drivers::sqlite::check(path.clone(), sql.to_string()).await,
         Session::Synthetic { .. } => Ok(()),
     };
     result.map_err(|(message, at)| {
@@ -60,6 +41,7 @@ fn named(message: &str, sql: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query::RT;
 
     fn checks(session: &Session) {
         let check = |sql: &str| RT.block_on(check(session, sql));
