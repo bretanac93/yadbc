@@ -7,6 +7,7 @@ use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::list::ListItem;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,9 +21,8 @@ type Choice = Entity<SelectState<Vec<&'static str>>>;
 /// A session is open; the shell switches to the query screen.
 pub struct Connected {
     pub session: Session,
-    pub name: SharedString,
-    /// The saved connection's id: history is kept per connection.
-    pub id: String,
+    /// The saved connection it was opened from.
+    pub connection: Connection,
 }
 
 pub struct ConnectionsView {
@@ -46,6 +46,8 @@ pub struct ConnectionsView {
     password_command: Entity<InputState>,
     sqlite_path: Entity<InputState>,
     route: Choice,
+    color: Choice,
+    read_only: bool,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -94,6 +96,7 @@ impl ConnectionsView {
         let trust = choice(vec![TRUST_SYSTEM, TRUST_FILE, TRUST_NONE]);
         let route = choice(vec![DIRECT, THROUGH_SSH]);
         let password_from = choice(vec![PW_SAVED, PW_COMMAND]);
+        let color = choice(COLOR_LABELS.to_vec());
         // The form shows different fields per driver and trust choice.
         let rerender = |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, _: &mut Window, cx: &mut Context<Self>| {
             this.status = None;
@@ -126,6 +129,8 @@ impl ConnectionsView {
             password_command,
             sqlite_path,
             route,
+            color,
+            read_only: false,
             ssh_host,
             ssh_port,
             ssh_user,
@@ -197,6 +202,7 @@ impl ConnectionsView {
         for (choice, value) in self.choices().into_iter().zip(form.choices()) {
             Self::choose(choice, value, window, cx);
         }
+        self.read_only = form.read_only;
         for secret in [&self.password, &self.ssh_secret] {
             secret.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -212,6 +218,7 @@ impl ConnectionsView {
         for (choice, value) in self.choices().into_iter().zip(form.choices_mut()) {
             *value = Self::chosen(choice, cx);
         }
+        form.read_only = self.read_only;
         form.to_connection(self.selected.as_deref(), &std::env::var("USER").unwrap_or_default())
     }
 
@@ -236,8 +243,8 @@ impl ConnectionsView {
     }
 
     /// The choices, in [`ConnectionForm::choices`] order.
-    fn choices(&self) -> [&Choice; 5] {
-        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route]
+    fn choices(&self) -> [&Choice; 6] {
+        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route, &self.color]
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -316,7 +323,7 @@ impl ConnectionsView {
                         // A connection that worked is worth keeping, password included.
                         this.save(cx);
                         this.status = None;
-                        cx.emit(Connected { session, name: conn.name.into(), id: conn.id });
+                        cx.emit(Connected { session, connection: conn });
                     }
                     Ok(_) => this.set_status(Ok("Connection works.".into()), cx),
                     Err(e) => {
@@ -360,7 +367,17 @@ impl ConnectionsView {
                 .child(
                     v_flex()
                         .overflow_hidden()
-                        .child(div().truncate().child(conn.name.clone()))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .when_some(conn.color.as_deref().and_then(|c| crate::theme::tag(c, cx)), |row, color| {
+                                    row.child(div().flex_shrink_0().size_2().rounded_full().bg(color))
+                                })
+                                .child(div().truncate().child(conn.name.clone()))
+                                .when(conn.read_only, |row| {
+                                    row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("read-only"))
+                                }),
+                        )
                         .child(div().truncate().text_xs().text_color(cx.theme().muted_foreground).child(detail)),
                 )
         });
@@ -458,6 +475,27 @@ impl Render for ConnectionsView {
                         )
                 })
         };
+        let read_only = self.read_only;
+        form = form
+            .child(
+                Field::new()
+                    .label("Color")
+                    .description("Shown across the top of its tabs, to tell production apart at a glance.")
+                    .child(Select::new(&self.color).accessibility_label("Color")),
+            )
+            .child(
+                Field::new()
+                    .description("Every transaction is read-only, so the database refuses writes; tables can't be edited.")
+                    .child(
+                        Switch::new("read-only")
+                            .label("Read-only")
+                            .checked(read_only)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.read_only = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            );
         // Pinned below the scrolling form, so Connect is reachable in a short window.
         let trust = self.untrusted.as_ref().map(|_| {
             Button::new("trust-host")

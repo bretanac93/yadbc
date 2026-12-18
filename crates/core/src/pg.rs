@@ -47,11 +47,14 @@ pub struct Pg {
     password_command: Option<String>,
 }
 
+const READ_ONLY: &str = "-c default_transaction_read_only=on";
+
 impl Pg {
     /// Connects with saved settings: the password from the command, else
     /// `password`, else `~/.pgpass`; through the SSH tunnel if there is one
-    /// (`ssh_secret` is its key's passphrase or password). Awaitable from any executor.
-    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>) -> Result<Pg, String> {
+    /// (`ssh_secret` is its key's passphrase or password). With `read_only` the
+    /// server refuses writes. Awaitable from any executor.
+    pub async fn open(s: &PgSettings, password: Option<String>, ssh_secret: Option<String>, read_only: bool) -> Result<Pg, String> {
         let mut config = tokio_postgres::Config::new();
         config.host(&s.host).user(&s.user).ssl_mode(match s.ssl_mode {
             SslMode::Disable => tokio_postgres::config::SslMode::Disable,
@@ -60,6 +63,11 @@ impl Pg {
         });
         if !s.database.is_empty() {
             config.dbname(&s.database);
+        }
+        if read_only {
+            // Every transaction starts read-only. On the server, so it holds for
+            // scripts and for each new tab's connection (they reuse this config).
+            config.options(READ_ONLY);
         }
         let password = match &s.password_command {
             Some(command) => {
@@ -88,7 +96,11 @@ impl Pg {
             false => e,
         })?;
         Ok(pg.with_password_command(s.password_command.clone()))
-    
+    }
+
+    /// Whether the server refuses this connection's writes, see [`Pg::open`].
+    pub fn is_read_only(&self) -> bool {
+        self.config.get_options() == Some(READ_ONLY)
     }
 
     /// Connects using TLS when the config's `sslmode` allows it (`prefer`, the

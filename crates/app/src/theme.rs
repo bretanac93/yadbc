@@ -2,7 +2,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{IconName, Sizable as _, Theme, ThemeRegistry};
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, Theme, ThemeRegistry};
 use gpui_kit::*;
 use yadbc_core::settings::{self, Settings};
 
@@ -44,6 +44,20 @@ fn load_bundled(cx: &mut App) {
             eprintln!("a bundled theme didn't load: {e}");
         }
     }
+}
+
+/// A connection's colour tag in the theme's palette.
+pub fn tag(name: &str, cx: &App) -> Option<Hsla> {
+    let theme = cx.theme();
+    Some(match name {
+        "red" => theme.red,
+        "yellow" => theme.yellow,
+        "green" => theme.green,
+        "cyan" => theme.cyan,
+        "blue" => theme.blue,
+        "magenta" => theme.magenta,
+        _ => return None,
+    })
 }
 
 pub fn init(cx: &mut App) {

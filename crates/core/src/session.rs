@@ -8,7 +8,8 @@ use crate::{Pg, Query};
 #[derive(Clone)]
 pub enum Session {
     Pg(Pg),
-    Sqlite(String),
+    /// A database file; `read_only` opens it so.
+    Sqlite { path: String, read_only: bool },
     /// Generated rows for benchmarks; ignores the SQL.
     Synthetic { rows: usize, cols: usize },
 }
@@ -28,10 +29,10 @@ impl Session {
     /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
     pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
         match &conn.kind {
-            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret).await?)),
+            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?)),
             Kind::Sqlite { path } => {
                 crate::sqlite::check_database(path).await?;
-                Ok(Session::Sqlite(path.clone()))
+                Ok(Session::Sqlite { path: path.clone(), read_only: conn.read_only })
             }
         }
     }
@@ -39,7 +40,7 @@ impl Session {
     pub fn query(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query(sql),
-            Session::Sqlite(path) => crate::sqlite(path.clone(), sql),
+            Session::Sqlite { path, read_only } => crate::sqlite::sqlite_query(path.clone(), sql, *read_only),
             Session::Synthetic { rows, cols } => crate::synthetic(*rows, *cols),
         }
     }
@@ -49,7 +50,7 @@ impl Session {
     pub fn query_read_only(&self, sql: String) -> Query {
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
-            Session::Sqlite(path) => crate::sqlite::sqlite_query(path.clone(), sql, true),
+            Session::Sqlite { path, .. } => crate::sqlite::sqlite_query(path.clone(), sql, true),
             Session::Synthetic { .. } => self.query(sql),
         }
     }
@@ -59,12 +60,24 @@ impl Session {
         matches!(self, Session::Pg(pg) if pg.is_closed())
     }
 
+    /// Whether writes are refused, as the connection's settings asked.
+    pub fn is_read_only(&self) -> bool {
+        match self {
+            Session::Pg(pg) => pg.is_read_only(),
+            Session::Sqlite { read_only, .. } => *read_only,
+            Session::Synthetic { .. } => false,
+        }
+    }
+
     /// Runs `statements` in one transaction: all of them, or none if one fails.
     pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
+        if self.is_read_only() {
+            return Err("This connection is read-only.".into());
+        }
         let sql = statements.join(";\n");
         match self {
             Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Sqlite(path) => crate::sqlite::execute_atomically(path.clone(), sql).await,
+            Session::Sqlite { path, .. } => crate::sqlite::execute_atomically(path.clone(), sql).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         }
     }
@@ -81,6 +94,48 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("yadbc-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir.join("connections.toml")
+    }
+
+    /// A read-only connection refuses writes and edits, scripts of reads still run,
+    /// and for Postgres a forked session (a new tab) is read-only too.
+    #[test]
+    fn read_only_connections_refuse_writes() {
+        use crate::query::RT;
+        use crate::schema::collect;
+        let check = |session: &Session| {
+            assert!(session.is_read_only());
+            let reads = RT.block_on(collect(session.query("select 1; select 2".into())));
+            assert!(reads.is_ok(), "{:?}", reads.err());
+            let write = RT.block_on(collect(session.query("create table yadbc_ro (x int)".into())));
+            let error = write.err().expect("the write is refused");
+            assert!(error.contains("read"), "{error}");
+            assert_eq!(RT.block_on(session.apply(vec!["select 1".into()])).unwrap_err(), "This connection is read-only.");
+        };
+
+        let path = tmp("read-only").with_file_name("t.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x int)").unwrap();
+        let mut conn = Connection::new("lite".into(), Kind::Sqlite { path: path.to_string_lossy().into() });
+        conn.read_only = true;
+        check(&RT.block_on(Session::open(&conn, None, None)).unwrap());
+
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let config: tokio_postgres::Config = url.parse().unwrap();
+        let tokio_postgres::config::Host::Tcp(host) = &config.get_hosts()[0] else { panic!("TCP host") };
+        let pg = PgSettings {
+            host: host.clone(),
+            port: config.get_ports()[0],
+            user: config.get_user().unwrap().into(),
+            database: config.get_dbname().unwrap_or_default().into(),
+            ssl_mode: SslMode::Disable,
+            ..PgSettings::default()
+        };
+        let password = config.get_password().map(|p| String::from_utf8_lossy(p).into_owned());
+        let mut conn = Connection::new("pg".into(), Kind::Postgres(pg));
+        conn.read_only = true;
+        let session = RT.block_on(Session::open(&conn, password, None)).unwrap();
+        check(&session);
+        check(&RT.block_on(session.fork()).unwrap());
     }
 
     #[test]

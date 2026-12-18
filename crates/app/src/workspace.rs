@@ -56,6 +56,8 @@ pub struct Workspace {
     /// The sidebar's connection; tabs get their own, forked from it.
     session: Session,
     name: SharedString,
+    /// The connection's colour tag, drawn across the top.
+    color: Option<String>,
     sidebar: Entity<SchemaTree>,
     history: Option<Entity<HistoryPanel>>,
     recorder: Option<Recorder>,
@@ -80,7 +82,7 @@ impl Workspace {
         session: Session,
         name: SharedString,
         sql: Option<String>,
-        connection: Option<String>,
+        saved: Option<yadbc_core::connections::Connection>,
         recorder: Option<Recorder>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -93,6 +95,8 @@ impl Workspace {
                 None => this.open(vec![Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }], window, cx),
             }
         });
+        let color = saved.as_ref().and_then(|c| c.color.clone());
+        let connection = saved.map(|c| c.id);
         let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
         // An index, trigger or function's definition, to read or change.
         let open_definition = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenSql, window, cx| {
@@ -114,6 +118,7 @@ impl Workspace {
         let mut this = Self {
             session,
             name,
+            color,
             sidebar,
             history,
             recorder,
@@ -403,6 +408,19 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
             .child(div().text_color(cx.theme().muted_foreground).child(self.name.clone()))
+            .when(self.session.is_read_only(), |header| {
+                header.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("Read-only"),
+                )
+            })
             .child(div().flex_1().min_w_0().overflow_x_hidden().child(tab_bar))
             .child(
                 Button::new("new-tab")
@@ -421,8 +439,10 @@ impl Render for Workspace {
                 .child(self.error.clone().unwrap_or_else(|| "Connecting…".into()))
                 .into_any_element(),
         };
+        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
         let main = v_flex()
             .size_full()
+            .when_some(tag, |main, color| main.child(div().flex_shrink_0().h(px(3.)).bg(color)))
             .child(header)
             .when_some(self.error.clone().filter(|_| !self.tabs.is_empty()), |el, e| {
                 el.child(div().px_2().py_1().text_sm().text_color(cx.theme().danger).child(e))

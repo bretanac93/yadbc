@@ -84,6 +84,7 @@ impl Render for QueryView {
                     .child(
                         v_flex()
                             .size_full()
+                            .children(self.render_confirm(cx))
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
                             .children(self.render_result_tabs(cx))
@@ -162,6 +163,40 @@ impl QueryView {
         )
     }
 
+    /// Asks before running an update or delete that has no `where`.
+    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (_, _, statements) = self.confirm.as_ref()?;
+        let what = statements.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
+        Some(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().warning.opacity(0.15))
+                .child(div().flex_1().min_w(px(200.)).child(format!("{what} has no `where`: it changes every row.")))
+                .child(
+                    Button::new("cancel-run")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("run-anyway")
+                        .small()
+                        .danger()
+                        .label("Run anyway")
+                        .on_click(cx.listener(|this, _, window, cx| this.run_anyway(window, cx))),
+                ),
+        )
+    }
+
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let browse = self.browse.as_ref()?;
         let rows = self.table.read(cx).delegate().rs.rows();
@@ -180,9 +215,9 @@ impl QueryView {
                 .border_color(cx.theme().border)
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .map(|bar| match &self.pk {
-                    None if finished => bar.child(
-                        div().text_color(cx.theme().muted_foreground).child("Read-only: no primary key"),
-                    ),
+                    None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
+                        if self.session.is_read_only() { "Read-only connection" } else { "Read-only: no primary key" },
+                    )),
                     None => bar,
                     Some(_) => {
                         let changes = self.table.read(cx).delegate().changes.count();

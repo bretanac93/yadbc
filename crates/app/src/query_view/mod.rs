@@ -86,6 +86,11 @@ pub struct QueryView {
     sql_start: usize,
     /// Run again once the paused query has stopped.
     run_after: Option<Run>,
+    /// Waiting for "Run anyway": the run, its SQL, and the starts of the
+    /// statements that would change every row of a table.
+    confirm: Option<(Run, String, Vec<String>)>,
+    /// SQL the user chose to run anyway; it runs without asking again.
+    confirmed: Option<String>,
     /// Browsing a table page by page, rather than running the editor's SQL.
     browse: Option<Browse>,
     filter: Entity<InputState>,
@@ -214,6 +219,8 @@ impl QueryView {
             error_at: None,
             sql_start: 0,
             run_after: None,
+            confirm: None,
+            confirmed: None,
             browse: None,
             filter,
             pk: None,
@@ -414,6 +421,15 @@ impl QueryView {
                 sql
             }
         };
+        // An update or delete with no `where` changes every row: ask first. A
+        // read-only connection would refuse it anyway.
+        let unfiltered = if browse.is_some() || self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(&sql) };
+        self.confirm = None;
+        if !unfiltered.is_empty() && self.confirmed.take().as_deref() != Some(sql.as_str()) {
+            self.confirm = Some((what, sql, unfiltered));
+            cx.notify();
+            return;
+        }
         self.last_run = what;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
@@ -429,7 +445,7 @@ impl QueryView {
         self.error_at = None;
         let sort = self.browse.as_ref().and_then(|b| b.order.clone());
         let sortable = self.browse.is_some();
-        self.pk = self.browse.as_ref().and_then(|b| self.primary_key(&b.schema, &b.table, cx));
+        self.pk = self.browse.as_ref().filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -589,6 +605,13 @@ impl QueryView {
             let pos = e.text().offset_to_position(at);
             e.set_cursor_position(pos, window, cx);
         });
+    }
+
+    /// "Run anyway" on the warning about a statement with no `where`.
+    fn run_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((what, sql, _)) = self.confirm.take() else { return };
+        self.confirmed = Some(sql);
+        self.run(what, window, cx);
     }
 
     fn cancel(&mut self) {
