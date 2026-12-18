@@ -123,6 +123,8 @@ pub struct Relation {
     pub alias: Option<String>,
     /// Defined by `with name as (…)` rather than a table.
     pub cte: bool,
+    /// For a CTE or a subquery in `from`: the select that makes its rows.
+    pub query: Option<String>,
 }
 
 thread_local! {
@@ -136,6 +138,7 @@ thread_local! {
 /// The tables and CTEs in `sql`, also from a statement still being typed.
 pub fn relations(sql: &str) -> Vec<Relation> {
     let Some(tree) = PARSER.with_borrow_mut(|p| p.parse(sql, None)) else { return vec![] };
+    let raw = |node: Option<tree_sitter::Node>| node.and_then(|n| n.utf8_text(sql.as_bytes()).ok()).unwrap_or("");
     let text = |node: Option<tree_sitter::Node>| node.and_then(|n| n.utf8_text(sql.as_bytes()).ok()).map(sql_name);
     let mut out = vec![];
     let mut cursor = tree.walk();
@@ -144,16 +147,30 @@ pub fn relations(sql: &str) -> Vec<Relation> {
         let node = cursor.node();
         match node.kind() {
             "relation" => {
-                if let Some(reference) = node.named_child(0).filter(|n| n.kind() == "object_reference")
-                    && let Some(name) = text(reference.child_by_field_name("name"))
-                {
-                    let (schema, alias) = (text(reference.child_by_field_name("schema")), text(node.child_by_field_name("alias")));
-                    out.push(Relation { schema, name, alias, cte: false });
+                let alias = text(node.child_by_field_name("alias"));
+                match node.named_child(0) {
+                    Some(reference) if reference.kind() == "object_reference" => {
+                        if let Some(name) = text(reference.child_by_field_name("name")) {
+                            out.push(Relation { schema: text(reference.child_by_field_name("schema")), name, alias, cte: false, query: None });
+                        }
+                    }
+                    // `(select …) s`: a table named by its alias.
+                    Some(sub) if sub.kind() == "subquery" => {
+                        if let Some(alias) = alias {
+                            let query = raw(Some(sub)).trim().trim_start_matches('(').trim_end_matches(')').to_string();
+                            out.push(Relation { schema: None, name: alias.clone(), alias: Some(alias), cte: false, query: Some(query) });
+                        }
+                    }
+                    _ => {}
                 }
             }
             "cte" => {
                 if let Some(name) = text(node.named_child(0).filter(|n| n.kind() == "identifier")) {
-                    out.push(Relation { schema: None, name, alias: None, cte: true });
+                    let query = (0..node.named_child_count() as u32)
+                        .filter_map(|i| node.named_child(i))
+                        .find(|n| n.kind() == "statement")
+                        .map(|n| raw(Some(n)).to_string());
+                    out.push(Relation { schema: None, name, alias: None, cte: true, query });
                 }
             }
             _ => {}
@@ -167,6 +184,87 @@ pub fn relations(sql: &str) -> Vec<Relation> {
             }
         }
         break;
+    }
+    out
+}
+
+/// The tables of `schemas` a relation names: `search_path` order when unqualified.
+fn table_of<'a>(r: &Relation, schemas: &'a [Schema]) -> Option<&'a yadbc_core::schema::Table> {
+    if r.query.is_some() || r.cte {
+        return None;
+    }
+    schemas
+        .iter()
+        .filter(|s| r.schema.as_ref().is_none_or(|n| *n == s.name.to_lowercase()))
+        .find_map(|s| s.tables.iter().find(|t| t.name.to_lowercase() == r.name))
+}
+
+/// A column as offered: its name, and its type with what else matters.
+fn column_detail(c: &yadbc_core::schema::Column) -> String {
+    match (c.primary_key, c.nullable) {
+        (true, _) => format!("{} · primary key", c.data_type),
+        (false, false) => format!("{} · not null", c.data_type),
+        _ => c.data_type.clone(),
+    }
+}
+
+/// The columns a select returns, with what's known of their types: each term's
+/// alias or column name; `*` and `t.*` from its tables. `ctes` are the
+/// statement's, for a select that reads one.
+// ponytail: expressions without an alias are named as Postgres does only for a
+// bare function call; SQLite names them by their text, which isn't offered.
+fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8) -> Vec<(String, String)> {
+    let Some(tree) = PARSER.with_borrow_mut(|p| p.parse(query, None)) else { return vec![] };
+    let inner = relations(query);
+    // A relation's columns: a table's, or a CTE's or subquery's, worked out again.
+    let columns_of = |r: &Relation| -> Vec<(String, String)> {
+        if let Some(t) = table_of(r, schemas) {
+            return t.columns.iter().map(|c| (c.name.clone(), column_detail(c))).collect();
+        }
+        let query = r.query.as_ref().or_else(|| ctes.iter().find(|c| c.cte && c.name == r.name)?.query.as_ref());
+        match query {
+            Some(q) if depth < 4 => output_columns(q, schemas, ctes, depth + 1),
+            _ => vec![],
+        }
+    };
+    let top = inner.iter().filter(|r| !r.cte).collect::<Vec<_>>();
+    let by_name = |q: &str| top.iter().find(|r| r.alias.as_deref() == Some(q) || (r.alias.is_none() && r.name == q)).copied();
+    let text = |n: Option<tree_sitter::Node>| n.and_then(|n| n.utf8_text(query.as_bytes()).ok()).map(sql_name);
+    // The first select list in the tree is the outermost select's.
+    let mut stack = vec![tree.root_node()];
+    let list = loop {
+        let Some(node) = stack.pop() else { return vec![] };
+        if node.kind() == "select_expression" {
+            break node;
+        }
+        stack.extend((0..node.named_child_count() as u32).rev().filter_map(|i| node.named_child(i)));
+    };
+    let mut out = vec![];
+    for term in (0..list.named_child_count() as u32).filter_map(|i| list.named_child(i)).filter(|n| n.kind() == "term") {
+        let value = term.child_by_field_name("value");
+        let qualifier = |v: tree_sitter::Node| text(v.named_child(0).filter(|n| n.kind() == "object_reference").and_then(|r| r.child_by_field_name("name")));
+        let field = value.filter(|v| v.kind() == "field").map(|v| {
+            let name = text(v.child_by_field_name("name")).unwrap_or_default();
+            let from: Vec<&Relation> = match qualifier(v) {
+                Some(q) => by_name(&q).into_iter().collect(),
+                None => top.clone(),
+            };
+            let detail = from.iter().flat_map(|r| columns_of(r)).find(|(c, _)| c.to_lowercase() == name).map(|(_, d)| d);
+            (name, detail.unwrap_or_default())
+        });
+        if let Some(alias) = text(term.child_by_field_name("alias")) {
+            out.push((alias, field.map(|f| f.1).unwrap_or_default()));
+        } else if let Some(field) = field {
+            out.push(field);
+        } else if let Some(v) = value.filter(|v| v.kind() == "all_fields") {
+            let from: Vec<&Relation> = match qualifier(v) {
+                Some(q) => by_name(&q).into_iter().collect(),
+                None => top.clone(),
+            };
+            out.extend(from.iter().flat_map(|r| columns_of(r)));
+        } else if let Some(v) = value.filter(|v| v.kind() == "invocation") {
+            out.extend(text(v.named_child(0).and_then(|r| r.child_by_field_name("name"))).map(|f| (f, String::new())));
+        }
     }
     out
 }
@@ -288,6 +386,19 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
             add(&cte.name, (table_rank, 0), Kind::Table, "with");
         }
     }
+    // Columns of the CTEs and subqueries the statement reads: `r.` lists one's,
+    // and in an expression they're the statement's own columns.
+    let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
+    for r in relations.iter().filter(|r| !r.cte) {
+        let query = r.query.as_ref().or_else(|| ctes.iter().find(|c| c.name == r.name)?.query.as_ref());
+        let Some(query) = query else { continue };
+        let named = qualifier.is_some() && (alias == Some(r) || (alias.is_none() && qualifier.as_ref() == Some(&r.name)));
+        if named || (qualifier.is_none() && ctx != Ctx::Table) {
+            for (name, detail) in output_columns(query, schemas, &ctes, 0) {
+                add(&name, (if named { 0 } else { mentioned_col_rank }, 0), Kind::Column, &detail);
+            }
+        }
+    }
     for schema in schemas {
         if qualifier.is_none() && schemas.len() > 1 {
             add(&schema.name, (table_rank, 0), Kind::Schema, "schema");
@@ -302,7 +413,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema]) ->
             if (qualifier.is_none() && ctx != Ctx::Table) || is_table {
                 let rank = if is_table { 0 } else if mentions(&schema.name, &table.name) { mentioned_col_rank } else { other_col_rank };
                 for col in &table.columns {
-                    add(&col.name, (rank, 0), Kind::Column, &col.data_type);
+                    add(&col.name, (rank, 0), Kind::Column, &column_detail(col));
                 }
             }
         }
@@ -369,7 +480,7 @@ mod tests {
     }
 
     fn rel(schema: Option<&str>, name: &str, alias: Option<&str>, cte: bool) -> Relation {
-        Relation { schema: schema.map(Into::into), name: name.into(), alias: alias.map(Into::into), cte }
+        Relation { schema: schema.map(Into::into), name: name.into(), alias: alias.map(Into::into), cte, query: None }
     }
 
     #[test]
@@ -378,7 +489,8 @@ mod tests {
             relations("select u.id from public.Users u join \"Orders\" as o on o.user_id = u.id where "),
             vec![rel(Some("public"), "users", Some("u"), false), rel(None, "Orders", Some("o"), false)]
         );
-        assert_eq!(relations("with recent as (select 1) select * from recent, "), vec![rel(None, "recent", None, true), rel(None, "recent", None, false)]);
+        let cte = Relation { query: Some("select 1".into()), ..rel(None, "recent", None, true) };
+        assert_eq!(relations("with recent as (select 1) select * from recent, "), vec![cte, rel(None, "recent", None, false)]);
         assert_eq!(relations("update accounts set "), vec![rel(None, "accounts", None, false)]);
     }
 
@@ -413,6 +525,19 @@ mod tests {
         // After from/join: tables only, though a column or keyword starts the same.
         assert_eq!(labels("select * from u|", &schemas), ["users"]);
         assert_eq!(labels("select * from orders join t|", &schemas), Vec::<String>::new());
+        // CTEs and subqueries: their select's columns, types where they're plain columns.
+        let cte = "with recent as (select o.id, total as amount, count(*), u.* from orders o join users u on true) ";
+        assert_eq!(labels(&format!("{cte}select r.| from recent r"), &schemas), ["id", "count", "email", "amount"]);
+        assert_eq!(labels(&format!("{cte}select recent.| from recent"), &schemas)[0], "id");
+        assert_eq!(labels("select s.| from (select id, total * 2 as twice from orders) s", &schemas), ["id", "twice"]);
+        // ponytail: the subquery's own tables count as mentioned too, so their
+        // columns are offered alongside; scope tracking would drop them.
+        assert!(labels("select | from (select user_id as who from orders) s", &schemas).contains(&"who".to_string()));
+        let detail = |sql: &str, label: &str| {
+            let at = sql.find('|').unwrap();
+            complete(&sql.replace('|', ""), at, true, &schemas).items.into_iter().find(|s| s.label == label).map(|s| s.detail)
+        };
+        assert_eq!(detail("select s.| from (select o.total as t from orders o) s", "t").as_deref(), Some("int4"));
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas).items.is_empty());
     }
