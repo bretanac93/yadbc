@@ -107,6 +107,7 @@ pub struct QueryView {
     /// The running statement changes the schema, so reload the sidebar after it.
     changes_schema: bool,
     _reader: Option<Task<()>>,
+    vim: crate::vim::Vim,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -235,7 +236,15 @@ impl QueryView {
             _saving: None,
             changes_schema: false,
             _reader: None,
+            vim: Default::default(),
             _subscriptions: vec![
+                {
+                    // Before the editor's own key bindings, so normal mode can take keys like Enter.
+                    let weak = cx.entity().downgrade();
+                    cx.intercept_keystrokes(move |ev, window, cx| {
+                        let _ = weak.update(cx, |this, cx| this.vim_key(ev, window, cx));
+                    })
+                },
                 run_on_ctrl_enter,
                 apply_filter,
                 edit_on_double_click,
@@ -717,6 +726,40 @@ fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usi
         false => v,
     };
     rows.map(|r| cols.clone().map(|c| quote(cell(r, c))).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>().join("\n")
+}
+
+impl QueryView {
+    fn vim_key(&mut self, ev: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::vim::Action;
+        if !crate::vim::enabled(cx) || !self.editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let (text, cursor) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.cursor())
+        };
+        let before = (self.vim.mode, self.vim.pending());
+        let action = self.vim.key(&crate::vim::token(&ev.keystroke), &text, cursor);
+        if action == Action::Pass {
+            return;
+        }
+        cx.stop_propagation();
+        self.editor.update(cx, |editor, cx| match action {
+            Action::Pass | Action::Handled => {}
+            Action::Move(at) => editor.set_selected_range(at..at, cx),
+            Action::Select { range, reversed } => editor.set_selected_range_with_direction(range, reversed, cx),
+            Action::Edit { range, text, cursor } => {
+                editor.set_selected_range(range, cx);
+                editor.replace(text, window, cx);
+                editor.set_selected_range(cursor..cursor, cx);
+            }
+            Action::Undo => window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx),
+            Action::Redo => window.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx),
+        });
+        if before != (self.vim.mode, self.vim.pending()) {
+            cx.notify();
+        }
+    }
 }
 
 /// 50000 -> "50,000".

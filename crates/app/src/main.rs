@@ -8,6 +8,7 @@ mod query_view;
 mod schema_tree;
 mod scripts_panel;
 mod theme;
+mod vim;
 mod workspace;
 
 use connections_view::{Connected, ConnectionsView};
@@ -141,6 +142,7 @@ fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         theme::init(cx);
+        vim::init(cx);
         // Ctrl+Enter runs the statement under the cursor; this runs everything.
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" },

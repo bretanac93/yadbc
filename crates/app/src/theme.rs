@@ -94,7 +94,8 @@ fn apply(cx: &mut App) {
 fn choose(name: Option<String>, cx: &mut App) {
     cx.set_global(Choice(name.clone()));
     apply(cx);
-    if let Err(e) = settings::save(&settings::default_path(), &Settings { theme: name }) {
+    let path = settings::default_path();
+    if let Err(e) = settings::save(&path, &Settings { theme: name, ..settings::load(&path) }) {
         eprintln!("couldn't save the theme choice: {e}");
     }
 }

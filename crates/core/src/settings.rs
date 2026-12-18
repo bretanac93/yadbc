@@ -9,6 +9,9 @@ pub struct Settings {
     /// A theme name; `None` follows the system's light or dark appearance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    /// Vim keys in the SQL editor.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vim: bool,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -39,7 +42,7 @@ mod tests {
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!("yadbc-settings-{}/settings.toml", std::process::id()));
         assert_eq!(load(&path), Settings::default());
-        let settings = Settings { theme: Some("Catppuccin Mocha".into()) };
+        let settings = Settings { theme: Some("Catppuccin Mocha".into()), vim: true };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
         save(&path, &Settings::default()).unwrap();

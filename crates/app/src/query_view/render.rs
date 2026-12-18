@@ -11,6 +11,24 @@ impl Render for QueryView {
             .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
+            .child(
+                Button::new("vim")
+                    .xsmall()
+                    .ghost()
+                    .selected(crate::vim::enabled(cx))
+                    .label("Vim")
+                    .tooltip("Vim keys in the editor")
+                    .on_click(|_, _, cx| crate::vim::toggle(cx)),
+            )
+            .when(crate::vim::enabled(cx), |bar| {
+                bar.child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!("{} {}", self.vim.mode.label(), self.vim.pending())),
+                )
+            })
             .child(div().flex_1())
             .map(|bar| {
                 if running {
