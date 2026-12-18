@@ -6,6 +6,8 @@ Remove credentials, connection strings and private data from logs and screenshot
 
 ## Making a change
 
+Coding agents: start with [AGENTS.md](AGENTS.md) (workflow, checks and the code quality bar).
+
 1. Fork the repo and create a branch from the latest `master`.
 2. Keep the change focused. See the [workspace layout](README.md#layout) for where
    code belongs. Keep logic separate from GPUI views and add a regression test for bug fixes.
