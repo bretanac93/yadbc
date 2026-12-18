@@ -1,9 +1,22 @@
 name: CodeQL
+# Docs-only changes skip the scan; the weekly run covers everything.
 on:
   push:
     branches: [master]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.claude/**'
+      - 'LICENSE'
+      - 'NOTICE'
   pull_request:
     branches: [master]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.claude/**'
+      - 'LICENSE'
+      - 'NOTICE'
   schedule:
     - cron: '17 4 * * 1'
 

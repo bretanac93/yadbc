@@ -1,11 +1,25 @@
 name: Rust
 
+# Docs-only changes skip CI. Tag pushes (releases) always run: GitHub doesn't
+# apply path filters to tags.
 on:
   pull_request:
     branches: [master]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.claude/**'
+      - 'LICENSE'
+      - 'NOTICE'
   push:
     tags: ['v[0-9]*']
     branches: [master]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.claude/**'
+      - 'LICENSE'
+      - 'NOTICE'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
