@@ -1,3 +1,6 @@
+// Release builds on Windows open no console window next to the app.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 extern crate gpui_kit as gpui;
 
 mod changes;
@@ -188,6 +191,8 @@ fn main() {
         let start = parse_args(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),
+            // Matches the desktop entry, so Linux docks show the right icon.
+            app_id: Some("com.cesarbretana.yadbc".into()),
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {

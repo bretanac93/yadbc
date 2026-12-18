@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=yadbc
+GenericName=SQL Client
+Comment=Query PostgreSQL, MySQL and SQLite databases
+Exec=yadbc
+Icon=com.cesarbretana.yadbc
+StartupWMClass=com.cesarbretana.yadbc
+Terminal=false
+Categories=Development;Database;
+Keywords=sql;database;postgres;postgresql;mysql;sqlite;

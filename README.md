@@ -29,6 +29,25 @@ Website: [cesarbretana.com/yadbc](http://cesarbretana.com/yadbc/)
 
 ## Install
 
+**Linux and macOS**, the latest release for your user (no root):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/bretanac93/yadbc/master/install.sh | sh
+```
+
+On Linux that puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a desktop entry; on macOS, `yadbc.app` in `~/Applications`.
+
+**Other ways:**
+
+| | |
+|---|---|
+| Linux, any distro | `yadbc-<arch>.AppImage` from [releases](https://github.com/bretanac93/yadbc/releases): `chmod +x` and run |
+| macOS (Homebrew) | `brew install --cask bretanac93/tap/yadbc` |
+| Windows (Chocolatey) | `choco install yadbc` |
+| Anything else | the archives on [releases](https://github.com/bretanac93/yadbc/releases), checked by `SHA256SUMS` |
+
+The macOS app isn't notarized yet: the install script and the cask clear its quarantine flag so it opens. From a downloaded zip, run `xattr -dr com.apple.quarantine yadbc.app` once.
+
 **From source**, with stable Rust. On Linux you also need the Wayland/X11, fontconfig and Vulkan development packages (the list is in [`.github/workflows/rust.yml`](.github/workflows/rust.yml)).
 
 ```sh
@@ -45,8 +64,6 @@ nix build github:bretanac93/yadbc             # binaries in ./result/bin
 ```
 
 `nix develop` gives a shell with the toolchain and the native libraries the build links against.
-
-**Binaries** for Linux, macOS and Windows are attached to tagged [releases](https://github.com/bretanac93/yadbc/releases).
 
 Started with no arguments, yadbc opens the saved connections screen. It can also open straight onto a query:
 

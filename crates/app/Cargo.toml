@@ -15,3 +15,6 @@ async-channel = "2"
 [features]
 # Lets scripts click and screenshot the running app (debug builds only).
 driver = ["gpui-kit/driver"]
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"

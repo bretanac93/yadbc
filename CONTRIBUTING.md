@@ -33,3 +33,14 @@ formatting changes. For database changes, use a disposable database and see the
 Unless you explicitly state otherwise, you submit contributions under the
 [Apache License 2.0](LICENSE). Only submit work you have permission to license.
 See [NOTICE](NOTICE) for attribution and exceptions.
+
+## Releasing
+
+1. Bump `version` in `crates/app/Cargo.toml` (and `Cargo.lock`) in a PR, and merge it.
+2. Tag that master commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+
+[`release.yml`](.github/workflows/release.yml) builds the Linux tarballs and
+AppImages, the universal macOS app, the Windows zip and the Chocolatey package,
+then publishes the GitHub release. It updates the Homebrew tap
+(`bretanac93/homebrew-tap`) when the `HOMEBREW_TAP_TOKEN` secret is set, and
+Chocolatey when `CHOCO_API_KEY` is set. Packaging files live in `packaging/`.
