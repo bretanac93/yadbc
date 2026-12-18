@@ -1,0 +1,263 @@
+//! The connection form's values, apart from its widgets: filled from a saved
+//! connection, and checked and turned back into one.
+
+use yadbc_core::connections::{Connection, Kind, PgSettings, SslMode};
+use yadbc_core::ssh::SshSettings;
+use yadbc_core::{ClientCert, Trust};
+
+pub const POSTGRES: &str = "PostgreSQL";
+pub const SQLITE: &str = "SQLite";
+pub const SSL_MODES: [(&str, SslMode); 3] = [("Prefer", SslMode::Prefer), ("Require", SslMode::Require), ("Disable", SslMode::Disable)];
+pub const TRUST_SYSTEM: &str = "Trusted CAs";
+pub const TRUST_FILE: &str = "Certificate file";
+pub const TRUST_NONE: &str = "Don't verify (insecure)";
+pub const DIRECT: &str = "Direct";
+pub const THROUGH_SSH: &str = "Through SSH";
+pub const PW_SAVED: &str = "Saved password";
+pub const PW_COMMAND: &str = "A command's output";
+
+/// What the form's fields hold: text as typed, choices by their label.
+/// Passwords aren't here; they live in the keyring.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConnectionForm {
+    pub driver: &'static str,
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub user: String,
+    pub database: String,
+    pub ssl_mode: &'static str,
+    pub trust: &'static str,
+    pub ca_file: String,
+    pub client_cert: String,
+    pub client_key: String,
+    pub password_from: &'static str,
+    pub password_command: String,
+    pub sqlite_path: String,
+    pub route: &'static str,
+    pub ssh_host: String,
+    pub ssh_port: String,
+    pub ssh_user: String,
+    pub ssh_key: String,
+}
+
+impl From<&Connection> for ConnectionForm {
+    fn from(conn: &Connection) -> Self {
+        let (driver, sqlite_path, pg) = match &conn.kind {
+            Kind::Postgres(pg) => (POSTGRES, String::new(), pg.clone()),
+            Kind::Sqlite { path } => (SQLITE, path.clone(), PgSettings::default()),
+        };
+        let (trust, ca_file) = match pg.trust {
+            Trust::System => (TRUST_SYSTEM, String::new()),
+            Trust::CaFile(path) => (TRUST_FILE, path),
+            Trust::Insecure => (TRUST_NONE, String::new()),
+        };
+        let cert = pg.client_cert.unwrap_or(ClientCert { cert: String::new(), key: String::new() });
+        let route = if pg.ssh.is_some() { THROUGH_SSH } else { DIRECT };
+        let ssh = pg.ssh.unwrap_or(SshSettings { host: String::new(), port: 22, user: String::new(), key: String::new() });
+        Self {
+            driver,
+            name: conn.name.clone(),
+            host: pg.host,
+            port: pg.port.to_string(),
+            user: pg.user,
+            database: pg.database,
+            ssl_mode: SSL_MODES.iter().find(|(_, m)| *m == pg.ssl_mode).map_or("Prefer", |(l, _)| *l),
+            trust,
+            ca_file,
+            client_cert: cert.cert,
+            client_key: cert.key,
+            password_from: if pg.password_command.is_some() { PW_COMMAND } else { PW_SAVED },
+            password_command: pg.password_command.unwrap_or_default(),
+            sqlite_path,
+            route,
+            ssh_host: ssh.host,
+            ssh_port: ssh.port.to_string(),
+            ssh_user: ssh.user,
+            ssh_key: ssh.key,
+        }
+    }
+}
+
+impl ConnectionForm {
+    /// The text fields, in a fixed order the view pairs its inputs with.
+    pub fn texts(&self) -> [&String; 14] {
+        [
+            &self.name,
+            &self.host,
+            &self.port,
+            &self.user,
+            &self.database,
+            &self.ca_file,
+            &self.client_cert,
+            &self.client_key,
+            &self.password_command,
+            &self.sqlite_path,
+            &self.ssh_host,
+            &self.ssh_port,
+            &self.ssh_user,
+            &self.ssh_key,
+        ]
+    }
+
+    pub fn texts_mut(&mut self) -> [&mut String; 14] {
+        [
+            &mut self.name,
+            &mut self.host,
+            &mut self.port,
+            &mut self.user,
+            &mut self.database,
+            &mut self.ca_file,
+            &mut self.client_cert,
+            &mut self.client_key,
+            &mut self.password_command,
+            &mut self.sqlite_path,
+            &mut self.ssh_host,
+            &mut self.ssh_port,
+            &mut self.ssh_user,
+            &mut self.ssh_key,
+        ]
+    }
+
+    /// The choices, in a fixed order the view pairs its selects with.
+    pub fn choices(&self) -> [&'static str; 5] {
+        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route]
+    }
+
+    pub fn choices_mut(&mut self) -> [&mut &'static str; 5] {
+        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route]
+    }
+
+    /// Checks the form and builds the connection: `id` when it updates a saved
+    /// one, `os_user` the SSH user when none is given. Empty fields take their
+    /// defaults; the error says what to fix.
+    pub fn to_connection(&self, id: Option<&str>, os_user: &str) -> Result<Connection, String> {
+        let text = |s: &String| s.trim().to_string();
+        let or = |s: String, default: &str| if s.is_empty() { default.to_string() } else { s };
+        let kind = if self.driver == SQLITE {
+            let path = text(&self.sqlite_path);
+            if path.is_empty() {
+                return Err("Choose the database file.".into());
+            }
+            Kind::Sqlite { path }
+        } else {
+            let port = text(&self.port);
+            let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("Port must be a number from 1 to 65535, not “{port}”."))? };
+            let trust = match self.trust {
+                TRUST_FILE => match text(&self.ca_file) {
+                    path if path.is_empty() => return Err("Choose the certificate file to trust.".into()),
+                    path => Trust::CaFile(path),
+                },
+                TRUST_NONE => Trust::Insecure,
+                _ => Trust::System,
+            };
+            let ssl_mode = SSL_MODES.iter().find(|(l, _)| *l == self.ssl_mode).map_or(SslMode::Prefer, |(_, m)| *m);
+            let ssh = if self.route == THROUGH_SSH {
+                let host = text(&self.ssh_host);
+                if host.is_empty() {
+                    return Err("Enter the SSH host.".into());
+                }
+                let port = text(&self.ssh_port);
+                let port = if port.is_empty() { 22 } else { port.parse().map_err(|_| format!("SSH port must be a number from 1 to 65535, not “{port}”."))? };
+                let user = or(text(&self.ssh_user), os_user);
+                if user.is_empty() {
+                    return Err("Enter the SSH user.".into());
+                }
+                Some(SshSettings { host, port, user, key: text(&self.ssh_key) })
+            } else {
+                None
+            };
+            let client_cert = match (text(&self.client_cert), text(&self.client_key)) {
+                _ if ssl_mode == SslMode::Disable => None,
+                (cert, key) if cert.is_empty() && key.is_empty() => None,
+                (cert, key) if cert.is_empty() || key.is_empty() => return Err("A client certificate needs both its file and its key file.".into()),
+                (cert, key) => Some(ClientCert { cert, key }),
+            };
+            let password_command = match self.password_from {
+                PW_COMMAND => match text(&self.password_command) {
+                    command if command.is_empty() => return Err("Enter the command that prints the password.".into()),
+                    command => Some(command),
+                },
+                _ => None,
+            };
+            Kind::Postgres(PgSettings {
+                host: or(text(&self.host), "localhost"),
+                port,
+                user: or(text(&self.user), "postgres"),
+                database: text(&self.database),
+                ssl_mode,
+                trust,
+                ssh,
+                client_cert,
+                password_command,
+            })
+        };
+        let name = match text(&self.name) {
+            name if !name.is_empty() => name,
+            _ => match &kind {
+                Kind::Postgres(pg) => format!("{}@{}", if pg.database.is_empty() { &pg.user } else { &pg.database }, pg.host),
+                Kind::Sqlite { path } => path.rsplit('/').next().unwrap_or(path).to_string(),
+            },
+        };
+        let mut conn = Connection::new(name, kind);
+        if let Some(id) = id {
+            conn.id = id.to_string();
+        }
+        Ok(conn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blank_pg() -> ConnectionForm {
+        ConnectionForm::from(&Connection::new(String::new(), Kind::Postgres(PgSettings::default())))
+    }
+
+    #[test]
+    fn saved_connections_survive_the_form() {
+        let pg = PgSettings {
+            host: "db".into(),
+            port: 6432,
+            user: "me".into(),
+            database: "shop".into(),
+            ssl_mode: SslMode::Require,
+            trust: Trust::CaFile("/ca.pem".into()),
+            ssh: Some(SshSettings { host: "bastion".into(), port: 2222, user: "ops".into(), key: "/k".into() }),
+            client_cert: Some(ClientCert { cert: "/c.pem".into(), key: "/c.key".into() }),
+            password_command: Some("pass db".into()),
+        };
+        for conn in [Connection::new("prod".into(), Kind::Postgres(pg)), Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
+            let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();
+            assert_eq!(format!("{back:?}"), format!("{conn:?}"));
+        }
+    }
+
+    #[test]
+    fn empty_fields_take_defaults() {
+        let Kind::Postgres(pg) = blank_pg().to_connection(None, "").unwrap().kind else { panic!() };
+        assert_eq!((pg.host.as_str(), pg.port, pg.user.as_str()), ("localhost", 5432, "postgres"));
+        let conn = ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ssh_port: " ".into(), ..blank_pg() }.to_connection(None, "me").unwrap();
+        assert_eq!(conn.name, "postgres@localhost");
+        let Kind::Postgres(PgSettings { ssh: Some(ssh), .. }) = conn.kind else { panic!() };
+        assert_eq!((ssh.port, ssh.user.as_str()), (22, "me"));
+        let lite = ConnectionForm { driver: SQLITE, sqlite_path: "/data/app.db".into(), ..blank_pg() };
+        assert_eq!(lite.to_connection(None, "").unwrap().name, "app.db");
+        // Client cert fields are ignored with TLS off.
+        let off = ConnectionForm { ssl_mode: "Disable", client_cert: "/c.pem".into(), ..blank_pg() };
+        assert!(off.to_connection(None, "").is_ok());
+    }
+
+    #[test]
+    fn says_what_to_fix() {
+        let err = |form: ConnectionForm| form.to_connection(None, "").unwrap_err();
+        assert_eq!(err(ConnectionForm { driver: SQLITE, ..blank_pg() }), "Choose the database file.");
+        assert!(err(ConnectionForm { port: "54x".into(), ..blank_pg() }).starts_with("Port must be a number"));
+        assert_eq!(err(ConnectionForm { trust: TRUST_FILE, ..blank_pg() }), "Choose the certificate file to trust.");
+        assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }), "Enter the SSH host.");
+        assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ..blank_pg() }), "Enter the SSH user.");
+        assert!(err(ConnectionForm { client_key: "/c.key".into(), ..blank_pg() }).starts_with("A client certificate needs both"));
+        assert_eq!(err(ConnectionForm { password_from: PW_COMMAND, ..blank_pg() }), "Enter the command that prints the password.");
+    }
+}

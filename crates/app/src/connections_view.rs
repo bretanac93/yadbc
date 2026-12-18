@@ -10,22 +10,10 @@ use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::{ClientCert, Trust};
 use yadbc_core::Session;
-use yadbc_core::connections::{self, Connection, Kind, PgSettings, SslMode};
-use yadbc_core::ssh::SshSettings;
+use yadbc_core::connections::{self, Connection, Kind, PgSettings};
 
-const POSTGRES: &str = "PostgreSQL";
-const SQLITE: &str = "SQLite";
-const SSL_MODES: [(&str, SslMode); 3] =
-    [("Prefer", SslMode::Prefer), ("Require", SslMode::Require), ("Disable", SslMode::Disable)];
-const TRUST_SYSTEM: &str = "Trusted CAs";
-const TRUST_FILE: &str = "Certificate file";
-const TRUST_NONE: &str = "Don't verify (insecure)";
-const DIRECT: &str = "Direct";
-const THROUGH_SSH: &str = "Through SSH";
-const PW_SAVED: &str = "Saved password";
-const PW_COMMAND: &str = "A command's output";
+use crate::connection_form::*;
 
 type Choice = Entity<SelectState<Vec<&'static str>>>;
 
@@ -202,128 +190,54 @@ impl ConnectionsView {
 
     /// Puts `conn` into the form. The password is filled in separately.
     fn fill(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
-        let set = |input: &Entity<InputState>, value: String, window: &mut Window, cx: &mut Context<Self>| {
-            input.update(cx, |s, cx| s.set_value(value, window, cx));
-        };
-        set(&self.name, conn.name.clone(), window, cx);
-        set(&self.password, String::new(), window, cx);
-        set(&self.ssh_secret, String::new(), window, cx);
-        let pg = match &conn.kind {
-            Kind::Postgres(pg) => {
-                Self::choose(&self.driver, POSTGRES, window, cx);
-                pg.clone()
-            }
-            Kind::Sqlite { path } => {
-                Self::choose(&self.driver, SQLITE, window, cx);
-                set(&self.sqlite_path, path.clone(), window, cx);
-                PgSettings::default()
-            }
-        };
-        set(&self.host, pg.host, window, cx);
-        set(&self.port, pg.port.to_string(), window, cx);
-        set(&self.user, pg.user, window, cx);
-        set(&self.database, pg.database, window, cx);
-        let ssl = SSL_MODES.iter().find(|(_, m)| *m == pg.ssl_mode).map_or("Prefer", |(l, _)| *l);
-        Self::choose(&self.ssl_mode, ssl, window, cx);
-        let (trust, ca) = match pg.trust {
-            Trust::System => (TRUST_SYSTEM, String::new()),
-            Trust::CaFile(path) => (TRUST_FILE, path),
-            Trust::Insecure => (TRUST_NONE, String::new()),
-        };
-        Self::choose(&self.trust, trust, window, cx);
-        set(&self.ca_file, ca, window, cx);
-        let cert = pg.client_cert.unwrap_or(ClientCert { cert: String::new(), key: String::new() });
-        set(&self.client_cert, cert.cert, window, cx);
-        set(&self.client_key, cert.key, window, cx);
-        Self::choose(&self.password_from, if pg.password_command.is_some() { PW_COMMAND } else { PW_SAVED }, window, cx);
-        set(&self.password_command, pg.password_command.unwrap_or_default(), window, cx);
-        Self::choose(&self.route, if pg.ssh.is_some() { THROUGH_SSH } else { DIRECT }, window, cx);
-        let ssh = pg.ssh.unwrap_or(SshSettings { host: String::new(), port: 22, user: String::new(), key: String::new() });
-        set(&self.ssh_host, ssh.host, window, cx);
-        set(&self.ssh_port, ssh.port.to_string(), window, cx);
-        set(&self.ssh_user, ssh.user, window, cx);
-        set(&self.ssh_key, ssh.key, window, cx);
-        if let Kind::Postgres(_) = conn.kind {
-            set(&self.sqlite_path, String::new(), window, cx);
+        let form = ConnectionForm::from(conn);
+        for (input, value) in self.inputs().into_iter().zip(form.texts()) {
+            input.update(cx, |s, cx| s.set_value(value.clone(), window, cx));
+        }
+        for (choice, value) in self.choices().into_iter().zip(form.choices()) {
+            Self::choose(choice, value, window, cx);
+        }
+        for secret in [&self.password, &self.ssh_secret] {
+            secret.update(cx, |s, cx| s.set_value("", window, cx));
         }
         cx.notify();
     }
 
     /// Reads and checks the form.
     fn form(&self, cx: &App) -> Result<Connection, String> {
-        let text = |input: &Entity<InputState>| input.read(cx).value().trim().to_string();
-        let kind = if Self::chosen(&self.driver, cx) == SQLITE {
-            let path = text(&self.sqlite_path);
-            if path.is_empty() {
-                return Err("Choose the database file.".into());
-            }
-            Kind::Sqlite { path }
-        } else {
-            let port = text(&self.port);
-            let port = if port.is_empty() { 5432 } else { port.parse().map_err(|_| format!("Port must be a number from 1 to 65535, not “{port}”."))? };
-            let trust = match Self::chosen(&self.trust, cx) {
-                TRUST_FILE => match text(&self.ca_file) {
-                    path if path.is_empty() => return Err("Choose the certificate file to trust.".into()),
-                    path => Trust::CaFile(path),
-                },
-                TRUST_NONE => Trust::Insecure,
-                _ => Trust::System,
-            };
-            let chosen_ssl = Self::chosen(&self.ssl_mode, cx);
-            let ssl_mode = SSL_MODES.iter().find(|(l, _)| *l == chosen_ssl).map_or(SslMode::Prefer, |(_, m)| *m);
-            let or = |s: String, default: &str| if s.is_empty() { default.to_string() } else { s };
-            let ssh = if Self::chosen(&self.route, cx) == THROUGH_SSH {
-                let host = text(&self.ssh_host);
-                if host.is_empty() {
-                    return Err("Enter the SSH host.".into());
-                }
-                let port = text(&self.ssh_port);
-                let port = if port.is_empty() { 22 } else { port.parse().map_err(|_| format!("SSH port must be a number from 1 to 65535, not “{port}”."))? };
-                let user = or(text(&self.ssh_user), &std::env::var("USER").unwrap_or_default());
-                if user.is_empty() {
-                    return Err("Enter the SSH user.".into());
-                }
-                Some(SshSettings { host, port, user, key: text(&self.ssh_key) })
-            } else {
-                None
-            };
-            let client_cert = match (text(&self.client_cert), text(&self.client_key)) {
-                _ if ssl_mode == SslMode::Disable => None,
-                (cert, key) if cert.is_empty() && key.is_empty() => None,
-                (cert, key) if cert.is_empty() || key.is_empty() => return Err("A client certificate needs both its file and its key file.".into()),
-                (cert, key) => Some(ClientCert { cert, key }),
-            };
-            let password_command = match Self::chosen(&self.password_from, cx) {
-                PW_COMMAND => match text(&self.password_command) {
-                    command if command.is_empty() => return Err("Enter the command that prints the password.".into()),
-                    command => Some(command),
-                },
-                _ => None,
-            };
-            Kind::Postgres(PgSettings {
-                host: or(text(&self.host), "localhost"),
-                port,
-                user: or(text(&self.user), "postgres"),
-                database: text(&self.database),
-                ssl_mode,
-                trust,
-                ssh,
-                client_cert,
-                password_command,
-            })
-        };
-        let mut name = text(&self.name);
-        if name.is_empty() {
-            name = match &kind {
-                Kind::Postgres(pg) => format!("{}@{}", or_user_db(pg), pg.host),
-                Kind::Sqlite { path } => path.rsplit('/').next().unwrap_or(path).to_string(),
-            };
+        let mut form = ConnectionForm::default();
+        for (input, value) in self.inputs().into_iter().zip(form.texts_mut()) {
+            *value = input.read(cx).value().to_string();
         }
-        let mut conn = Connection::new(name, kind);
-        if let Some(id) = &self.selected {
-            conn.id = id.clone();
+        for (choice, value) in self.choices().into_iter().zip(form.choices_mut()) {
+            *value = Self::chosen(choice, cx);
         }
-        Ok(conn)
+        form.to_connection(self.selected.as_deref(), &std::env::var("USER").unwrap_or_default())
+    }
+
+    /// The text inputs, in [`ConnectionForm::texts`] order.
+    fn inputs(&self) -> [&Entity<InputState>; 14] {
+        [
+            &self.name,
+            &self.host,
+            &self.port,
+            &self.user,
+            &self.database,
+            &self.ca_file,
+            &self.client_cert,
+            &self.client_key,
+            &self.password_command,
+            &self.sqlite_path,
+            &self.ssh_host,
+            &self.ssh_port,
+            &self.ssh_user,
+            &self.ssh_key,
+        ]
+    }
+
+    /// The choices, in [`ConnectionForm::choices`] order.
+    fn choices(&self) -> [&Choice; 5] {
+        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route]
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -478,10 +392,6 @@ impl ConnectionsView {
                 .child(crate::theme::picker("theme-connections")),
             )
     }
-}
-
-fn or_user_db(pg: &PgSettings) -> &str {
-    if pg.database.is_empty() { &pg.user } else { &pg.database }
 }
 
 impl Render for ConnectionsView {
