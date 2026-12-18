@@ -103,7 +103,7 @@
 
             meta = {
               description = "A native SQL client (PostgreSQL, SQLite) in Rust with GPUI";
-              homepage = "https://github.com/lamg/yadbc";
+              homepage = "https://github.com/bretanac93/yadbc";
               mainProgram = "yadbc";
               platforms = pkgs.lib.platforms.linux;
             };
@@ -116,7 +116,7 @@
         }
       );
 
-      # `nix run github:lamg/yadbc` (or `#yadbc`, `#yadbc-mcp`) runs these.
+      # `nix run github:bretanac93/yadbc` (or `#yadbc`, `#yadbc-mcp`) runs these.
       apps = forAllSystems (
         system:
         let
