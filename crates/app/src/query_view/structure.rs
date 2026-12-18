@@ -129,7 +129,9 @@ impl QueryView {
             .children(self.ddl.as_ref().map(|ddl| {
                 div()
                     .mx_2()
-                    .h(px(260.))
+                    // Its own height: the column would otherwise squeeze it to fit.
+                    .flex_shrink_0()
+                    .h(px(320.))
                     .border_1()
                     .border_color(cx.theme().border)
                     .child(Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full())

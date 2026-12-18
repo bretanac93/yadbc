@@ -109,7 +109,7 @@ async fn pg(session: &Session, schema: &str, table: &str) -> Result<Structure, S
                                  when 'f' then 'foreign key' when 'x' then 'exclusion' else con.contype::text end,
                 pg_get_constraintdef(con.oid)
          from pg_constraint con join pg_class c on c.oid = con.conrelid
-         {rel} and con.contype <> 't'
+         {rel} and con.contype not in ('t', 'n')
          order by array_position('{{p,u,f,c,x}}', con.contype::text), con.conname"
     ))
     .await?
