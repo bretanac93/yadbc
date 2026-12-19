@@ -147,7 +147,6 @@ async fn open_with(
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("SSH tunnel: {e}"))?;
         let port = listener.local_addr().map_err(|e| format!("SSH tunnel: {e}"))?.port();
         let handle = Arc::new(handle);
-        // ponytail: like `ssh -L`, any local process can use the port while it's open.
         let accept = tokio::spawn(async move {
             while let Ok((mut socket, from)) = listener.accept().await {
                 let (handle, host) = (handle.clone(), target_host.clone());

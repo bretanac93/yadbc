@@ -45,9 +45,6 @@ fn followers(clause: &str) -> &'static [&'static str] {
 const VALUE_WORDS: &[&str] = &["null", "true", "false", "asc", "desc", "end"];
 
 /// What fits at the cursor, judged from the tokens before it in its statement.
-// ponytail: a token heuristic. tree-sitter's recovery on half-typed SQL is too
-// loose for this (`select  from t` parses `from` as a column); it does find the
-// statement's tables well, so `relations` uses it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ctx {
     /// Nothing yet: a statement keyword.
@@ -283,7 +280,6 @@ fn describe_table(schema: &Schema, t: &yadbc_core::schema::Table) -> String {
         TableKind::MaterializedView => "materialized view",
         TableKind::ForeignTable => "foreign table",
     };
-    // ponytail: the first columns only; the Structure view has the rest.
     let mut out = format!("**{}.{}** {kind}\n", schema.name, t.name);
     for c in t.columns.iter().take(20) {
         out += &format!("\n- {} {}", c.name, column_detail(c));
@@ -334,8 +330,6 @@ fn column_detail(c: &yadbc_core::schema::Column) -> String {
 /// The columns a select returns, with what's known of their types: each term's
 /// alias or column name; `*` and `t.*` from its tables. `ctes` are the
 /// statement's, for a select that reads one.
-// ponytail: expressions without an alias are named as Postgres does only for a
-// bare function call; SQLite names them by their text, which isn't offered.
 fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8) -> Vec<(String, String)> {
     let Some(tree) = PARSER.with_borrow_mut(|p| p.parse(query, None)) else { return vec![] };
     let inner = relations(query);
@@ -644,8 +638,6 @@ mod tests {
         assert_eq!(labels(&format!("{cte}select r.| from recent r"), &schemas), ["id", "count", "email", "amount"]);
         assert_eq!(labels(&format!("{cte}select recent.| from recent"), &schemas)[0], "id");
         assert_eq!(labels("select s.| from (select id, total * 2 as twice from orders) s", &schemas), ["id", "twice"]);
-        // ponytail: the subquery's own tables count as mentioned too, so their
-        // columns are offered alongside; scope tracking would drop them.
         assert!(labels("select | from (select user_id as who from orders) s", &schemas).contains(&"who".to_string()));
         let detail = |sql: &str, label: &str| {
             let at = sql.find('|').unwrap();

@@ -5,8 +5,6 @@ use crate::Dialect;
 use crate::schema::Object;
 use crate::structure::{Column, Structure, flag, lit, rows, text};
 
-// ponytail: partitions, inheritance, storage parameters, grants and ownership
-// aren't in the DDL; add them when someone needs a full dump of a table.
 pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> Result<Structure, String> {
     let (s, t) = (lit(schema), lit(table));
     let rel = format!("join pg_namespace n on n.oid = c.relnamespace where n.nspname = {s} and c.relname = {t}");

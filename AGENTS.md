@@ -42,6 +42,11 @@ Dependencies point one way: `app` and `mcp` → `sql` → `core`.
 5. **Finish with a PR**: push the branch, `gh pr create --base master`, title
    in the same semantic form (PRs are squash merged, the title becomes the
    commit). Describe the change and how it was tested. Don't merge it yourself.
+6. **Few PRs.** Before opening one, check the open ones (`gh pr list`). Work
+   that belongs with an open PR (the same feature, a follow-up fix, docs
+   beside docs) is another commit on its branch, with its description
+   updated; a new PR is for unrelated work. When one PR replaces another,
+   close the old one.
 
 ## Tests
 
@@ -74,6 +79,7 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 - **Drivers are an enum, not a trait.** `Session` matches on its variants and
   the compiler finds every place a new driver must be handled. `Dialect` is
   plain data. No trait with one implementation, no traits just to mock.
+  Why: [docs/adr/0001](docs/adr/0001-drivers-are-an-enum.md).
 - **Each driver owns what it knows.** Error codes, catalog queries, quoting,
   cancel: in the driver. Callers never parse English error messages.
 - **Errors are strings for people**, with a hint when the fix isn't obvious.
@@ -81,12 +87,13 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 - **Performance is a feature.** Stream results, show first rows early, share
   with `Arc` and copy-on-write, don't copy rows, send results over channels
   instead of sharing state. Measure; don't guess.
-- **Small and boring wins.** Reuse what's here before adding; std and
-  existing dependencies before new ones; no scaffolding "for later". Mark a
-  known ceiling with a `ponytail:` comment naming it and the upgrade path.
+- **Small and boring wins.** Follow the [Rust skill](.agents/skills/rust/SKILL.md)
+  whenever you write or review code here.
 - **Every bug fix gets a regression test.** Driver behaviour is tested
   against the real databases, in the shared test bodies that cover all of them.
-- **Comments say why**, briefly. Doc comments on public items.
+- **Comments say why**, briefly. Doc comments on public items. Comments are
+  written for the code's readers: no skill, plugin or other extension puts
+  its own comments or markers in the code.
 - Not wanted: SOLID as a checklist, inheritance-style trait hierarchies,
   dependency injection, immutable-everything rewrites that fight GPUI's
   entities.
@@ -95,3 +102,6 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 
 - [Adding a database](.agents/skills/add-database/SKILL.md): every place a new
   driver plugs in, in order, and what MySQL taught us.
+- [Rust](.agents/skills/rust/SKILL.md): the smallest change that is correct:
+  what to check before writing, the shapes we prefer, errors, types, async,
+  speed, tests, reviews.

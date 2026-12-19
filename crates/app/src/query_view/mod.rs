@@ -371,7 +371,6 @@ impl QueryView {
     }
 
     /// Writes the script if the text changed; true if it wrote.
-    // ponytail: a synchronous write on the UI thread; scripts are small. Move to a background task if that shows up.
     pub fn save_script(&mut self, cx: &mut App) -> bool {
         let text = self.editor.read(cx).value().to_string();
         let Some((path, saved)) = &mut self.script else { return false };
@@ -695,7 +694,6 @@ impl QueryView {
     fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
         let Some(b) = &self.browsing else { return };
         if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
-            // ponytail: a failed write only loses the layout; not worth a notice.
             let _ = yadbc_core::layout::update(&path, &key, change);
         }
     }
@@ -906,7 +904,6 @@ impl QueryView {
 }
 
 /// Cells as tab-separated lines, the way spreadsheets paste them.
-// ponytail: a value holding a tab or newline isn't quoted; quote like CSV if that bites.
 /// Values with a tab, line break or quote are quoted the way spreadsheets paste them.
 fn tsv(rows: std::ops::RangeInclusive<usize>, cols: std::ops::RangeInclusive<usize>, cell: impl Fn(usize, usize) -> String) -> String {
     let quote = |v: String| match v.contains(['\t', '\n', '\r', '"']) {
@@ -960,8 +957,6 @@ fn fmt_count(n: usize) -> String {
 }
 
 /// Whether `sql` may add, remove or rename tables or columns.
-// ponytail: looks at the first word of each statement; good enough to keep the
-// sidebar fresh, the Reload button covers the rest.
 fn changes_schema(sql: &str) -> bool {
     sql.split(';').any(|stmt| {
         let word = stmt.split_whitespace().next().unwrap_or("").to_ascii_lowercase();

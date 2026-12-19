@@ -13,7 +13,7 @@ cask "yadbc" do
   binary "#{appdir}/yadbc.app/Contents/MacOS/yadbc-mcp"
 
   # The app isn't notarized (no Apple Developer ID yet), so Gatekeeper would
-  # refuse to open it. ponytail: drop this once releases are signed.
+  # refuse to open it.
   postflight do
     system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/yadbc.app"]
   end

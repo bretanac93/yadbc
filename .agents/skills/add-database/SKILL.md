@@ -1,6 +1,6 @@
 ---
 name: add-database
-description: Add support for a new database engine (driver) to yadbc, e.g. MariaDB, SQL Server, ClickHouse, DuckDB. Lists every place a driver plugs in, in order, with the contract each must meet and the pitfalls found adding MySQL. Use when asked to add, support or integrate a database, provider or driver.
+description: Add support for a new database engine (driver) to yadbc, e.g. MariaDB, SQL Server, ClickHouse, DuckDB, or a database without SQL such as MongoDB. Lists every place a driver plugs in, in order, with the contract each must meet, every place the app assumes SQL, and the pitfalls found adding MySQL. Use when asked to add, support or integrate a database, provider or driver.
 ---
 
 # Adding a database to yadbc
@@ -14,6 +14,9 @@ fails to build. That's the design, so don't add a trait to dodge it).
 Read [AGENTS.md](../../../AGENTS.md) first: workflow, checks, quality bar.
 
 ## 0. Decide before coding
+
+- **Does it speak SQL?** If not (MongoDB, Redis…), read "A database without
+  SQL" below first: most of the work is outside the driver.
 
 - **The Rust client crate.** It must stream rows (not buffer the whole
   result), support cancelling a running query, TLS through rustls (the
@@ -112,6 +115,65 @@ comment style, a string form, a quote char), teach `scan` and
   round-trips its DDL, explain rolls back.
 - Run everything with every `YADBC_TEST_*` set, plus clippy, then drive the
   app headless: connect, browse, Structure/SQL, a join, Explain, an error.
+
+## A database without SQL
+
+The driver still becomes a `Session` variant, but the app assumes the query
+text is SQL in many places. Decide what the user types first (for MongoDB: a
+subset of the shell's `db.coll.find({...})`, or JSON command documents), then
+go through each place:
+
+- **The language seam.** `session.dialect()` feeds every `yadbc_sql`
+  function: `statements`/`statement_at` (what Ctrl+Enter runs), `parameters`
+  and `bind` (`:name`), `format`, `complete`/`describe`, `unfiltered_writes`
+  (the "Run anyway" prompt), and the app's `changes_schema`. `Session` has to
+  say which language it speaks (for example `Sql(Dialect)` or `Mongo`) and
+  each caller decides what applies. This is the largest change.
+- **Editor**: `.language("sql")` in `query_view` and the Structure view;
+  gpui-kit ships JSON and JavaScript grammars.
+- **Results**: `Event::Columns` fixes the grid's columns before any row.
+  Documents differ: take the first batch's top-level keys and decide what
+  happens to keys that appear later. Nested values become JSON text (Shift+Enter
+  previews them); types with no text form (ObjectId, dates, Decimal128,
+  binary) use extended JSON.
+- **Browsing** (`schema::Browse::sql`): the filter box's text, the sort and
+  the page become the engine's own (MongoDB: a filter document, a sort
+  document, skip/limit), and the filter's placeholder (`where …`) changes.
+- **Sidebar** (`COLUMNS`/`OBJECTS`): list databases and collections; fields
+  from a sample or a validator schema are guesses, so say so. The key
+  (MongoDB: `_id`) is the primary key.
+- **Structure**: no DDL; show what recreates the collection (indexes,
+  validator) as commands that run.
+- **Edits** (`edit.rs`): update, insert and delete by key, in the engine's
+  commands; parse a cell's input so a value keeps its type (a number stays a
+  number, an ObjectId an ObjectId).
+- **Explain**: the engine's own plan with execution stats, parsed into
+  `explain::Plan`; check it can't write.
+- **Read-only** (`query_read_only`, read-only connections, the MCP server):
+  with no transaction to roll back, allow only reading commands (MongoDB:
+  find, count, distinct, aggregate without `$out` or `$merge`). Matching a
+  command name in a structured request is fine, unlike parsing SQL text; a
+  read-only database user is still the real guarantee.
+- **Checks as you type**: no prepare; parse locally, and set `missing` from
+  the engine's not-found error code.
+- **Cancel**: dropping the future doesn't stop the server; tag the operation
+  and kill it (MongoDB: `killOp`).
+- **Connection settings**: `ServerSettings` is one host and port. Cluster URIs
+  (`mongodb+srv://`, replica-set host lists, an auth database) need their own
+  settings in the `Kind` variant; an SSH tunnel to one member of a cluster
+  needs a direct connection.
+- **CSV**: export works as is; import inserts documents.
+- **MCP**: `run_query` and `list_tables` describe SQL and tables; their
+  descriptions and inputs change.
+- **Tests**: the shared test bodies create SQL tables. Give the engine its
+  own bodies for the same behaviours: streaming, cancel, read-only refuses
+  writes, edits, errors, the sidebar.
+
+Ship it in stages: read-only first (connect, browse, query, preview), then
+edits, explain and import.
+
+The refactors that would make room for such engines, and where each kind of
+difference belongs, are planned in `docs/adr/0002-engines-beyond-sql.md`.
 
 ## Pitfalls MySQL taught us
 

@@ -55,7 +55,6 @@ fn has_dollar_quote(sql: &str) -> bool {
 
 /// Statements that update or delete every row of a table, having no `where`:
 /// the start of each, such as `delete from orders`.
-// ponytail: a `where` anywhere counts, even one in a subquery; `with … delete` isn't looked at.
 pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
     statements(sql, dialect)
         .into_iter()
@@ -109,7 +108,6 @@ fn scan(sql: &str, dialect: Dialect, mut code: impl FnMut(usize) -> usize) {
 
 /// `:name` parameters: byte range of each (colon included) and the name.
 /// `::type` casts and anything in strings or comments are not parameters.
-// ponytail: `arr[a:b]` slices with a name after the colon read as a parameter; rare enough.
 pub fn parameters(sql: &str, dialect: Dialect) -> Vec<(Range<usize>, String)> {
     let b = sql.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;

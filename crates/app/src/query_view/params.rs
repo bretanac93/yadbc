@@ -24,7 +24,6 @@ impl ParamStore {
             return;
         }
         self.values.insert(name.to_string(), value);
-        // ponytail: rewrites the small file on each keystroke; debounce if it ever shows.
         if let Some(path) = &self.path
             && let Err(e) = yadbc_core::params::save(path, &self.values)
         {

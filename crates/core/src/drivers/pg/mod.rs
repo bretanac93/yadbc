@@ -230,8 +230,6 @@ impl Pg {
     /// Like [`Pg::query`], for one statement that can't change anything: it runs
     /// in a read-only transaction that is always rolled back. More than one
     /// statement is refused, so none of them can end that transaction early.
-    // ponytail: a function that opens its own connection (dblink) still writes;
-    // a read-only database role is the real guarantee.
     pub fn query_read_only(&self, sql: String) -> Query {
         self.run(sql, true)
     }

@@ -56,7 +56,6 @@ impl Grid {
                     .chain([self.rs.columns[c].len() + 2])
                     .max()
                     .unwrap_or(8);
-                // ponytail: assumes ~8.5px per char; measure with the text system if it looks off.
                 px((longest as f32 * 8.5 + 24.).clamp(60., 420.))
             })
             .collect();

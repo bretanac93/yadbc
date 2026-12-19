@@ -57,9 +57,6 @@ pub struct Column {
 //
 // Its `schema::OBJECTS` query gives (schema, table or "" for a function, kind,
 // name, detail, definition), kind being index, foreign key, trigger or function.
-//
-// ponytail: loads every column of every table in one query; fine up to tens of
-// thousands of tables. Load columns per table on expand if that gets slow.
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
@@ -126,8 +123,6 @@ fn build(rs: &ResultSet) -> Vec<Schema> {
 }
 
 /// Puts each row of a driver's `schema::OBJECTS` on its table or schema.
-// ponytail: a linear search for each row's table; a map if schemas with
-// thousands of tables make loading slow.
 fn attach(schemas: &mut Vec<Schema>, rs: &ResultSet) {
     for r in 0..rs.rows() {
         let text = |c| rs.get(r, c).unwrap_or_default();
