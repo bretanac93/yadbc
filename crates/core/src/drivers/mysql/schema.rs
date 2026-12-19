@@ -8,7 +8,6 @@ macro_rules! user_schemas {
     };
 }
 
-// ponytail: loads every column of every table in one query, as Postgres does.
 pub(crate) const COLUMNS: &str = concat!(
     "
 select t.table_schema, t.table_name, if(t.table_type = 'VIEW', 'view', 'table'),

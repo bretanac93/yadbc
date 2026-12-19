@@ -40,8 +40,6 @@ impl Chunk {
     }
 
     fn end(&mut self, flag: u32) {
-        // ponytail: u32 offsets cap a chunk at 2 GiB of text; flushing at
-        // CHUNK_ROWS keeps us far below that unless cells are ~500 KB each.
         self.ends.push(self.text.len() as u32 | flag);
     }
 

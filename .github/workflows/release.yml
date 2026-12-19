@@ -97,7 +97,6 @@ jobs:
           cp LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE $app/Resources/
           cp packaging/macos/yadbc.icns $app/Resources/
           # Ad-hoc signature: Apple silicon refuses unsigned code.
-          # ponytail: sign with a Developer ID and notarize once there is one.
           codesign --force --deep --sign - yadbc.app
           ditto -c -k --keepParent yadbc.app yadbc-macos-universal.zip
       - uses: actions/upload-artifact@v7

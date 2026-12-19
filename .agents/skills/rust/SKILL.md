@@ -1,6 +1,6 @@
 ---
 name: rust
-description: How Rust is written in yadbc: the smallest change that is correct. What to check before writing code, the shapes we prefer, panics vs errors, types that keep their invariants, async that doesn't stall, measured performance, bug fixes and tests, unsafe, docs and lints, known limits, and how to review and report. Use when writing, changing, fixing, reviewing or designing Rust in yadbc, or choosing a crate.
+description: How Rust is written in yadbc: the smallest change that is correct. What to check before writing code, the shapes we prefer, panics vs errors, types that keep their invariants, async that doesn't stall, measured performance, bug fixes and tests, unsafe, docs and lints, and how to review and report. Use when writing, changing, fixing, reviewing or designing Rust in yadbc, or choosing a crate.
 ---
 
 # Rust in yadbc
@@ -132,17 +132,6 @@ Validation where input comes from outside (SQL, file paths, URLs, anything
 an MCP client sends), error handling that keeps data from being lost,
 secrets handling, accessibility labels, measuring performance work, and
 anything the user asked for explicitly.
-
-## Known limits
-A corner cut on purpose with a real ceiling (a synchronous write on the UI
-thread, an O(n²) scan, a guessed pixel width) is marked where it lives,
-naming the ceiling and the way past it:
-
-```rust
-// ponytail: assumes ~8.5px per char; measure with the text system if it looks off.
-```
-
-`git grep -n 'ponytail:'` lists them all.
 
 ## Reviewing and reporting
 - A review leads with the failing scenario, where it is, and the smallest

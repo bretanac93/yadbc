@@ -15,8 +15,6 @@ where c.relkind in ('r', 'p', 'v', 'm', 'f')
   and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
 order by array_position(current_schemas(false), n.nspname) nulls last, n.nspname, c.relname, a.attnum";
 
-// ponytail: loads every definition up front, function bodies included; fetch on
-// demand if databases with many thousands of functions make this slow.
 pub(crate) const OBJECTS: &str = "
 select n.nspname, t.relname, 'index', i.relname,
        case when ix.indisunique then 'unique ' else '' end

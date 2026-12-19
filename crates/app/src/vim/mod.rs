@@ -7,8 +7,6 @@
 //! dd cc yy x X D C s S Y p P J r o O i a I A u Ctrl+R; `.` repeats the last
 //! normal-mode change with what was typed after it; / ? n N search, ignoring case
 //! unless the pattern has a capital.
-// ponytail: no registers, marks, macros or : commands; `.` takes no count and
-// doesn't repeat visual-mode changes; add on request.
 
 mod app;
 mod editor;
@@ -100,7 +98,6 @@ impl Vim {
                 }
                 self.mode = Mode::Normal;
                 // What was typed, assuming it was typed in one place.
-                // ponytail: moving the cursor while typing makes `.` replay the wrong text.
                 if let Some((start, before)) = self.typing_from.take() {
                     let end = start + text.len().saturating_sub(before);
                     self.inserted = text.get(start..end).filter(|_| end == cursor).unwrap_or_default().to_string();
@@ -316,7 +313,6 @@ impl Vim {
         let Some((pattern, backwards)) = &self.search else { return Action::Handled };
         // Smart case: a capital in the pattern makes it match case.
         let fold = |s: &str| if pattern.chars().any(char::is_uppercase) { s.to_string() } else { s.to_lowercase() };
-        // ponytail: lowercasing can change byte lengths outside ASCII, shifting offsets.
         let (hay, needle) = (fold(text), fold(pattern));
         let starts: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).filter(|i| text.is_char_boundary(*i)).collect();
         let hit = if *backwards != reverse {

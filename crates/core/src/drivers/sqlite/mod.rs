@@ -56,8 +56,6 @@ impl Sqlite {
 }
 
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
-// ponytail: opens a connection per query; keep one per saved connection once
-// those exist.
 pub fn sqlite(path: String, sql: String) -> Query {
     sqlite_query(path, sql, false)
 }

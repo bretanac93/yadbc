@@ -42,6 +42,11 @@ Dependencies point one way: `app` and `mcp` → `sql` → `core`.
 5. **Finish with a PR**: push the branch, `gh pr create --base master`, title
    in the same semantic form (PRs are squash merged, the title becomes the
    commit). Describe the change and how it was tested. Don't merge it yourself.
+6. **Few PRs.** Before opening one, check the open ones (`gh pr list`). Work
+   that belongs with an open PR (the same feature, a follow-up fix, docs
+   beside docs) is another commit on its branch, with its description
+   updated; a new PR is for unrelated work. When one PR replaces another,
+   close the old one.
 
 ## Tests
 
@@ -85,7 +90,9 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
   whenever you write or review code here.
 - **Every bug fix gets a regression test.** Driver behaviour is tested
   against the real databases, in the shared test bodies that cover all of them.
-- **Comments say why**, briefly. Doc comments on public items.
+- **Comments say why**, briefly. Doc comments on public items. Comments are
+  written for the code's readers: no skill, plugin or other extension puts
+  its own comments or markers in the code.
 - Not wanted: SOLID as a checklist, inheritance-style trait hierarchies,
   dependency injection, immutable-everything rewrites that fight GPUI's
   entities.
@@ -96,4 +103,4 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
   driver plugs in, in order, and what MySQL taught us.
 - [Rust](.agents/skills/rust/SKILL.md): the smallest change that is correct:
   what to check before writing, the shapes we prefer, errors, types, async,
-  speed, tests, known limits, reviews.
+  speed, tests, reviews.
