@@ -5,10 +5,13 @@ description: Microsoft's Pragmatic Rust Guidelines, cut to what applies to yadbc
 
 # Rust guidelines for yadbc
 
-From [Microsoft's Pragmatic Rust Guidelines](https://microsoft.github.io/rust-guidelines/)
-(2026.6); look an `M-…` ID up in the [checklist](https://microsoft.github.io/rust-guidelines/guidelines/checklist/index.html).
-AGENTS.md wins where they disagree. How small the code should be is the
-[lean Rust skill](../lean-rust/SKILL.md)'s job; this one is about getting it right.
+Everything needed is on this page; nothing here needs a network. Source:
+Microsoft's Pragmatic Rust Guidelines, version 2026.6 (site generated
+2026-11-30), all 90 rules read and cut to those that apply to yadbc. The
+`M-…` IDs are the source's, kept so a rule can be traced back, not to be
+looked up. AGENTS.md wins where the two disagree. How small code should be
+is the lean Rust skill's job (`.agents/skills/lean-rust/SKILL.md`); this
+one is about getting it right.
 
 ## Panics and errors
 - A panic is a bug, never an expected failure (M-PANIC-IS-STOP, M-PANIC-ON-BUG).
@@ -16,7 +19,8 @@ AGENTS.md wins where they disagree. How small the code should be is the
 - Outside tests, `expect("why it can't fail")`, not `unwrap()`. Assertions
   name the values that broke them (M-PANIC-MESSAGE):
   `assert!(row < rows, "row {row} past {rows} rows")`. No `catch_unwind` to carry on.
-- Errors are strings for people (AGENTS.md; M-APP-ERROR). A type only when
+- Errors are strings for people, with a hint when the fix isn't obvious
+  (M-APP-ERROR allows that in an application). A type only when
   code branches on it, classified from the engine's error code, not its
   message, with `From` so `?` converts (M-FROM-ERROR) and `map_err` to add context.
 - Secrets never reach `Debug`, logs or error text: redact by hand, with a
@@ -81,8 +85,8 @@ defects apart from optional improvements, and measured results apart from predic
 
 ## Not here
 - Builders, mockable syscalls, a `test-util` feature (M-INIT-BUILDER,
-  M-MOCKABLE-SYSCALLS, M-TEST-UTIL): drivers are tested against real
-  databases, and AGENTS.md rules out seams just for tests.
+  M-MOCKABLE-SYSCALLS, M-TEST-UTIL): drivers are tested against real,
+  disposable databases, and we add no trait or seam just to mock.
 - Error structs with backtraces (M-ERRORS-CANONICAL-STRUCTS): no published libraries.
 - `target-cpu` (M-TARGET-CPU): a desktop app runs on CPUs we don't pick.
   mimalloc (M-MIMALLOC-APPS), `foldhash` (M-FAST-HASHER): only with a benchmark.
