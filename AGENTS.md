@@ -106,3 +106,5 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 - [Rust](.agents/skills/rust/SKILL.md): the smallest change that is correct:
   what to check before writing, the shapes we prefer, errors, types, async,
   speed, tests, reviews.
+- Follow the [UI skill](.agents/skills/ui/SKILL.md) when designing, changing
+  or reviewing the desktop interface, including labels and interactions.
