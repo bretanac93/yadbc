@@ -106,10 +106,15 @@ fn apply(cx: &mut App) {
     }
 }
 
+/// Shows a theme without saving it; `None` follows the system.
+pub fn preview(name: Option<String>, cx: &mut App) {
+    cx.set_global(Choice(name));
+    apply(cx);
+}
+
 /// Applies and saves a theme; `None` follows the system.
 pub fn choose(name: Option<String>, cx: &mut App) {
-    cx.set_global(Choice(name.clone()));
-    apply(cx);
+    preview(name.clone(), cx);
     let path = settings::default_path();
     if let Err(e) = settings::save(&path, &Settings { theme: name, ..settings::load(&path) }) {
         crate::report(format!("couldn't save the theme choice: {e}"));

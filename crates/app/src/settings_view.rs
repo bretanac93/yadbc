@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
 use gpui_kit::component::theme::ThemeRegistry;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::history::{self, Entry, History};
 use yadbc_core::{connections, log};
@@ -21,6 +23,44 @@ const SHOWN: usize = 200;
 /// Back to whatever was showing.
 pub struct Close;
 
+/// The preferences on the General page: the theme (`None` follows the
+/// system) and vim keys.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    pub theme: Option<String>,
+    pub vim: bool,
+}
+
+/// A few rows for the theme preview's table.
+const SAMPLE: [[&str; 4]; 4] = [
+    ["1", "Ada Lovelace", "shipped", "129.00"],
+    ["2", "Alan Turing", "pending", "349.99"],
+    ["3", "Grace Hopper", "delivered", "NULL"],
+    ["4", "Linus Torvalds", "shipped", "29.97"],
+];
+
+struct SampleTable;
+
+impl TableDelegate for SampleTable {
+    fn columns_count(&self, _: &App) -> usize {
+        4
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        SAMPLE.len()
+    }
+
+    fn column(&self, ix: usize, _: &App) -> Column {
+        let name = ["id", "customer", "status", "total"][ix];
+        Column::new(name, name).width(px([60., 160., 110., 90.][ix]))
+    }
+
+    fn render_td(&mut self, row: usize, col: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        let value = SAMPLE[row][col];
+        div().when(value == "NULL", |d| d.text_color(cx.theme().muted_foreground)).child(value)
+    }
+}
+
 pub struct SettingsView {
     focus: FocusHandle,
     /// `None` if the history file couldn't be opened.
@@ -31,6 +71,12 @@ pub struct SettingsView {
     /// Saved connections' names by id; a deleted connection shows its id.
     names: HashMap<String, String>,
     app_log: Vec<(u64, String)>,
+    /// What's saved, and what the General page shows. The theme is applied
+    /// as it's picked; nothing is written until Save.
+    saved: Prefs,
+    draft: Prefs,
+    sample_sql: Entity<EditorState>,
+    sample_table: Entity<TableState<SampleTable>>,
     _subscription: Subscription,
 }
 
@@ -55,7 +101,26 @@ impl SettingsView {
             .into_iter()
             .map(|c| (c.id, c.name))
             .collect();
-        let mut this = Self { focus: cx.focus_handle(), history, search, entries: Ok(vec![]), names, app_log: vec![], _subscription };
+        let sample_sql = cx.new(|cx| {
+            let mut e = EditorState::new(window, cx).language("sql").line_number(true);
+            e.set_value("-- Orders shipped this week\nselect id, customer, total\nfrom orders\nwhere status = 'shipped' and total > 100;", window, cx);
+            e
+        });
+        let sample_table = cx.new(|cx| TableState::new(SampleTable, window, cx));
+        let saved = Prefs { theme: crate::theme::chosen(cx), vim: crate::vim::enabled(cx) };
+        let mut this = Self {
+            focus: cx.focus_handle(),
+            history,
+            search,
+            entries: Ok(vec![]),
+            names,
+            app_log: vec![],
+            draft: saved.clone(),
+            saved,
+            sample_sql,
+            sample_table,
+            _subscription,
+        };
         this.reload(cx);
         this
     }
@@ -72,18 +137,102 @@ impl SettingsView {
     }
 
     /// `themes`: the names to choose from, besides following the system.
-    fn general(themes: Vec<SharedString>) -> SettingPage {
+    /// Writes the General page's choices.
+    fn save(&mut self, cx: &mut Context<Self>) {
+        crate::theme::choose(self.draft.theme.clone(), cx);
+        if self.draft.vim != self.saved.vim {
+            crate::vim::set(self.draft.vim, cx);
+        }
+        self.saved = self.draft.clone();
+        cx.notify();
+    }
+
+    /// Leaves Settings; a theme picked but not saved is put back.
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.draft.theme != self.saved.theme {
+            crate::theme::preview(self.saved.theme.clone(), cx);
+        }
+        cx.emit(Close);
+    }
+
+    /// `themes`: the names to choose from, besides following the system.
+    fn general(view: Entity<Self>, themes: Vec<SharedString>) -> SettingPage {
         let theme = SettingField::scrollable_dropdown(
             std::iter::once(("".into(), "System light or dark".into()))
                 .chain(themes.into_iter().map(|n| (n.clone(), n)))
                 .collect(),
-            |cx| crate::theme::chosen(cx).unwrap_or_default().into(),
-            |name, cx| crate::theme::choose((!name.is_empty()).then(|| name.to_string()), cx),
+            {
+                let view = view.clone();
+                move |cx| view.read(cx).draft.theme.clone().unwrap_or_default().into()
+            },
+            {
+                let view = view.clone();
+                move |name, cx| {
+                    let name = (!name.is_empty()).then(|| name.to_string());
+                    crate::theme::preview(name.clone(), cx);
+                    view.update(cx, |v, cx| {
+                        v.draft.theme = name;
+                        cx.notify();
+                    });
+                }
+            },
         );
-        let vim = SettingField::switch(crate::vim::enabled, crate::vim::set);
+        let vim = SettingField::switch(
+            {
+                let view = view.clone();
+                move |cx| view.read(cx).draft.vim
+            },
+            {
+                let view = view.clone();
+                move |on, cx| view.update(cx, |v, cx| {
+                    v.draft.vim = on;
+                    cx.notify();
+                })
+            },
+        );
+        let preview = {
+            let view = view.clone();
+            SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))
+        };
         SettingPage::new("General")
-            .group(SettingGroup::new().title("Appearance").item(SettingItem::new("Theme", theme).description("System follows the desktop's light or dark mode.")))
+            .title_suffix(move |_, cx| {
+                let dirty = view.read(cx).draft != view.read(cx).saved;
+                let view = view.clone();
+                Button::new("save-settings")
+                    .small()
+                    .primary()
+                    .label("Save")
+                    .disabled(!dirty)
+                    .on_click(move |_, _, cx| view.update(cx, |v, cx| v.save(cx)))
+            })
+            .group(
+                SettingGroup::new()
+                    .title("Appearance")
+                    .item(SettingItem::new("Theme", theme).description("System follows the desktop's light or dark mode."))
+                    .item(preview),
+            )
             .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, insert and visual modes in the SQL editor.")))
+    }
+
+    /// A sample editor and table, drawn in the theme being picked.
+    fn render_preview(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .w_full()
+            .border_1()
+            .border_color(theme.border)
+            .rounded(theme.radius)
+            .overflow_hidden()
+            .child(div().h(px(110.)).child(Editor::new(&self.sample_sql).bordered(false).readonly(true).aria_label("Theme preview SQL").size_full()))
+            .child(
+                div()
+                    .h(px(150.))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .font_family(theme.mono_font_family.clone())
+                    .child(DataTable::new(&self.sample_table).xsmall().bordered(false)),
+            )
+            .into_any_element()
     }
 
     fn history_page(view: Entity<Self>) -> SettingPage {
@@ -185,16 +334,16 @@ impl Render for SettingsView {
         let settings = Settings::new("settings")
             .searchable(false)
             .sidebar_width(px(200.))
-            .page(Self::general(themes))
+            .page(Self::general(view.clone(), themes))
             .page(Self::history_page(view.clone()))
             .page(Self::app_log_page(view));
         v_flex()
             .size_full()
             .track_focus(&self.focus)
             .key_context("SettingsView")
-            .capture_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
-                    cx.emit(Close);
+                    this.close(cx);
                     cx.stop_propagation();
                 }
             }))
@@ -213,7 +362,7 @@ impl Render for SettingsView {
                             .icon(IconName::ArrowLeft)
                             .accessibility_label("Close settings")
                             .tooltip("Back (Esc)")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .child(div().font_weight(FontWeight::MEDIUM).child("Settings")),
             )
