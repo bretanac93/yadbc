@@ -2,6 +2,7 @@
 # Installs the latest yadbc release for the current user, no root needed:
 #   curl -fsSL https://raw.githubusercontent.com/bretanac93/yadbc/master/install.sh | sh
 # Linux: binaries in ~/.local/bin, plus a desktop entry and icon.
+# NixOS: the flake, through nix profile.
 # macOS: yadbc.app in ~/Applications, yadbc-mcp linked into ~/.local/bin.
 # YADBC_VERSION=v0.1.0 picks a release; PREFIX changes ~/.local.
 set -eu
@@ -9,6 +10,20 @@ set -eu
 repo=bretanac93/yadbc
 version=${YADBC_VERSION:-latest}
 prefix=${PREFIX:-$HOME/.local}
+
+# NixOS has no /lib64 loader or system libraries where a prebuilt binary
+# looks for them, so the release archive can't start there: install the
+# flake instead, which Nix builds with the right library paths.
+if [ -e /etc/NIXOS ]; then
+  if [ "$version" = latest ]; then
+    # The tag the latest release redirects to, not whatever is on master.
+    version=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest")
+    version=${version##*/}
+  fi
+  flake="github:$repo/$version"
+  echo "yadbc: NixOS: installing $flake with nix profile (it builds from source, a few minutes)"
+  exec nix --extra-experimental-features 'nix-command flakes' profile install "$flake"
+fi
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) asset=yadbc-linux-x86_64.tar.gz ;;
