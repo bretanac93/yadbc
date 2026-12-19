@@ -18,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
-use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs};
+use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs, TextRendering};
 use yadbc_core::{connections, handoff, log};
 
 use crate::history_panel::ago;
@@ -115,8 +115,14 @@ impl SettingsView {
             e
         });
         let sample_table = cx.new(|cx| TableState::new(SampleTable, window, cx));
-        let agents = settings::load(&settings::default_path()).agents;
-        let saved = Prefs { theme: crate::theme::chosen(cx), vim: crate::vim::enabled(cx), fonts: crate::fonts::current(cx).clone(), agents };
+        let file = settings::load(&settings::default_path());
+        let saved = Prefs {
+            theme: crate::theme::chosen(cx),
+            vim: crate::vim::enabled(cx),
+            fonts: crate::fonts::current(cx).clone(),
+            agents: file.agents,
+            check_updates: file.check_updates,
+        };
         let mut this = Self {
             focus: cx.focus_handle(),
             history,
@@ -298,6 +304,19 @@ impl SettingsView {
                 })
             },
         );
+        let updates = SettingField::switch(
+            {
+                let view = view.clone();
+                move |cx| view.read(cx).draft.check_updates
+            },
+            {
+                let view = view.clone();
+                move |on, cx| view.update(cx, |v, cx| {
+                    v.draft.check_updates = on;
+                    cx.notify();
+                })
+            },
+        );
         let preview = {
             let view = view.clone();
             SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))
@@ -310,6 +329,12 @@ impl SettingsView {
                     .item(preview),
             )
             .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, insert and visual modes in the SQL editor.")))
+            .group(
+                SettingGroup::new().title("Updates").item(
+                    SettingItem::new("Check for updates", updates)
+                        .description("Asks GitHub for the latest release at start and once a day, and offers it."),
+                ),
+            )
     }
 
     /// A sample editor and table, drawn in the theme being picked.
@@ -337,11 +362,33 @@ impl SettingsView {
     }
 
     fn fonts_page(&mut self, view: Entity<Self>) -> SettingPage {
+        use TextRendering::{Grayscale, Subpixel, System};
+        let modes = [System, Grayscale, Subpixel];
+        let label = |mode| match mode {
+            System => "System default",
+            Grayscale => "Grayscale",
+            Subpixel => "Subpixel",
+        };
+        let current = self.draft.fonts.rendering;
+        let target = view.clone();
+        let rendering = SettingField::dropdown(
+            modes.into_iter().map(|mode| (label(mode).into(), label(mode).into())).collect(),
+            move |_| label(current).into(),
+            move |name, cx| {
+                if let Some(mode) = modes.into_iter().find(|&mode| label(mode) == name.as_ref()) {
+                    target.update(cx, |v, cx| {
+                        v.draft.fonts.rendering = mode;
+                        v.preview_fonts(cx);
+                    });
+                }
+            },
+        );
         SettingPage::new("Fonts").group(
             SettingGroup::new()
                 .item(self.font_row(&view, "Interface", Fonts::UI_SIZES, |f| &mut f.ui))
                 .item(self.font_row(&view, "SQL editor", Fonts::DATA_SIZES, |f| &mut f.editor))
                 .item(self.font_row(&view, "Results table", Fonts::DATA_SIZES, |f| &mut f.table))
+                .item(SettingItem::new("Text rendering", rendering))
                 .item(SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))),
         )
     }

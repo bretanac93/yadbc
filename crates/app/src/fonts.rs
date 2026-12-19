@@ -4,7 +4,7 @@ use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::table::{DataTable, TableDelegate, TableState};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, Theme};
 use gpui_kit::*;
-use yadbc_core::settings::Fonts;
+use yadbc_core::settings::{Fonts, TextRendering};
 
 pub(crate) struct Appearance {
     fonts: Fonts,
@@ -36,6 +36,12 @@ pub fn apply_ui(cx: &mut App) {
     let ui = &a.fonts.ui;
     let family = ui.family.clone().map(SharedString::from).or_else(|| config.font_family.clone()).unwrap_or_else(|| a.default_family.clone());
     let size = ui.size.map(f32::from).or(config.font_size).map(px).unwrap_or(a.default_size);
+    let mode = match a.fonts.rendering {
+        TextRendering::System => TextRenderingMode::PlatformDefault,
+        TextRendering::Grayscale => TextRenderingMode::Grayscale,
+        TextRendering::Subpixel => TextRenderingMode::Subpixel,
+    };
+    cx.set_text_rendering_mode(mode);
     Theme::update(cx, |theme| {
         theme.font_family = family;
         theme.font_size = size;

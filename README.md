@@ -51,6 +51,8 @@ On Linux the script puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a deskt
 
 The macOS app isn't notarized yet: the install script and the cask clear its quarantine flag so it opens. From a downloaded zip, run `xattr -dr com.apple.quarantine yadbc.app` once. The Windows installer isn't signed yet either: SmartScreen warns "Windows protected your PC"; choose **More info → Run anyway**.
 
+**Updates**: yadbc asks GitHub for the latest release at start and once a day, and offers it in a bar at the top. Copies installed with the install script or the Windows installer update themselves (**Update and restart**); Homebrew, Scoop and Nix copies show the command that updates them. Turn the check off in Settings → General → Updates.
+
 **From source**, with stable Rust. On Linux you also need the Wayland/X11, fontconfig and Vulkan development packages (the list is in [`.github/workflows/rust.yml`](.github/workflows/rust.yml)).
 
 ```sh
@@ -182,6 +184,8 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 ## Themes
 
 In **Settings → Fonts**, choose a family and size for the interface, SQL editor and results table separately. Preview changes before saving. Choose **Default** to reset an individual setting.
+
+**Text rendering** applies to the whole app. Choose **System default**, **Grayscale** or **Subpixel**. If subpixel rendering is unavailable, GPUI uses grayscale.
 
 The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. The choice is kept in `~/.config/yadbc/settings.toml`.
 

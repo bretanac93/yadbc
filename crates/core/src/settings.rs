@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// A theme name; `None` follows the system's light or dark appearance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -18,6 +18,19 @@ pub struct Settings {
     /// Independent overrides for the three text surfaces.
     #[serde(default, skip_serializing_if = "Fonts::is_default", deserialize_with = "Fonts::read")]
     pub fonts: Fonts,
+    /// Look for a new release at start and once a day.
+    #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
+    pub check_updates: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { theme: None, vim: false, agents: Guard::default(), fonts: Fonts::default(), check_updates: true }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// User overrides. Missing choices follow the application or theme.
@@ -27,6 +40,19 @@ pub struct Fonts {
     pub ui: FontChoice,
     pub editor: FontChoice,
     pub table: FontChoice,
+    /// Glyph antialiasing across the entire app.
+    pub rendering: TextRendering,
+}
+
+/// Subpixel rendering is a preference, subject to renderer support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextRendering {
+    Grayscale,
+    Subpixel,
+    #[default]
+    #[serde(other)]
+    System,
 }
 
 /// An installed font family and a size in logical pixels, chosen independently.
@@ -120,6 +146,19 @@ mod tests {
     }
 
     #[test]
+    fn text_rendering_defaults_with_older_settings_and_preserves_fonts() {
+        for (entry, expected) in [
+            ("", TextRendering::System),
+            ("rendering = 'unknown'", TextRendering::System),
+            ("rendering = 'subpixel'", TextRendering::Subpixel),
+        ] {
+            let prefs: Settings = toml::from_str(&format!("[fonts]\n{entry}\n[fonts.editor]\nsize = 18")).unwrap();
+            assert_eq!(prefs.fonts.rendering, expected);
+            assert_eq!(prefs.fonts.editor.size, Some(18));
+        }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!("yadbc-settings-{}/settings.toml", std::process::id()));
         assert_eq!(load(&path), Settings::default());
@@ -128,14 +167,17 @@ mod tests {
             vim: true,
             agents: Guard::Strict,
             fonts: Fonts {
+                rendering: TextRendering::Grayscale,
                 ui: FontChoice { family: Some("Inter".into()), size: Some(17) },
                 editor: FontChoice { family: Some("Fira Code".into()), size: Some(14) },
                 table: FontChoice { family: None, size: Some(12) },
             },
+            check_updates: false,
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("agents = \"strict\""));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("agents = \"strict\"") && text.contains("check_updates = false"), "{text}");
         save(&path, &Settings::default()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());

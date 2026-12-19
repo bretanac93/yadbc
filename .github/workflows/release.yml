@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching crates/app/Cargo.toml) from a master commit
-# that passed CI. This builds every package, publishes the GitHub release, then
+# Runs on a tag like v0.2.0 (matching crates/app/Cargo.toml), which
+# tag-release.yml makes and starts this on once a version bump passes CI on
+# master; pushing such a tag by hand works too. This builds every package, publishes the GitHub release, then
 # updates the Homebrew tap and the Scoop bucket when their secrets are set:
 #   HOMEBREW_TAP_TOKEN: a token that can push to bretanac93/homebrew-tap
 #   SCOOP_BUCKET_TOKEN: a token that can push to bretanac93/scoop-bucket
@@ -9,6 +10,8 @@ name: Release
 on:
   push:
     tags: ['v[0-9]*']
+  # How tag-release.yml starts it, with --ref on the tag.
+  workflow_dispatch:
   pull_request:
     branches: [master]
     paths:
@@ -151,15 +154,41 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The whole history and its tags, for the notes since the last release.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
+          path: dist
           merge-multiple: true
+      - name: Release notes from the commit titles
+        # PRs are squash merged under semantic titles (AGENTS.md), so each
+        # commit since the last tag is one "type(scope): summary (#PR)" line.
+        run: |
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_REF_NAME^" 2>/dev/null || git rev-list --max-parents=0 HEAD)
+          log=$(git log --no-merges --format='%s' "$prev..$GITHUB_REF_NAME")
+          section() {
+            lines=$(printf '%s\n' "$log" | grep -E "^($1)(\(|!|:)" | sed -E 's/^[a-z]+(\(([^)]*)\))?!?: /- **\2** /; s/- \*\*\*\* /- /') || true
+            if [ -n "$lines" ]; then printf '## %s\n\n%s\n\n' "$2" "$lines"; fi
+          }
+          {
+            section feat Features
+            section fix Fixes
+            section perf Performance
+            section docs Documentation
+            section 'refactor|build|ci|test|chore' Maintenance
+            echo "**Full changelog**: https://github.com/$GITHUB_REPOSITORY/compare/$prev...$GITHUB_REF_NAME"
+          } > notes.md
+          cat notes.md
       - name: Publish the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          cd dist
           sha256sum yadbc-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes yadbc-* SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --notes-file ../notes.md yadbc-* SHA256SUMS
 
   homebrew:
     needs: release
