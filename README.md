@@ -185,11 +185,11 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 
 **Settings → AI agents** sets up Claude Code, Claude Desktop, Cursor, Codex and opencode with one click (or copies the setup to add by hand), shows when each last used yadbc and what it did, and chooses what agents may run:
 
-- **Strict**: nothing runs; every query goes to your scratchpad.
-- **Default**: reads run, and SQL that changes anything goes to your scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
-- **Off**: anything runs, writes included. Only for local, disposable databases.
+- **Scratchpad only** sends SQL to your scratchpad for review.
+- **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
+- **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
-A connection marked read-only refuses writes in every mode.
+Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
 
 By hand, with Claude Code:
 

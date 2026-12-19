@@ -137,10 +137,10 @@ impl Shell {
         let saved = yadbc_core::connections::load(&yadbc_core::connections::default_path()).unwrap_or_default();
         let name = saved.iter().find(|c| c.id == connection).map_or("a connection".to_string(), |c| format!("“{}”", c.name));
         let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&connection), &text) {
-            Ok(path) => format!("An agent left SQL for {name} at the end of “{}”. It opens when you connect.", yadbc_core::scripts::name(&path)),
+            Ok(path) => format!("Agent SQL added to “{}” for {name}. Connect to review.", yadbc_core::scripts::name(&path)),
             Err(e) => {
                 report(format!("couldn't keep SQL an agent sent: {e}"));
-                format!("An agent sent SQL for {name}, but it couldn't be saved: {e}")
+                format!("Couldn’t save agent SQL for {name}: {e}")
             }
         };
         self.notice = Some(notice.into());

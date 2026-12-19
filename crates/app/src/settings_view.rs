@@ -4,9 +4,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
 use gpui_kit::component::theme::ThemeRegistry;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
@@ -14,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
-use yadbc_core::settings::{self, Guard};
+use yadbc_core::settings::{self, Guard, Settings as Prefs};
 use yadbc_core::{connections, handoff, log};
 
 use crate::history_panel::ago;
@@ -24,15 +26,6 @@ const SHOWN: usize = 200;
 
 /// Back to whatever was showing.
 pub struct Close;
-
-/// The preferences that wait for Save: the theme (`None` follows the
-/// system), vim keys, and what AI agents may run.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Prefs {
-    pub theme: Option<String>,
-    pub vim: bool,
-    pub agents: Guard,
-}
 
 /// A few rows for the theme preview's table.
 const SAMPLE: [[&str; 4]; 4] = [
@@ -81,9 +74,9 @@ pub struct SettingsView {
     clients: Vec<(Client, Status)>,
     /// The last install or removal that failed, and why.
     client_error: Option<(Client, String)>,
-    _installing: Option<Task<()>>,
-    /// What's saved, and what the General page shows. The theme is applied
-    /// as it's picked; nothing is written until Save.
+    installing: Option<(Client, Task<()>)>,
+    save_failed: bool,
+    /// Only the theme previews before Save. Client setup is independent.
     saved: Prefs,
     draft: Prefs,
     sample_sql: Entity<EditorState>,
@@ -131,7 +124,8 @@ impl SettingsView {
             program: handoff::app_program(),
             clients: vec![],
             client_error: None,
-            _installing: None,
+            installing: None,
+            save_failed: false,
             draft: saved.clone(),
             saved,
             sample_sql,
@@ -166,29 +160,38 @@ impl SettingsView {
             let at = Places::here();
             if install { client.install(&at, &program) } else { client.remove(&at) }
         });
-        self._installing = Some(cx.spawn(async move |this, cx| {
+        let task = cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                this.installing = None;
                 if let Err(e) = result {
                     this.client_error = Some((client, e));
                 }
                 this.reload(cx);
             });
-        }));
+        });
+        self.installing = Some((client, task));
+        cx.notify();
     }
 
-    /// `themes`: the names to choose from, besides following the system.
-    /// Writes the General page's choices.
     fn save(&mut self, cx: &mut Context<Self>) {
-        crate::theme::choose(self.draft.theme.clone(), cx);
+        let path = settings::default_path();
+        // Saving a theme must not restore permissions changed by another window.
+        if self.draft.agents == self.saved.agents {
+            let agents = settings::load(&path).agents;
+            self.saved.agents = agents;
+            self.draft.agents = agents;
+        }
+        if let Err(e) = settings::save(&path, &self.draft) {
+            crate::report(format!("couldn't save settings: {e}"));
+            self.app_log = log::tail(&log::path("app"), SHOWN);
+            self.save_failed = true;
+            cx.notify();
+            return;
+        }
+        self.save_failed = false;
         if self.draft.vim != self.saved.vim {
             crate::vim::set(self.draft.vim, cx);
-        }
-        if self.draft.agents != self.saved.agents {
-            let path = settings::default_path();
-            if let Err(e) = settings::save(&path, &settings::Settings { agents: self.draft.agents, ..settings::load(&path) }) {
-                crate::report(format!("couldn't save the agents setting: {e}"));
-            }
         }
         self.saved = self.draft.clone();
         cx.notify();
@@ -199,6 +202,7 @@ impl SettingsView {
         if self.draft.theme != self.saved.theme {
             crate::theme::preview(self.saved.theme.clone(), cx);
         }
+        self.save_failed = false;
         self.draft = self.saved.clone();
         cx.notify();
     }
@@ -282,69 +286,49 @@ impl SettingsView {
     }
 
     fn agents_page(view: Entity<Self>) -> SettingPage {
-        let mode = SettingField::scrollable_dropdown(
-            [(Guard::Strict, "Strict"), (Guard::Reads, "Default"), (Guard::Off, "Off")]
-                .into_iter()
-                .map(|(g, label)| (guard_key(g).into(), label.into()))
-                .collect(),
-            {
-                let view = view.clone();
-                move |cx| guard_key(view.read(cx).draft.agents).into()
-            },
-            {
-                let view = view.clone();
-                move |key, cx| {
-                    view.update(cx, |v, cx| {
-                        v.draft.agents = guard_from_key(&key);
-                        cx.notify();
-                    })
-                }
-            },
-        );
-        let explain = {
-            let view = view.clone();
-            SettingItem::render(move |_, _, cx| view.read(cx).render_guard(cx))
-        };
-        let clients = {
-            let view = view.clone();
-            SettingItem::render(move |_, _, cx| render_clients(&view, cx))
-        };
+        let permissions = view.clone();
+        let clients = view.clone();
+        let refresh = view.clone();
         SettingPage::new("AI agents")
-            .description("AI assistants reach your saved connections through yadbc's MCP server. Passwords stay in the keyring.")
-            .group(SettingGroup::new().title("What agents may run").item(SettingItem::new("Mode", mode)).item(explain))
-            .group(SettingGroup::new().title("Clients").item(clients))
-            .group(SettingGroup::new().title("Activity").item(SettingItem::render(move |_, _, cx| {
-                let v = view.read(cx);
-                render_log(&log::path("mcp"), &v.mcp_log, "No agent has used yadbc yet.", cx)
-            })))
-    }
-
-    fn render_guard(&self, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let text = match self.draft.agents {
-            Guard::Strict => "Agents run nothing. Every query they write is added to your scratchpad, for you to read and run.",
-            Guard::Reads => {
-                "Agents run queries that read, in a read-only transaction that's rolled back. SQL that changes data or schema is added to your scratchpad, for you to read and run."
-            }
-            Guard::Off => "Agents run anything, writes and schema changes included, and they take effect at once.",
-        };
-        v_flex()
-            .w_full()
-            .gap_1()
-            .text_sm()
-            .child(div().text_color(theme.muted_foreground).child(text))
-            .when(self.draft.agents == Guard::Off, |d| {
-                d.child(
-                    div()
-                        .p_2()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.danger)
-                        .text_color(theme.danger)
-                        .child("An agent can delete or change data by mistake. Use this only with local, disposable databases. Connections marked read-only still refuse writes."),
-                )
+            .title_suffix(move |_, _| {
+                let view = refresh.clone();
+                let refresh = Button::new("refresh-agents")
+                    .small()
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .accessibility_label("Refresh clients and activity")
+                    .tooltip("Refresh clients and activity")
+                    .on_click(move |_, _, cx| view.update(cx, |v, cx| v.reload(cx)));
+                h_flex().child(refresh).child(log_folder("mcp"))
             })
-            .into_any_element()
+            .group(SettingGroup::new().title("SQL access").item(SettingItem::render(move |_, _, cx| {
+                let view = permissions.clone();
+                let selected = view.read(cx).draft.agents;
+                let modes = [
+                    (Guard::Strict, "Scratchpad only", "Review and run all SQL yourself"),
+                    (Guard::Reads, "Read only", "Agents can run reads. Review writes in the scratchpad"),
+                    (Guard::Off, "Read and write", "Allow writes and schema changes on writable connections"),
+                ];
+                v_flex()
+                    .gap_2()
+                    .child(
+                        RadioGroup::horizontal("agent-access")
+                            .selected_index(modes.iter().position(|m| m.0 == selected))
+                            .children(modes.map(|(_, label, hint)| Radio::new(label).label(label).tooltip(hint)))
+                            .on_change(move |ix, _, cx| view.update(cx, |v, cx| {
+                                v.draft.agents = modes[*ix].0;
+                                cx.notify();
+                            })),
+                    )
+                    .when(selected == Guard::Off, |d| {
+                        d.child(div().text_sm().text_color(cx.theme().danger)
+                            .child("Writes take effect immediately. Use only with disposable databases."))
+                    })
+            })))
+            .group(SettingGroup::new().title("Clients").item(SettingItem::render(move |_, _, cx| render_clients(&clients, cx))))
+            .group(SettingGroup::new().title("Activity").item(SettingItem::render(move |_, _, cx| {
+                render_log(&view.read(cx).mcp_log, "No activity yet.", cx)
+            })))
     }
 
     fn history_page(view: Entity<Self>) -> SettingPage {
@@ -355,8 +339,8 @@ impl SettingsView {
 
     fn app_log_page(view: Entity<Self>) -> SettingPage {
         SettingPage::new("App log")
-            .description("Errors the app hit, such as a setting it couldn't save.")
-            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| view.read(cx).render_app_log(cx))))
+            .title_suffix(|_, _| log_folder("app"))
+            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| render_log(&view.read(cx).app_log, "Nothing logged.", cx))))
     }
 
     fn render_history(&self, cx: &App) -> AnyElement {
@@ -403,60 +387,39 @@ impl SettingsView {
             .child(list)
             .into_any_element()
     }
-
-    fn render_app_log(&self, cx: &App) -> AnyElement {
-        render_log(&log::path("app"), &self.app_log, "Nothing logged.", cx)
-    }
 }
 
-fn guard_key(guard: Guard) -> &'static str {
-    match guard {
-        Guard::Strict => "strict",
-        Guard::Reads => "default",
-        Guard::Off => "off",
-    }
+fn log_folder(name: &'static str) -> Button {
+    let path = log::path(name);
+    Button::new(SharedString::from(format!("show-{name}-log")))
+        .small()
+        .ghost()
+        .icon(IconName::FolderOpen)
+        .accessibility_label("Show log in folder")
+        .tooltip(format!("Show in folder · {}", path.display()))
+        .on_click(move |_, _, cx| cx.reveal_path(&path))
 }
 
-fn guard_from_key(key: &str) -> Guard {
-    match key {
-        "strict" => Guard::Strict,
-        "off" => Guard::Off,
-        _ => Guard::Reads,
-    }
-}
-
-/// A log's entries, newest first, with where the file is.
-fn render_log(path: &std::path::Path, entries: &[(u64, String)], empty: &'static str, cx: &App) -> AnyElement {
+/// Log entries, newest first.
+fn render_log(entries: &[(u64, String)], empty: &'static str, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let muted = theme.muted_foreground;
+    let muted = theme.foreground.opacity(0.75);
     let now = history::now();
-    let folder = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if entries.is_empty() {
+        return div().text_sm().text_color(muted).child(empty).into_any_element();
+    }
     v_flex()
         .w_full()
-        .gap_2()
-        .child(
+        .font_family(theme.mono_font_family.clone())
+        .text_xs()
+        .children(entries.iter().map(|(time, text)| {
             h_flex()
-                .gap_2()
-                .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(path.display().to_string()))
-                .child(Button::new(SharedString::from(format!("show-{name}-log"))).small().ghost().label("Show in folder").on_click(move |_, _, cx| cx.reveal_path(&folder))),
-        )
-        .child(if entries.is_empty() {
-            div().text_color(muted).child(empty).into_any_element()
-        } else {
-            v_flex()
-                .font_family(theme.mono_font_family.clone())
-                .text_xs()
-                .children(entries.iter().map(|(time, text)| {
-                    h_flex()
-                        .gap_3()
-                        .py_0p5()
-                        .items_start()
-                        .child(div().flex_shrink_0().w(px(80.)).text_color(muted).child(ago(now.saturating_sub(*time))))
-                        .child(div().flex_1().min_w_0().child(text.clone()))
-                }))
-                .into_any_element()
-        })
+                .gap_3()
+                .py_0p5()
+                .items_start()
+                .child(div().flex_shrink_0().w(px(80.)).text_color(muted).child(ago(now.saturating_sub(*time))))
+                .child(div().flex_1().min_w_0().child(text.clone()))
+        }))
         .into_any_element()
 }
 
@@ -470,9 +433,9 @@ fn last_used(client: Client, log: &[(u64, String)]) -> Option<u64> {
 fn render_clients(view: &Entity<SettingsView>, cx: &App) -> AnyElement {
     let v = view.read(cx);
     let theme = cx.theme();
-    let (muted, danger) = (theme.muted_foreground, theme.danger);
+    let (muted, danger) = (theme.foreground.opacity(0.75), theme.danger);
     let Some(program) = v.program.clone() else {
-        return div().text_color(danger).child("Couldn't find the yadbc program to point clients at.").into_any_element();
+        return div().text_color(danger).child("Cannot locate the yadbc executable.").into_any_element();
     };
     let now = history::now();
     v_flex()
@@ -480,47 +443,59 @@ fn render_clients(view: &Entity<SettingsView>, cx: &App) -> AnyElement {
         .gap_1()
         .children(v.clients.iter().map(|&(client, ref status)| {
             let (state, action) = match status {
-                Status::Absent => ("Not found on this computer".to_string(), None),
-                Status::NotInstalled => ("Not set up".to_string(), Some(("Install", true))),
-                Status::Installed => ("Set up".to_string(), Some(("Remove", false))),
+                Status::Absent => ("Not detected".to_string(), None),
+                Status::NotInstalled => ("Not configured".to_string(), Some(("Install", true))),
+                Status::Installed => ("Configured".to_string(), Some(("Remove", false))),
                 Status::Elsewhere(other) => (format!("Points at {other}"), Some(("Update", true))),
             };
-            let used = last_used(client, &v.mcp_log).map(|t| format!(" · used {}", ago(now.saturating_sub(t)))).unwrap_or_default();
+            let used = last_used(client, &v.mcp_log).map(|t| format!(" · last used {}", ago(now.saturating_sub(t)))).unwrap_or_default();
             let error = v.client_error.as_ref().filter(|(c, _)| *c == client).map(|(_, e)| e.clone());
             let id = client.label().to_lowercase().replace(' ', "-");
-            let by_hand = client.by_hand(&program);
+            let busy = v.installing.as_ref().is_some_and(|(c, _)| *c == client);
+            let details = format!("{state}{used}");
             v_flex()
                 .py_1()
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(div().w(px(130.)).flex_shrink_0().font_weight(FontWeight::MEDIUM).child(client.label()))
-                        .child(div().flex_1().min_w_0().truncate().text_sm().text_color(muted).child(format!("{state}{used}")))
                         .child(
-                            Button::new(SharedString::from(format!("copy-{id}")))
-                                .small()
-                                .ghost()
-                                .label("Copy setup")
-                                .accessibility_label(format!("Copy setup for {}", client.label()))
-                                .tooltip("Copy the command or config to add it by hand")
-                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(by_hand.clone()))),
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_wrap()
+                                .gap_x_2()
+                                .child(div().w(px(120.)).text_sm().font_weight(FontWeight::MEDIUM).child(client.label()))
+                                .child(div().id(("status", client as usize)).min_w_0().text_xs().text_color(muted).truncate()
+                                    .child(details.clone())
+                                    .tooltip(move |window, cx| Tooltip::new(details.clone()).build(window, cx))),
                         )
                         .when_some(action, |row, (label, install)| {
                             let view = view.clone();
                             row.child(
                                 Button::new(SharedString::from(format!("{}-{id}", label.to_lowercase())))
                                     .small()
-                                    .when(install, |b| b.primary())
-                                    .when(!install, |b| b.ghost())
+                                    .w(px(72.))
+                                    .loading(busy)
+                                    .disabled(v.installing.is_some())
+                                    .tooltip(format!("{label} now for {}", client.label()))
                                     .label(label)
                                     .accessibility_label(format!("{label} for {}", client.label()))
                                     .on_click(move |_, _, cx| view.update(cx, |v, cx| v.set_installed(client, install, cx))),
                             )
-                        }),
+                        })
+                        .child(
+                            Clipboard::new(SharedString::from(format!("copy-{id}")))
+                                .small()
+                                .value(client.by_hand(&program))
+                                .accessibility_label(format!("Copy setup for {}", client.label()))
+                                .tooltip(format!("Copy setup for {}", client.label())),
+                        ),
                 )
                 .when_some(error, |d, e| d.child(div().text_xs().text_color(danger).child(e)))
         }))
-        .child(div().pt_1().text_xs().text_color(muted).child(format!("Clients start “{} mcp”. Restart a client after installing.", program.display())))
+        .when(v.clients.iter().any(|(_, s)| *s == Status::Installed), |list| {
+            list.child(div().pt_1().text_xs().text_color(muted).child("Restart clients after setup."))
+        })
         .into_any_element()
 }
 
@@ -565,7 +540,12 @@ impl Render for SettingsView {
                     .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Settings"))
                     // Only while there's something to save.
                     .when(self.draft != self.saved, |bar| {
-                        bar.child(div().text_xs().text_color(cx.theme().muted_foreground).mr_1().child("Unsaved changes"))
+                        let (color, message) = if self.save_failed {
+                            (cx.theme().danger, "Save failed. See app log.")
+                        } else {
+                            (cx.theme().foreground.opacity(0.75), "Unsaved changes")
+                        };
+                        bar.child(div().text_xs().mr_1().text_color(color).child(message))
                             .child(Button::new("discard-settings").small().ghost().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
                             .child(Button::new("save-settings").small().primary().label("Save").on_click(cx.listener(|this, _, _, cx| this.save(cx))))
                     }),
