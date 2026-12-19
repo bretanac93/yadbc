@@ -81,9 +81,8 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 - **Performance is a feature.** Stream results, show first rows early, share
   with `Arc` and copy-on-write, don't copy rows, send results over channels
   instead of sharing state. Measure; don't guess.
-- **Small and boring wins.** Reuse what's here before adding; std and
-  existing dependencies before new ones; no scaffolding "for later". Mark a
-  known ceiling with a `ponytail:` comment naming it and the upgrade path.
+- **Small and boring wins.** Follow the [lean Rust skill](.agents/skills/lean-rust/SKILL.md)
+  whenever you write or review code here.
 - **Every bug fix gets a regression test.** Driver behaviour is tested
   against the real databases, in the shared test bodies that cover all of them.
 - **Comments say why**, briefly. Doc comments on public items.
@@ -95,3 +94,5 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 
 - [Adding a database](.agents/skills/add-database/SKILL.md): every place a new
   driver plugs in, in order, and what MySQL taught us.
+- [Lean Rust](.agents/skills/lean-rust/SKILL.md): checks to run before writing
+  code, the Rust shapes we prefer, what never to cut, and `ponytail:` limits.
