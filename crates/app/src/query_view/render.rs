@@ -112,7 +112,7 @@ impl Render for QueryView {
                                     .child("Explaining…")
                                     .into_any_element(),
                                 (Load::Idle, Some(message)) => self.render_error(message, cx).into_any_element(),
-                                (Load::Idle, None) => div()
+                                (Load::Idle, None) => self.with_preview(div()
                                     .flex_1()
                                     .min_h_0()
                                     .font_family(cx.theme().mono_font_family.clone())
@@ -121,8 +121,9 @@ impl Render for QueryView {
                                     .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(1, 0, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(0, -1, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(0, 1, cx)))
+                                    .on_action(cx.listener(|this, _: &PreviewCell, window, cx| this.toggle_preview(window, cx)))
                                     .child(DataTable::new(&self.table).xsmall().bordered(false))
-                                    .into_any_element(),
+                                    .into_any_element()),
                             })
                             .into_any_element(),
                     ),

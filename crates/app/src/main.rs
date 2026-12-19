@@ -187,6 +187,7 @@ fn main() {
             KeyBinding::new("shift-down", query_view::ExtendDown, Some("DataTable")),
             KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
             KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
+            KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
         ]);
         let start = parse_args(cx);
         let options = WindowOptions {
