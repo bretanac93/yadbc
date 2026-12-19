@@ -55,6 +55,11 @@ impl Execution {
         Self { query: Some(query), phase: Phase::Running, started: Some(Instant::now()), ..Self::default() }
     }
 
+    /// Nothing has run yet.
+    pub(super) fn is_idle(&self) -> bool {
+        self.phase == Phase::Idle
+    }
+
     pub(super) fn is_running(&self) -> bool {
         self.phase == Phase::Running
     }

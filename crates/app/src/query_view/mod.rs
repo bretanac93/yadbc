@@ -717,6 +717,16 @@ impl QueryView {
         self.run(Run::Browse, window, cx);
     }
 
+    /// Whether the area below the editor has anything to show: a run, its
+    /// parameters or confirmation, a plan, or a browsed table.
+    pub(super) fn has_results(&self) -> bool {
+        !self.exec.is_idle()
+            || !matches!(self.plan, Load::Idle)
+            || self.browsing.is_some()
+            || self.confirm.is_some()
+            || !self.param_inputs.is_empty()
+    }
+
     /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
     fn copy(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);

@@ -82,20 +82,18 @@ impl Render for QueryView {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                v_resizable("editor-results")
-                    .child(
-                        resizable_panel()
-                            .size(px(200.))
-                            .size_range(px(90.)..px(2000.))
-                            .child(
-                                v_flex()
-                                    .size_full()
-                                    .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).bordered(false).aria_label("SQL").size_full()))
-                                    .child(toolbar),
-                            )
-                            .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx))),
-                    )
+            .child({
+                let editor = v_flex()
+                    .size_full()
+                    .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).bordered(false).aria_label("SQL").size_full()))
+                    .child(toolbar)
+                    .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx)));
+                // Just the editor until there's something to show below it.
+                if !self.has_results() {
+                    div().flex_1().min_h_0().child(editor).into_any_element()
+                } else {
+                    v_resizable("editor-results")
+                    .child(resizable_panel().size(px(200.)).size_range(px(90.)..px(2000.)).child(editor))
                     .child(
                         v_flex()
                             .size_full()
@@ -126,8 +124,10 @@ impl Render for QueryView {
                                     .into_any_element()),
                             })
                             .into_any_element(),
-                    ),
-            )
+                    )
+                    .into_any_element()
+                }
+            })
             .child(
                 h_flex()
                     .gap_2()
