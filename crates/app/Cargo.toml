@@ -7,6 +7,7 @@ edition.workspace = true
 dirs = "7"
 yadbc-core = { path = "../core" }
 yadbc-sql = { path = "../sql" }
+yadbc-mcp = { path = "../mcp" }
 gpui-kit = { version = "1", features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
 gpui-fps = "1"

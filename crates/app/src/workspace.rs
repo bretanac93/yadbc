@@ -259,6 +259,20 @@ impl Workspace {
         }
     }
 
+    /// Whether this is the saved connection `id`.
+    pub fn is_connection(&self, id: &str) -> bool {
+        self.scripts.as_ref().is_some_and(|(dir, _)| *dir == scripts::dir(id))
+    }
+
+    /// Adds SQL an agent sent after the active tab's; a browsed table's tab has
+    /// no script, so it goes to a new tab then.
+    pub fn append_sql(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let appended = self.tabs.get(self.active).is_some_and(|tab| tab.update(cx, |t, cx| t.append_sql(&text, window, cx)));
+        if !appended {
+            self.open(vec![Opening::Query { sql: text, run: false }], window, cx);
+        }
+    }
+
     fn tab_with_script(&self, path: &std::path::Path, cx: &App) -> Option<usize> {
         self.tabs.iter().position(|t| t.read(cx).script() == Some(path))
     }

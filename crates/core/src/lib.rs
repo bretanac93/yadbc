@@ -3,11 +3,13 @@
 
 pub mod auth;
 pub mod check;
+pub mod clients;
 pub mod connections;
 pub mod csv;
 pub mod dialect;
 pub mod edit;
 pub mod explain;
+pub mod handoff;
 pub mod history;
 pub mod layout;
 pub mod log;

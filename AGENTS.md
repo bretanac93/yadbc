@@ -14,9 +14,10 @@ short version for agents, plus the house rules.
 - `crates/sql`: SQL text work, no I/O. Splitting statements, parameters,
   completion, formatting; every function takes the connection's `Dialect`.
 - `crates/app`: the GPUI app. `query_view/` is a query tab.
-- `crates/mcp`: `yadbc-mcp`, read-only MCP server over stdio.
+- `crates/mcp`: the MCP server over stdio, a library that `yadbc mcp` and
+  `yadbc-mcp` serve. What agents may run follows the `agents` setting.
 
-Dependencies point one way: `app` and `mcp` → `sql` → `core`.
+Dependencies point one way: `app` → `mcp` → `sql` → `core`.
 
 ## Workflow
 

@@ -1,0 +1,135 @@
+//! SQL an AI agent hands to the person through the MCP server: appended to
+//! the connection's scratchpad for them to read and run. Nothing here runs it.
+//!
+//! The MCP server and the app are separate processes. While the app runs, the
+//! server drops a note in an inbox folder, and the app (checking every second)
+//! appends the SQL to the open tab, which holds the latest text. Otherwise the
+//! server appends to the connection's latest script itself, and it opens when
+//! the person connects.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use crate::scripts;
+
+/// `~/.local/share/yadbc/inbox` on Linux.
+pub fn inbox() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("yadbc").join("inbox")
+}
+
+/// The file the running app touches on each check.
+const ALIVE: &str = ".alive";
+
+/// The app counts as running if it checked the inbox this recently.
+const ALIVE_FOR: Duration = Duration::from_secs(5);
+
+/// The text to append: `sql` under a comment saying who wrote it and why.
+pub fn entry(client: &str, title: Option<&str>, sql: &str) -> String {
+    let title = title.map(str::trim).filter(|t| !t.is_empty());
+    let about = title.map_or(String::new(), |t| format!(": {}", t.split_whitespace().collect::<Vec<_>>().join(" ")));
+    format!("-- {client}{about}\n{}\n", sql.trim())
+}
+
+/// `text` after `existing`, a blank line between them.
+pub fn append_to(existing: &str, text: &str) -> String {
+    let existing = existing.trim_end();
+    if existing.is_empty() { text.to_string() } else { format!("{existing}\n\n{text}") }
+}
+
+/// Asks the running app to append `text` to `connection`'s (an id) open scratchpad.
+pub fn send(inbox: &Path, connection: &str, text: &str) -> Result<(), String> {
+    std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let note = inbox.join(format!("{nanos}-{}.note", std::process::id()));
+    std::fs::write(&note, format!("{connection}\n{text}")).map_err(|e| e.to_string())
+}
+
+/// Appends `text` to the latest script in `dir` (a new one if there's none),
+/// and makes sure it opens with the connection. Returns the script's path.
+pub fn append_to_latest(dir: &Path, text: &str) -> Result<PathBuf, String> {
+    let latest = scripts::list(dir).map_err(|e| e.to_string())?.into_iter().next().map(|s| s.path);
+    let path = match latest {
+        Some(path) => path,
+        None => scripts::create(dir).map_err(|e| e.to_string())?,
+    };
+    let existing = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    std::fs::write(&path, append_to(&existing, text)).map_err(|e| e.to_string())?;
+    let mut open = scripts::open_tabs(dir);
+    if !open.contains(&path) {
+        open.push(path.clone());
+        scripts::set_open_tabs(dir, &open).map_err(|e| e.to_string())?;
+    }
+    Ok(path)
+}
+
+/// What was sent since the last call, oldest first, as (connection id, text);
+/// the notes are removed. Also marks the app as running.
+pub fn take(inbox: &Path) -> Vec<(String, String)> {
+    let _ = std::fs::create_dir_all(inbox).and_then(|()| std::fs::write(inbox.join(ALIVE), ""));
+    let Ok(entries) = std::fs::read_dir(inbox) else { return vec![] };
+    let mut notes: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "note")).collect();
+    notes.sort();
+    notes
+        .into_iter()
+        .filter_map(|note| {
+            let text = std::fs::read_to_string(&note).ok()?;
+            std::fs::remove_file(&note).ok()?;
+            let (connection, text) = text.split_once('\n')?;
+            Some((connection.to_string(), text.to_string()))
+        })
+        .collect()
+}
+
+/// Whether the app checked the inbox in the last few seconds.
+pub fn app_running(inbox: &Path) -> bool {
+    std::fs::metadata(inbox.join(ALIVE))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age < ALIVE_FOR))
+}
+
+/// How to start the app, and so how a client starts its MCP server (with
+/// `mcp` after it): the AppImage when running from one, since the path it
+/// runs from changes each time; else this program, or `yadbc` beside it.
+pub fn app_program() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE") {
+        return Some(appimage.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    if exe.file_stem().is_some_and(|s| s == "yadbc") {
+        return Some(exe);
+    }
+    let app = exe.with_file_name(if cfg!(windows) { "yadbc.exe" } else { "yadbc" });
+    app.is_file().then_some(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_append_under_a_comment() {
+        assert_eq!(entry("Claude Code", Some(" Top\ncustomers "), " select 1; "), "-- Claude Code: Top customers\nselect 1;\n");
+        assert_eq!(entry("Codex", None, "select 1"), "-- Codex\nselect 1\n");
+        assert_eq!(append_to("select 0;\n\n\n", "-- x\n"), "select 0;\n\n-- x\n");
+        assert_eq!(append_to("  \n", "-- x\n"), "-- x\n");
+    }
+
+    #[test]
+    fn sent_sql_reaches_the_app_once_or_the_latest_script() {
+        let root = std::env::temp_dir().join(format!("yadbc-handoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (inbox, dir) = (root.join("inbox"), root.join("scripts"));
+        assert!(!app_running(&inbox));
+        send(&inbox, "c1", "-- a\nselect 1\n").unwrap();
+        send(&inbox, "c2", "-- b\nselect 2\n").unwrap();
+        assert_eq!(take(&inbox), [("c1".to_string(), "-- a\nselect 1\n".to_string()), ("c2".to_string(), "-- b\nselect 2\n".to_string())]);
+        assert_eq!(take(&inbox), []);
+        assert!(app_running(&inbox));
+        // No scripts yet: a new one; then the same one grows.
+        let first = append_to_latest(&dir, "-- a\nselect 1\n").unwrap();
+        assert_eq!(append_to_latest(&dir, "-- b\nselect 2\n").unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "-- a\nselect 1\n\n-- b\nselect 2\n");
+        assert_eq!(scripts::open_tabs(&dir), [first]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
