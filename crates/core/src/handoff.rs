@@ -62,10 +62,17 @@ pub fn append_to_latest(dir: &Path, text: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Marks the app as running for the next few seconds: the app on each check,
+/// and the server right after starting it, so a call that follows sends its
+/// SQL to the inbox instead of starting a second app.
+pub fn mark_alive(inbox: &Path) {
+    let _ = std::fs::create_dir_all(inbox).and_then(|()| std::fs::write(inbox.join(ALIVE), ""));
+}
+
 /// What was sent since the last call, oldest first, as (connection id, text);
 /// the notes are removed. Also marks the app as running.
 pub fn take(inbox: &Path) -> Vec<(String, String)> {
-    let _ = std::fs::create_dir_all(inbox).and_then(|()| std::fs::write(inbox.join(ALIVE), ""));
+    mark_alive(inbox);
     let Ok(entries) = std::fs::read_dir(inbox) else { return vec![] };
     let mut notes: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "note")).collect();
     notes.sort();
@@ -120,6 +127,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let (inbox, dir) = (root.join("inbox"), root.join("scripts"));
         assert!(!app_running(&inbox));
+        mark_alive(&inbox);
+        assert!(app_running(&inbox), "a server that just started the app sees it running");
         send(&inbox, "c1", "-- a\nselect 1\n").unwrap();
         send(&inbox, "c2", "-- b\nselect 2\n").unwrap();
         assert_eq!(take(&inbox), [("c1".to_string(), "-- a\nselect 1\n".to_string()), ("c2".to_string(), "-- b\nselect 2\n".to_string())]);

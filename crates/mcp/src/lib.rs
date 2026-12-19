@@ -207,10 +207,15 @@ impl Server {
         }
         let path = handoff::append_to_latest(&scripts::dir(&conn.id), &text)?;
         let opened = match handoff::app_program() {
-            Some(app) => start(&app).map(|()| "yadbc wasn't open, so it was started").unwrap_or_else(|e| {
-                eprintln!("couldn't start yadbc: {e}");
-                "yadbc isn't open"
-            }),
+            Some(app) => start(&app)
+                .map(|()| {
+                    handoff::mark_alive(&inbox);
+                    "yadbc wasn't open, so it was started"
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("couldn't start yadbc: {e}");
+                    "yadbc isn't open"
+                }),
             None => "yadbc isn't open",
         };
         Ok(format!(
