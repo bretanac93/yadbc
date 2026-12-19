@@ -88,7 +88,7 @@ it lives:
 // ponytail: assumes ~8.5px per char; measure with the text system if it looks off.
 ```
 
-Name the ceiling and the way past it. `rg 'ponytail:'` lists them all.
+Name the ceiling and the way past it. `git grep -n 'ponytail:'` lists them all.
 
 ## Saying what you did
 
