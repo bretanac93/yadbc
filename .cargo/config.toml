@@ -1,0 +1,4 @@
+# Link the C runtime into the exe: a fresh Windows has no VCRUNTIME140.dll
+# (it comes with the Visual C++ Redistributable), so yadbc wouldn't start.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

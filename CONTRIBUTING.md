@@ -40,7 +40,8 @@ See [NOTICE](NOTICE) for attribution and exceptions.
 2. Tag that master commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 
 [`release.yml`](.github/workflows/release.yml) builds the Linux tarballs and
-AppImages, the universal macOS app, the Windows zip and the Chocolatey package,
-then publishes the GitHub release. It updates the Homebrew tap
-(`bretanac93/homebrew-tap`) when the `HOMEBREW_TAP_TOKEN` secret is set, and
-Chocolatey when `CHOCO_API_KEY` is set. Packaging files live in `packaging/`.
+AppImages, the universal macOS app, the Windows zip and installer (Inno Setup,
+`packaging/windows/yadbc.iss`), then publishes the GitHub release. It updates
+the Homebrew tap (`bretanac93/homebrew-tap`) when the `HOMEBREW_TAP_TOKEN`
+secret is set, and the Scoop bucket (`bretanac93/scoop-bucket`) when
+`SCOOP_BUCKET_TOKEN` is set. Packaging files live in `packaging/`.
