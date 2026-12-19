@@ -27,6 +27,19 @@ pub struct Fonts {
     pub ui: FontChoice,
     pub editor: FontChoice,
     pub table: FontChoice,
+    /// Glyph antialiasing across the entire app.
+    pub rendering: TextRendering,
+}
+
+/// Subpixel rendering is a preference, subject to renderer support.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextRendering {
+    Grayscale,
+    Subpixel,
+    #[default]
+    #[serde(other)]
+    System,
 }
 
 /// An installed font family and a size in logical pixels, chosen independently.
@@ -120,6 +133,19 @@ mod tests {
     }
 
     #[test]
+    fn text_rendering_defaults_with_older_settings_and_preserves_fonts() {
+        for (entry, expected) in [
+            ("", TextRendering::System),
+            ("rendering = 'unknown'", TextRendering::System),
+            ("rendering = 'subpixel'", TextRendering::Subpixel),
+        ] {
+            let prefs: Settings = toml::from_str(&format!("[fonts]\n{entry}\n[fonts.editor]\nsize = 18")).unwrap();
+            assert_eq!(prefs.fonts.rendering, expected);
+            assert_eq!(prefs.fonts.editor.size, Some(18));
+        }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!("yadbc-settings-{}/settings.toml", std::process::id()));
         assert_eq!(load(&path), Settings::default());
@@ -128,6 +154,7 @@ mod tests {
             vim: true,
             agents: Guard::Strict,
             fonts: Fonts {
+                rendering: TextRendering::Grayscale,
                 ui: FontChoice { family: Some("Inter".into()), size: Some(17) },
                 editor: FontChoice { family: Some("Fira Code".into()), size: Some(14) },
                 table: FontChoice { family: None, size: Some(12) },
