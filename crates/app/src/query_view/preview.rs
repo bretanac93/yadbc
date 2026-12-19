@@ -92,12 +92,14 @@ impl QueryView {
     pub(super) fn with_preview(&self, grid: AnyElement) -> AnyElement {
         let Some(editor) = &self.preview else { return grid };
         h_resizable("grid-preview")
-            .child(resizable_panel().child(grid))
+            // Clipped: the table is otherwise as wide as its columns and runs under the preview.
+            .child(resizable_panel().child(v_flex().size_full().min_w_0().overflow_hidden().child(grid)))
             .child(
                 resizable_panel()
                     .size(px(460.))
                     .size_range(px(200.)..px(2000.))
-                    .child(Editor::new(editor).readonly(true).aria_label("Cell preview").size_full()),
+                    // The divider is its only edge, as between the editor and the grid.
+                    .child(Editor::new(editor).bordered(false).readonly(true).aria_label("Cell preview").size_full()),
             )
             .into_any_element()
     }
