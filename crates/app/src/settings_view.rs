@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
@@ -69,6 +70,8 @@ pub struct SettingsView {
     app_log: Vec<(u64, String)>,
     /// What agents did through the MCP server.
     mcp_log: Vec<(u64, String)>,
+    activity_scroll: ScrollHandle,
+    _activity_watch: Task<()>,
     /// What clients start as the MCP server (with `mcp`); `None` if it can't be found.
     program: Option<std::path::PathBuf>,
     clients: Vec<(Client, Status)>,
@@ -121,6 +124,8 @@ impl SettingsView {
             names,
             app_log: vec![],
             mcp_log: vec![],
+            activity_scroll: ScrollHandle::new(),
+            _activity_watch: Self::watch_activity(cx),
             program: handoff::app_program(),
             clients: vec![],
             client_error: None,
@@ -136,6 +141,46 @@ impl SettingsView {
         this
     }
 
+    // The MCP server writes from another process. Only read the tail when the file changes.
+    fn watch_activity(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let path = log::path("mcp");
+            let mut last = None;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                // Freeze the bounded tail while reading older lines, even as the file rolls over.
+                if !this.read_with(cx, |v, _| v.following_activity()).unwrap_or(false) {
+                    continue;
+                }
+                let path = path.clone();
+                let (stamp, entries) = cx.background_executor().spawn(async move {
+                    let stamp = path.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+                    (stamp, (stamp != last).then(|| log::tail(&path, SHOWN)))
+                }).await;
+                let Some(entries) = entries else { continue };
+                let Ok(()) = this.update(cx, |v, cx| {
+                    if !v.following_activity() {
+                        return;
+                    }
+                    last = stamp;
+                    if v.mcp_log != entries {
+                        v.set_activity(entries);
+                        cx.notify();
+                    }
+                }) else { break };
+            }
+        })
+    }
+
+    fn following_activity(&self) -> bool {
+        self.activity_scroll.max_offset().y + self.activity_scroll.offset().y <= px(1.)
+    }
+
+    fn set_activity(&mut self, entries: Vec<(u64, String)>) {
+        self.activity_scroll.scroll_to_bottom();
+        self.mcp_log = entries;
+    }
+
     /// Reads the logs again.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let filter = self.search.read(cx).value().to_string();
@@ -144,7 +189,7 @@ impl SettingsView {
             None => Err("The history file couldn't be opened.".into()),
         };
         self.app_log = log::tail(&log::path("app"), SHOWN);
-        self.mcp_log = log::tail(&log::path("mcp"), SHOWN);
+        self.set_activity(log::tail(&log::path("mcp"), SHOWN));
         let at = Places::here();
         let program = self.program.clone().unwrap_or_default();
         self.clients = Client::ALL.iter().map(|&c| (c, c.status(&at, &program))).collect();
@@ -327,8 +372,36 @@ impl SettingsView {
             })))
             .group(SettingGroup::new().title("Clients").item(SettingItem::render(move |_, _, cx| render_clients(&clients, cx))))
             .group(SettingGroup::new().title("Activity").item(SettingItem::render(move |_, _, cx| {
-                render_log(&view.read(cx).mcp_log, "No activity yet.", cx)
+                view.read(cx).render_activity(cx)
             })))
+    }
+
+    fn render_activity(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let dim = theme.foreground.mix(theme.muted, 0.30);
+        v_flex()
+            .id("agent-output")
+            .role(Role::Log)
+            .aria_label("Agent activity")
+            .w_full()
+            .max_h(px(240.))
+            .overflow_y_scroll()
+            .track_scroll(&self.activity_scroll)
+            .bg(theme.muted)
+            .p_2()
+            .font_family(theme.mono_font_family.clone())
+            .text_xs()
+            .line_height(px(18.))
+            .when(self.mcp_log.is_empty(), |d| d.text_color(dim).child("No activity yet."))
+            .children(self.mcp_log.iter().rev().map(|(time, text)| {
+                let (line, client) = activity_line(*time, text);
+                div().flex_shrink_0().child(StyledText::new(line).with_highlights([
+                    (0..client.start, HighlightStyle { color: Some(dim), ..Default::default() }),
+                    (client, HighlightStyle { color: Some(theme.link), ..Default::default() }),
+                ]))
+            }))
+            .test_support()
+            .into_any_element()
     }
 
     fn history_page(view: Entity<Self>) -> SettingPage {
@@ -421,6 +494,18 @@ fn render_log(entries: &[(u64, String)], empty: &'static str, cx: &App) -> AnyEl
                 .child(div().flex_1().min_w_0().child(text.clone()))
         }))
         .into_any_element()
+}
+
+/// Keep SQL and errors verbatim, including any separators inside them.
+fn activity_line(time: u64, text: &str) -> (String, std::ops::Range<usize>) {
+    let stamp = i64::try_from(time).ok()
+        .and_then(|s| jiff::Timestamp::from_second(s).ok())
+        .map_or_else(|| time.to_string(), |t| t.to_string());
+    let start = stamp.len() + 1;
+    match text.split_once(" · ") {
+        Some((client, call)) => (format!("{stamp} [{client}] {call}"), start..start + client.len() + 2),
+        None => (format!("{stamp} {text}"), start..start),
+    }
 }
 
 /// When `client` last called a tool, from the activity log (newest first).
@@ -551,5 +636,21 @@ impl Render for SettingsView {
                     }),
             )
             .child(div().flex_1().min_h_0().child(settings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::activity_line;
+
+    #[test]
+    fn activity_preserves_sql_and_unknown_entries() {
+        assert_eq!(
+            activity_line(0, "Codex · run_query · shop · select 'a · b'").0,
+            "1970-01-01T00:00:00Z [Codex] run_query · shop · select 'a · b'"
+        );
+        let (line, client) = activity_line(1, "Tést · list_tables");
+        assert_eq!(&line[client], "[Tést]");
+        assert!(activity_line(u64::MAX, "older entry").0.ends_with(" older entry"));
     }
 }
