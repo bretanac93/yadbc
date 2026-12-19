@@ -79,6 +79,7 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 - **Drivers are an enum, not a trait.** `Session` matches on its variants and
   the compiler finds every place a new driver must be handled. `Dialect` is
   plain data. No trait with one implementation, no traits just to mock.
+  Why: [docs/adr/0001](docs/adr/0001-drivers-are-an-enum.md).
 - **Each driver owns what it knows.** Error codes, catalog queries, quoting,
   cancel: in the driver. Callers never parse English error messages.
 - **Errors are strings for people**, with a hint when the fix isn't obvious.
