@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
-use gpui_kit::component::resizable::{resizable_panel, v_resizable};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::*;
@@ -35,6 +35,7 @@ mod execution;
 mod grid;
 mod params;
 mod plan;
+mod preview;
 mod render;
 mod structure;
 
@@ -48,7 +49,7 @@ pub use params::ParamStore;
 /// holding the rest, because nothing reads the stream until then.
 const ROW_CAP: usize = 50_000;
 
-actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql]);
+actions!(yadbc, [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell]);
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
 
@@ -136,6 +137,8 @@ pub struct QueryView {
     changes_schema: bool,
     _reader: Option<Task<()>>,
     vim: VimCursor,
+    /// The selected cell's whole value, beside the grid; `None` while closed.
+    preview: Option<Entity<EditorState>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -222,6 +225,7 @@ impl QueryView {
                     }
                     cx.notify();
                 });
+                this.update_preview(window, cx);
             }
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
@@ -273,6 +277,7 @@ impl QueryView {
             changes_schema: false,
             _reader: None,
             vim,
+            preview: None,
             _subscriptions: vec![
                 follow_cursor,
                 cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
