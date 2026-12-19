@@ -95,3 +95,5 @@ Functional core, imperative shell. Rust already pushes that way; keep to it.
 
 - [Adding a database](.agents/skills/add-database/SKILL.md): every place a new
   driver plugs in, in order, and what MySQL taught us.
+- [Rust guidelines](.agents/skills/rust-guidelines/SKILL.md) for Rust design,
+  implementation and review, adapted from Microsoft’s Pragmatic Rust Guidelines.
