@@ -85,7 +85,7 @@ impl Render for QueryView {
             .child({
                 let editor = v_flex()
                     .size_full()
-                    .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).bordered(false).aria_label("SQL").size_full()))
+                    .child(div().flex_1().min_h_0().child(crate::fonts::editor(&self.editor, cx).bordered(false).aria_label("SQL").size_full()))
                     .child(toolbar)
                     .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx)));
                 // Just the editor until there's something to show below it.
@@ -113,14 +113,13 @@ impl Render for QueryView {
                                 (Load::Idle, None) => self.with_preview(div()
                                     .flex_1()
                                     .min_h_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
                                     .on_action(cx.listener(|this, _: &CopySelection, _, cx| this.copy(cx)))
                                     .on_action(cx.listener(|this, _: &ExtendUp, _, cx| this.extend(-1, 0, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendDown, _, cx| this.extend(1, 0, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(0, -1, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(0, 1, cx)))
                                     .on_action(cx.listener(|this, _: &PreviewCell, window, cx| this.toggle_preview(window, cx)))
-                                    .child(DataTable::new(&self.table).xsmall().bordered(false))
+                                    .child(crate::fonts::table(&self.table, cx))
                                     .into_any_element()),
                             })
                             .into_any_element(),

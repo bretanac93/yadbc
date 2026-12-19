@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::table::{Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableSelection, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableSelection, TableState};
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -279,6 +279,23 @@ impl QueryView {
             preview: None,
             _subscriptions: vec![
                 follow_cursor,
+                {
+                    let mut size = crate::fonts::table_size(cx);
+                    cx.observe_global::<crate::fonts::Appearance>(move |this, cx| {
+                        let next = crate::fonts::table_size(cx);
+                        if size == next {
+                            return;
+                        }
+                        let scale = next / size;
+                        size = next;
+                        let saved = this.saved_layout().widths;
+                        this.table.update(cx, |table, cx| {
+                            let grid = table.delegate_mut();
+                            grid::scale_widths(&grid.rs.columns, &mut grid.widths, &saved, scale);
+                            table.refresh(cx);
+                        });
+                    })
+                },
                 cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
                 {
                     // Before the editor's own key bindings, so normal mode can take keys like Enter.
@@ -852,7 +869,7 @@ impl QueryView {
                     // Copies only if an export is still reading the rows.
                     Arc::make_mut(&mut grid.rs).append(chunk);
                     if first {
-                        grid.fit_widths(&saved);
+                        grid.fit_widths(&saved, crate::fonts::table_size(cx));
                         t.refresh(cx);
                     }
                     cx.notify();
@@ -902,7 +919,7 @@ impl QueryView {
                 Err(kept) => return grid.rs = kept,
             }
             (grid.anchor, grid.range) = (None, None);
-            grid.fit_widths(&saved);
+            grid.fit_widths(&saved, crate::fonts::table_size(cx));
             t.refresh(cx);
         });
         cx.notify();

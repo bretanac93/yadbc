@@ -44,7 +44,7 @@ impl Grid {
     }
     /// Estimate widths from the first rows instead of measuring every cell;
     /// `saved` widths, by column name, win.
-    pub(super) fn fit_widths(&mut self, saved: &std::collections::BTreeMap<String, f32>) {
+    pub(super) fn fit_widths(&mut self, saved: &std::collections::BTreeMap<String, f32>, font_size: f32) {
         let sample = self.rs.rows().min(200);
         self.widths = (0..self.rs.columns.len())
             .map(|c| {
@@ -56,7 +56,7 @@ impl Grid {
                     .chain([self.rs.columns[c].len() + 2])
                     .max()
                     .unwrap_or(8);
-                px((longest as f32 * 8.5 + 24.).clamp(60., 420.))
+                px((longest as f32 * 8.5 + 24.).clamp(60., 420.) * (font_size / 12.))
             })
             .collect();
     }
@@ -104,7 +104,7 @@ impl TableDelegate for Grid {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         if let Some((_, _, input)) = self.editing.as_ref().filter(|(r, c, _)| (*r, *c) == (row, col)) {
-            return div().child(Input::new(input).xsmall().aria_label("Cell value"));
+            return div().child(Input::new(input).xsmall().text_size(px(crate::fonts::table_size(cx))).aria_label("Cell value"));
         }
         let theme = cx.theme();
         let new_row = row >= self.rs.rows();
@@ -127,5 +127,30 @@ impl TableDelegate for Grid {
         } else {
             cell
         }
+    }
+}
+
+/// Scale open results without sampling rows again or changing saved column widths.
+pub(super) fn scale_widths(names: &[String], widths: &mut [Pixels], saved: &BTreeMap<String, f32>, scale: f32) {
+    for (name, width) in names.iter().zip(widths) {
+        if !saved.contains_key(name) {
+            *width *= scale;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BTreeMap, px, scale_widths};
+
+    #[test]
+    fn font_resize_preserves_saved_widths_and_reverses_on_discard() {
+        let names = ["id".into(), "name".into()];
+        let saved = BTreeMap::from([("id".into(), 80.)]);
+        let mut widths = [px(80.), px(120.)];
+        scale_widths(&names, &mut widths, &saved, 1.5);
+        assert_eq!(widths, [px(80.), px(180.)]);
+        scale_widths(&names, &mut widths, &saved, 1. / 1.5);
+        assert_eq!(widths, [px(80.), px(120.)]);
     }
 }

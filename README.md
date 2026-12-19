@@ -178,6 +178,8 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 
 ## Themes
 
+In **Settings → Fonts**, choose a family and size for the interface, SQL editor and results table separately. Preview changes before saving. Choose **Default** to reset an individual setting.
+
 The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. The choice is kept in `~/.config/yadbc/settings.toml`.
 
 Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are added to the list and reload when they change.

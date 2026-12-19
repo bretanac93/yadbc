@@ -15,6 +15,54 @@ pub struct Settings {
     /// What AI agents may run through the MCP server.
     #[serde(default, skip_serializing_if = "Guard::is_default")]
     pub agents: Guard,
+    /// Independent overrides for the three text surfaces.
+    #[serde(default, skip_serializing_if = "Fonts::is_default", deserialize_with = "Fonts::read")]
+    pub fonts: Fonts,
+}
+
+/// User overrides. Missing choices follow the application or theme.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Fonts {
+    pub ui: FontChoice,
+    pub editor: FontChoice,
+    pub table: FontChoice,
+}
+
+/// An installed font family and a size in logical pixels, chosen independently.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FontChoice {
+    pub family: Option<String>,
+    pub size: Option<u8>,
+}
+
+impl Fonts {
+    /// Keep interface text within the fixed-height toolbars.
+    pub const UI_SIZES: std::ops::RangeInclusive<u8> = 10..=20;
+    /// Editor and results rows grow with their text.
+    pub const DATA_SIZES: std::ops::RangeInclusive<u8> = 10..=32;
+
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    // A bad font entry must not reset unrelated settings such as agent permissions.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        let mut fonts: Self = value.try_into().unwrap_or_default();
+        fonts.ui.validate(Self::UI_SIZES);
+        fonts.editor.validate(Self::DATA_SIZES);
+        fonts.table.validate(Self::DATA_SIZES);
+        Ok(fonts)
+    }
+}
+
+impl FontChoice {
+    fn validate(&mut self, sizes: std::ops::RangeInclusive<u8>) {
+        self.size = self.size.filter(|s| sizes.contains(s));
+        self.family = self.family.take().filter(|s| !s.trim().is_empty());
+    }
 }
 
 /// What AI agents may run through the MCP server. A connection marked
@@ -63,10 +111,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_defaults_and_invalid_overrides_keep_agent_permissions() {
+        for extra in ["", "[fonts.ui]\nsize = 99", "[fonts.table]\nsize = 'large'", "[fonts.editor]\nfamily = ' '"] {
+            let prefs: Settings = toml::from_str(&format!("agents = 'strict'\n{extra}")).unwrap();
+            assert_eq!(prefs.agents, Guard::Strict);
+            assert_eq!(prefs.fonts, Fonts::default());
+        }
+    }
+
+    #[test]
     fn settings_round_trip() {
         let path = std::env::temp_dir().join(format!("yadbc-settings-{}/settings.toml", std::process::id()));
         assert_eq!(load(&path), Settings::default());
-        let settings = Settings { theme: Some("Catppuccin Mocha".into()), vim: true, agents: Guard::Strict };
+        let settings = Settings {
+            theme: Some("Catppuccin Mocha".into()),
+            vim: true,
+            agents: Guard::Strict,
+            fonts: Fonts {
+                ui: FontChoice { family: Some("Inter".into()), size: Some(17) },
+                editor: FontChoice { family: Some("Fira Code".into()), size: Some(14) },
+                table: FontChoice { family: None, size: Some(12) },
+            },
+        };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);
         assert!(std::fs::read_to_string(&path).unwrap().contains("agents = \"strict\""));

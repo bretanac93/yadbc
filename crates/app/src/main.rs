@@ -7,6 +7,7 @@ mod changes;
 mod completions;
 mod connection_form;
 mod connections_view;
+mod fonts;
 mod history_panel;
 mod query_view;
 mod schema_tree;
@@ -340,6 +341,7 @@ fn main() {
                 cx.observe_window_appearance(window, |_, window, cx| {
                     if theme::follows_system(cx) {
                         gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+                        fonts::apply_ui(cx);
                     }
                 })
                 .detach();
