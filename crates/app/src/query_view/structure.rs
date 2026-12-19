@@ -1,7 +1,7 @@
 //! The Structure view of a browsed table: columns, constraints, indexes,
 //! triggers, and the SQL that creates them.
 
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::EditorState;
 use yadbc_core::schema::Object;
 
 use super::*;
@@ -69,7 +69,7 @@ impl QueryView {
         };
         if b.view == 2 {
             return match &b.ddl {
-                Some(ddl) => div().flex_1().min_h_0().child(Editor::new(ddl).readonly(true).aria_label("Table SQL").size_full()).into_any_element(),
+                Some(ddl) => div().flex_1().min_h_0().child(crate::fonts::editor(ddl, cx).readonly(true).aria_label("Table SQL").size_full()).into_any_element(),
                 None => div().into_any_element(),
             };
         }

@@ -105,7 +105,8 @@ impl VimCursor {
     /// disappears under it.
     pub fn bare_block(editor: &Entity<EditorState>, cx: &App) -> impl IntoElement {
         let editor = editor.clone();
-        let (color, family, size) = (cx.theme().caret, cx.theme().mono_font_family.clone(), cx.theme().mono_font_size);
+        let color = cx.theme().caret;
+        let (family, size) = crate::fonts::editor_font(cx);
         canvas(
             |_, _, _| {},
             move |_, _, window, cx| {

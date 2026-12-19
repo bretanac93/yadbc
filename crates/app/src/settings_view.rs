@@ -6,10 +6,11 @@ use std::sync::Arc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::theme::ThemeRegistry;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
@@ -17,7 +18,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
-use yadbc_core::settings::{self, Guard, Settings as Prefs};
+use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs};
 use yadbc_core::{connections, handoff, log};
 
 use crate::history_panel::ago;
@@ -47,9 +48,9 @@ impl TableDelegate for SampleTable {
         SAMPLE.len()
     }
 
-    fn column(&self, ix: usize, _: &App) -> Column {
+    fn column(&self, ix: usize, cx: &App) -> Column {
         let name = ["id", "customer", "status", "total"][ix];
-        Column::new(name, name).width(px([60., 160., 110., 90.][ix]))
+        Column::new(name, name).width(px([60., 160., 110., 90.][ix] * crate::fonts::table_size(cx) / 12.))
     }
 
     fn render_td(&mut self, row: usize, col: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
@@ -79,7 +80,7 @@ pub struct SettingsView {
     client_error: Option<(Client, String)>,
     installing: Option<(Client, Task<()>)>,
     save_failed: bool,
-    /// Only the theme previews before Save. Client setup is independent.
+    /// Appearance previews before Save. Client setup is independent.
     saved: Prefs,
     draft: Prefs,
     sample_sql: Entity<EditorState>,
@@ -110,12 +111,12 @@ impl SettingsView {
             .collect();
         let sample_sql = cx.new(|cx| {
             let mut e = EditorState::new(window, cx).language("sql").line_number(true);
-            e.set_value("-- Orders shipped this week\nselect id, customer, total\nfrom orders\nwhere status = 'shipped' and total > 100;", window, cx);
+            e.set_value("select *\nfrom orders\norder by id\nlimit 4;", window, cx);
             e
         });
         let sample_table = cx.new(|cx| TableState::new(SampleTable, window, cx));
         let agents = settings::load(&settings::default_path()).agents;
-        let saved = Prefs { theme: crate::theme::chosen(cx), vim: crate::vim::enabled(cx), agents };
+        let saved = Prefs { theme: crate::theme::chosen(cx), vim: crate::vim::enabled(cx), fonts: crate::fonts::current(cx).clone(), agents };
         let mut this = Self {
             focus: cx.focus_handle(),
             history,
@@ -242,21 +243,23 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Drops unsaved choices, putting the saved theme back.
+    /// Restore the saved appearance and drop all unsaved choices.
     fn discard(&mut self, cx: &mut Context<Self>) {
         if self.draft.theme != self.saved.theme {
             crate::theme::preview(self.saved.theme.clone(), cx);
         }
+        let fonts_changed = self.draft.fonts != self.saved.fonts;
         self.save_failed = false;
         self.draft = self.saved.clone();
+        if fonts_changed {
+            self.preview_fonts(cx);
+        }
         cx.notify();
     }
 
-    /// Leaves Settings; a theme picked but not saved is put back.
+    /// Closing without saving also ends the live preview.
     fn close(&mut self, cx: &mut Context<Self>) {
-        if self.draft.theme != self.saved.theme {
-            crate::theme::preview(self.saved.theme.clone(), cx);
-        }
+        self.discard(cx);
         cx.emit(Close);
     }
 
@@ -318,16 +321,89 @@ impl SettingsView {
             .border_color(theme.border)
             .rounded(theme.radius)
             .overflow_hidden()
-            .child(div().h(px(110.)).child(Editor::new(&self.sample_sql).bordered(false).readonly(true).aria_label("Theme preview SQL").size_full()))
             .child(
                 div()
-                    .h(px(150.))
+                    .h((crate::fonts::editor_font(cx).1 * 6. + px(22.)).max(px(110.)))
+                    .child(crate::fonts::editor(&self.sample_sql, cx).bordered(false).readonly(true).aria_label("Theme preview SQL").size_full()),
+            )
+            .child(
+                div()
+                    .h(crate::fonts::row_size(cx).table_row_height() * 5. + px(16.))
                     .border_t_1()
                     .border_color(theme.border)
-                    .font_family(theme.mono_font_family.clone())
-                    .child(DataTable::new(&self.sample_table).xsmall().bordered(false)),
+                    .child(crate::fonts::table(&self.sample_table, cx)),
             )
             .into_any_element()
+    }
+
+    fn fonts_page(&mut self, view: Entity<Self>) -> SettingPage {
+        SettingPage::new("Fonts").group(
+            SettingGroup::new()
+                .item(self.font_row(&view, "Interface", Fonts::UI_SIZES, |f| &mut f.ui))
+                .item(self.font_row(&view, "SQL editor", Fonts::DATA_SIZES, |f| &mut f.editor))
+                .item(self.font_row(&view, "Results table", Fonts::DATA_SIZES, |f| &mut f.table))
+                .item(SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))),
+        )
+    }
+
+    fn font_row(
+        &mut self,
+        view: &Entity<Self>,
+        label: &'static str,
+        range: std::ops::RangeInclusive<u8>,
+        pick: fn(&mut Fonts) -> &mut FontChoice,
+    ) -> SettingItem {
+        let choice = pick(&mut self.draft.fonts).clone();
+        let view = view.clone();
+        SettingItem::new(label, SettingField::render(move |_, _, _| {
+            let family = choice.family.clone();
+            let size = choice.size;
+            let name = family.clone().unwrap_or_else(|| "Default font".into());
+            let pixels = size.map_or_else(|| "Default size".into(), |s| format!("{s} px"));
+            let families = view.clone();
+            let sizes = view.clone();
+            let range = range.clone();
+            h_flex().gap_2()
+                .child(Button::new("family").small().outline().dropdown_caret(true)
+                    .accessibility_label(format!("{label} family: {name}"))
+                    .child(div().max_w(px(210.)).truncate().child(name))
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                        let mut menu = menu.scrollable(true).max_h(px(320.));
+                        for font in std::iter::once(None).chain(cx.text_system().all_font_names().into_iter().map(Some)) {
+                            let view = families.clone();
+                            let title = font.clone().unwrap_or_else(|| "Default".into());
+                            menu = menu.item(PopupMenuItem::new(title).checked(font == family).on_click(move |_, _, cx| {
+                                view.update(cx, |v, cx| {
+                                    pick(&mut v.draft.fonts).family = font.clone();
+                                    v.preview_fonts(cx);
+                                });
+                            }));
+                        }
+                        menu
+                    }))
+                .child(Button::new("size").small().outline().dropdown_caret(true)
+                    .accessibility_label(format!("{label} size: {pixels}")).label(pixels)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                        let mut menu = menu.scrollable(true).max_h(px(320.));
+                        for value in std::iter::once(None).chain(range.clone().map(Some)) {
+                            let view = sizes.clone();
+                            let title = value.map_or_else(|| "Default".into(), |s| format!("{s} px"));
+                            menu = menu.item(PopupMenuItem::new(title).checked(value == size).on_click(move |_, _, cx| {
+                                view.update(cx, |v, cx| {
+                                    pick(&mut v.draft.fonts).size = value;
+                                    v.preview_fonts(cx);
+                                });
+                            }));
+                        }
+                        menu
+                    }))
+        }))
+    }
+
+    fn preview_fonts(&self, cx: &mut Context<Self>) {
+        crate::fonts::preview(self.draft.fonts.clone(), cx);
+        self.sample_table.update(cx, |t, cx| t.refresh(cx));
+        cx.notify();
     }
 
     fn agents_page(view: Entity<Self>) -> SettingPage {
@@ -592,6 +668,7 @@ impl Render for SettingsView {
             .searchable(false)
             .sidebar_width(px(200.))
             .page(Self::general(view.clone(), themes))
+            .page(self.fonts_page(view.clone()))
             .page(Self::agents_page(view.clone()))
             .page(Self::history_page(view.clone()))
             .page(Self::app_log_page(view));

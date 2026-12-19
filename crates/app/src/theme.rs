@@ -62,7 +62,9 @@ pub fn tag(name: &str, cx: &App) -> Option<Hsla> {
 
 pub fn init(cx: &mut App) {
     load_bundled(cx);
-    cx.set_global(Choice(settings::load(&settings::default_path()).theme));
+    let prefs = settings::load(&settings::default_path());
+    crate::fonts::init(prefs.fonts, cx);
+    cx.set_global(Choice(prefs.theme));
     let dir = settings::config_dir().join("themes");
     let _ = std::fs::create_dir_all(&dir);
     // Loads the user's themes, and again whenever one changes. A reload keeps only
@@ -104,6 +106,7 @@ fn apply(cx: &mut App) {
             Theme::sync_system_appearance(None, cx);
         }
     }
+    crate::fonts::apply_ui(cx);
 }
 
 /// Shows a theme without saving it; `None` follows the system.
