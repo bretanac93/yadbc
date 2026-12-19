@@ -347,6 +347,24 @@ impl QueryView {
         self.script.take().map(|(p, _)| p)
     }
 
+    /// Adds `text` after this tab's SQL, saves the script, and puts the cursor
+    /// at the end. False for a tab with no script, such as a browsed table.
+    pub fn append_sql(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.script.is_none() {
+            return false;
+        }
+        let sql = yadbc_core::handoff::append_to(&self.sql(cx), text);
+        self.editor.update(cx, |e, cx| {
+            e.set_value(sql, window, cx);
+            let end = e.text().offset_to_position(e.text().len());
+            e.set_cursor_position(end, window, cx);
+        });
+        if self.save_script(cx) {
+            cx.emit(TabEvent::Saved);
+        }
+        true
+    }
+
     pub fn script(&self) -> Option<&Path> {
         self.script.as_ref().map(|(p, _)| p.as_path())
     }

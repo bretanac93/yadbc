@@ -14,17 +14,18 @@ pub fn enabled(cx: &gpui_kit::App) -> bool {
 }
 
 pub fn toggle(cx: &mut gpui_kit::App) {
-    set(!enabled(cx), cx);
-}
-
-/// Turns vim keys on or off, and saves the choice.
-pub fn set(on: bool, cx: &mut gpui_kit::App) {
-    cx.set_global(Enabled(on));
+    let on = !enabled(cx);
+    set(on, cx);
     let path = yadbc_core::settings::default_path();
     let settings = yadbc_core::settings::Settings { vim: on, ..yadbc_core::settings::load(&path) };
     if let Err(e) = yadbc_core::settings::save(&path, &settings) {
         crate::report(format!("couldn't save the vim setting: {e}"));
     }
+}
+
+/// Applies the current Vim preference to all editors.
+pub fn set(on: bool, cx: &mut gpui_kit::App) {
+    cx.set_global(Enabled(on));
     cx.refresh_windows();
 }
 

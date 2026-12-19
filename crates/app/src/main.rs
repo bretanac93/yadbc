@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use history_panel::Recorder;
 use workspace::{Back, Workspace};
+use yadbc_core::handoff;
 use yadbc_core::history::{self, History};
 use yadbc_core::Pg;
 use yadbc_core::Session;
@@ -99,9 +100,53 @@ struct Shell {
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Holds focus when nothing in a screen does, so app-wide keys like Ctrl+, still arrive.
     focus: FocusHandle,
+    /// Where SQL an agent sent went, when it couldn't go to an open tab.
+    notice: Option<SharedString>,
 }
 
 impl Shell {
+    /// Checks every second for SQL agents sent through the MCP server.
+    fn watch_inbox(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let sent = cx.background_executor().spawn(async { handoff::take(&handoff::inbox()) }).await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    for (connection, text) in sent {
+                        this.received(connection, text, window, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// SQL from an agent: after the open tab's when its connection is open, else
+    /// at the end of that connection's latest script, which opens on connecting.
+    fn received(&mut self, connection: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Query(workspace) = &self.screen
+            && workspace.read(cx).is_connection(&connection)
+        {
+            workspace.update(cx, |w, cx| w.append_sql(text, window, cx));
+            window.activate_window();
+            return;
+        }
+        let saved = yadbc_core::connections::load(&yadbc_core::connections::default_path()).unwrap_or_default();
+        let name = saved.iter().find(|c| c.id == connection).map_or("a connection".to_string(), |c| format!("“{}”", c.name));
+        let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&connection), &text) {
+            Ok(path) => format!("Agent SQL added to “{}” for {name}. Connect to review.", yadbc_core::scripts::name(&path)),
+            Err(e) => {
+                report(format!("couldn't keep SQL an agent sent: {e}"));
+                format!("Couldn’t save agent SQL for {name}: {e}")
+            }
+        };
+        self.notice = Some(notice.into());
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((view, _)) = &self.settings {
             view.update(cx, |v, cx| v.reload(cx));
@@ -163,13 +208,35 @@ impl Render for Shell {
             (None, Screen::Query(view)) => view.clone().into_any_element(),
             (None, Screen::Message(text)) => div().p_6().child(text.clone()).into_any_element(),
         };
+        let notice = self.notice.clone().map(|text| {
+            use gpui_kit::component::button::{Button, ButtonVariants as _};
+            use gpui_kit::component::Sizable as _;
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(cx.theme().secondary)
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(div().flex_1().child(text))
+                .child(Button::new("dismiss-notice").ghost().small().label("Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                    this.notice = None;
+                    cx.notify();
+                })))
+        });
         div()
+            .flex()
+            .flex_col()
             .size_full()
             .track_focus(&self.focus)
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
-            .child(body)
+            .children(notice)
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 
@@ -209,6 +276,10 @@ fn parse_args(cx: &App) -> Start {
 }
 
 fn main() {
+    // `yadbc mcp`: the MCP server over stdio, for AI clients; no window.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return yadbc_mcp::serve();
+    }
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         // A crash leaves its reason in the app log, besides stderr.
@@ -272,8 +343,17 @@ fn main() {
                     }
                 })
                 .detach();
-                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None, _reopen: None, settings: None, focus: cx.focus_handle() };
+                let mut shell = Shell {
+                    screen: Screen::Message("Connecting…".into()),
+                    history,
+                    _subscription: None,
+                    _reopen: None,
+                    settings: None,
+                    focus: cx.focus_handle(),
+                    notice: None,
+                };
                 shell.focus.focus(window, cx);
+                Shell::watch_inbox(window, cx);
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
                     Start::Query { title, open, sql } => {

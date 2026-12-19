@@ -12,7 +12,7 @@ into the grid as the server sends them.
 - **Browse and edit tables.** Server-side filter, sort and paging; edits staged and saved in one transaction; CSV import and export.
 - **Safe with production.** Read-only connections, a colour strip per connection, and a confirmation before an `update` or `delete` without `where`.
 - **Every way in.** SSH tunnels, TLS with custom CAs and client certificates, passwords in the OS keyring, or a command for cloud IAM tokens.
-- **For agents too.** `yadbc-mcp` gives AI assistants read-only access to your saved connections.
+- **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything lands in your scratchpad for you to run.
 
 Website: [cesarbretana.com/yadbc](http://cesarbretana.com/yadbc/)
 
@@ -181,13 +181,20 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 
 ## MCP server
 
-`yadbc-mcp` lets an AI assistant read the connections saved in the app, over MCP (stdio), with the same saved passwords, password commands and SSH tunnels. Tools: `list_connections`, `list_tables`, `run_query` (JSON rows, 100 by default, `max_rows` up to 5,000).
+`yadbc mcp` (or `yadbc-mcp`) lets an AI assistant use the connections saved in the app, over MCP (stdio), with the same saved passwords, password commands and SSH tunnels. Tools: `list_connections`, `list_tables`, `run_query` (JSON rows, 100 by default, `max_rows` up to 5,000) and `add_to_scratchpad`, which appends SQL to the connection's open tab, under a comment naming the agent, for you to review and run. It starts the app if it's closed.
 
-Queries can't change anything: on Postgres and MySQL each is one statement in a read-only transaction that is always rolled back, and SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
+**Settings → AI agents** sets up Claude Code, Claude Desktop, Cursor, Codex and opencode with one click (or copies the setup to add by hand), shows when each last used yadbc and what it did, and chooses what agents may run:
+
+- **Scratchpad only** sends SQL to your scratchpad for review.
+- **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
+- **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
+
+Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
+
+By hand, with Claude Code:
 
 ```sh
-cargo build --release -p yadbc-mcp
-claude mcp add yadbc -- "$PWD/target/release/yadbc-mcp"
+claude mcp add --scope user yadbc -- "$(command -v yadbc)" mcp
 ```
 
 ## Development
@@ -199,7 +206,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Coding agents start with [AGENTS.md](AGE
 - `crates/core`: no UI. `Session` is an open connection and routes each call to its driver, one folder each under `drivers/` (`pg`, `mysql`, `sqlite`) holding the connection, catalog queries, plan reading and statement checks. `query.rs` streams a running query's events, `result.rs` stores them in chunks, `explain.rs` reads plans, `structure.rs` a table's structure, `connections.rs` the saved connections.
 - `crates/sql`: SQL text, no I/O. Statements, `:name` parameters, formatting (`sqlformat`), autocomplete (tree-sitter for the tables a statement uses), each following the connection's dialect.
 - `crates/app`: the GPUI app (`gpui-kit`). `query_view/` is a tab: grid, parameters, editing, browsing, rendering, and `Execution`, a run's state with no UI. `vim/` is vim mode: key logic on plain text, plus the editor glue. `connection_form.rs` checks the connection form.
-- `crates/mcp`: the MCP server, on top of core and sql.
+- `crates/mcp`: the MCP server, on top of core and sql; the app serves it as `yadbc mcp`.
 
 The rule throughout: logic that can be plain data in, data out lives apart from the UI and has tests; views only move values between it and their widgets. Adding a database? See the [add-database skill](.agents/skills/add-database/SKILL.md).
 
