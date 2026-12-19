@@ -147,6 +147,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Drops unsaved choices, putting the saved theme back.
+    fn discard(&mut self, cx: &mut Context<Self>) {
+        if self.draft.theme != self.saved.theme {
+            crate::theme::preview(self.saved.theme.clone(), cx);
+        }
+        self.draft = self.saved.clone();
+        cx.notify();
+    }
+
     /// Leaves Settings; a theme picked but not saved is put back.
     fn close(&mut self, cx: &mut Context<Self>) {
         if self.draft.theme != self.saved.theme {
@@ -195,16 +204,6 @@ impl SettingsView {
             SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))
         };
         SettingPage::new("General")
-            .title_suffix(move |_, cx| {
-                let dirty = view.read(cx).draft != view.read(cx).saved;
-                let view = view.clone();
-                Button::new("save-settings")
-                    .small()
-                    .primary()
-                    .label("Save")
-                    .disabled(!dirty)
-                    .on_click(move |_, _, cx| view.update(cx, |v, cx| v.save(cx)))
-            })
             .group(
                 SettingGroup::new()
                     .title("Appearance")
@@ -364,7 +363,13 @@ impl Render for SettingsView {
                             .tooltip("Back (Esc)")
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Settings")),
+                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child("Settings"))
+                    // Only while there's something to save.
+                    .when(self.draft != self.saved, |bar| {
+                        bar.child(div().text_xs().text_color(cx.theme().muted_foreground).mr_1().child("Unsaved changes"))
+                            .child(Button::new("discard-settings").small().ghost().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
+                            .child(Button::new("save-settings").small().primary().label("Save").on_click(cx.listener(|this, _, _, cx| this.save(cx))))
+                    }),
             )
             .child(div().flex_1().min_h_0().child(settings))
     }
