@@ -36,6 +36,24 @@ empty input, huge input, non-UTF-8, a cancelled task.
 - **Enums, not traits.** Several implementations are an enum, as `Session`
   is, so the compiler finds every place a new one must be handled. No trait
   with one implementation, and no trait or seam added only to mock.
+  ```rust
+  // Not this: a trait and a box for a set of drivers we know.
+  trait Driver { fn label(&self) -> &'static str; }
+  struct Conn(Box<dyn Driver>);
+
+  // This: an enum; a new variant won't compile until every match handles it.
+  enum Session { Pg(Pg), Mysql(Mysql), Sqlite(Sqlite) }
+
+  impl Session {
+      fn label(&self) -> &'static str {
+          match self {
+              Session::Pg(_) => "PostgreSQL",
+              Session::Mysql(_) => "MySQL",
+              Session::Sqlite(_) => "SQLite",
+          }
+      }
+  }
+  ```
 - **Concrete first**, a generic when callers really choose, `dyn` last.
 - **Decisions are plain functions on plain data**, with a test; views
   forward events and draw. Computation is a free function; associated
@@ -46,6 +64,20 @@ empty input, huge input, non-UTF-8, a cancelled task.
   rather than a `(start, end)` pair. A type with an invariant checks it at
   every way in: its constructor, `TryFrom` (never `From`, which can't fail),
   and `Deserialize`, which a derive lets skip the constructor.
+  ```rust
+  /// A TCP port; 0 isn't one.
+  #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+  #[serde(try_from = "u16")] // without this, a config file can still build Port(0)
+  pub struct Port(u16);
+
+  impl TryFrom<u16> for Port {
+      type Error = String;
+
+      fn try_from(n: u16) -> Result<Self, String> {
+          if n == 0 { Err("0 isn't a port; Postgres uses 5432".into()) } else { Ok(Port(n)) }
+      }
+  }
+  ```
 - **Narrow visibility**: private or `pub(super)` by default, `pub` only for
   what another crate uses. No `Rc`/`Arc`/`RefCell` in a signature unless
   sharing is the point.
@@ -67,13 +99,38 @@ empty input, huge input, non-UTF-8, a cancelled task.
 - Outside tests, write `expect("why this can't fail")`, not `unwrap()`.
   An assertion names the values that broke it:
   `assert!(row < rows, "row {row} past {rows} rows")`.
+  ```rust
+  let first = rows.first().unwrap(); // not this: a crash with no clue
+  let first = rows.first().expect("a chunk is never empty");
+  assert!(row < rows.len(), "row {row} past {} rows", rows.len());
+  ```
 - Errors are strings for people, with a hint when the fix isn't obvious.
   An error type only when code branches on it, classified from the
   database's error code, never its message; `From` impls let `?` convert,
   `map_err` adds context.
+  ```rust
+  // Not this: breaks with another server version or language.
+  let missing = e.to_string().contains("doesn't exist");
+  // This: the driver matches the server's error codes.
+  let missing = matches!(&e, mysql_async::Error::Server(s) if [1146, 1054, 1049].contains(&s.code));
+  ```
 - Secrets live only in the OS keyring, and never reach `Debug`, logs or
   error text: a type holding one implements `Debug` by hand, redacted,
   with a test that nothing leaks.
+  ```rust
+  pub struct Password(String);
+
+  impl std::fmt::Debug for Password {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+          f.write_str("Password(***)")
+      }
+  }
+
+  #[test]
+  fn password_debug_hides_it() {
+      assert!(!format!("{:?}", Password("hunter2".into())).contains("hunter2"));
+  }
+  ```
 
 ## Async
 - `async fn` rather than `fn -> impl Future`.
@@ -107,6 +164,16 @@ empty input, huge input, non-UTF-8, a cancelled task.
   out separately, never restate a constant or mirror the code's branches.
 - Streaming: hold back the second batch and check the first already
   arrived; a final row count can't tell streaming from buffering.
+  ```rust
+  #[test]
+  fn first_batch_arrives_before_the_rest() {
+      let (tx, source) = std::sync::mpsc::channel();
+      tx.send(vec![1, 2, 3]).unwrap(); // `tx` stays open: the second batch is held back
+      let rows = stream_rows(source); // what's being tested
+      let first = rows.recv_timeout(Duration::from_secs(1)).expect("the first batch waited for the rest");
+      assert_eq!(first, [1, 2, 3]);
+  }
+  ```
 - Drivers are tested against real, disposable databases, in the test
   bodies all drivers share.
 
@@ -125,6 +192,10 @@ undefined behaviour; safe code that can cause it is never acceptable.
 - Silence a lint with `#[expect(lint, reason = "…")]`, not `#[allow]`: it
   warns once the lint stops firing. Add stricter lints one at a time, each
   with its fixes.
+  ```rust
+  #[allow(clippy::too_many_arguments)] // not this: stays after the reason is gone
+  #[expect(clippy::too_many_arguments, reason = "one parameter per connection field, as the form has")]
+  ```
 - Cargo features only add; enabling one never removes or changes anything.
 
 ## Never cut
