@@ -1,95 +1,106 @@
 ---
 name: rust-guidelines
-description: Microsoft's Pragmatic Rust Guidelines, cut to what applies to yadbc (a desktop app and its workspace crates; no FFI, no published libraries). Panics vs errors, types, async, performance, tests, docs and lints, with rule IDs to look up, and the rules we don't follow. Use when writing, reviewing or refactoring Rust in yadbc.
+description: How Rust is written in yadbc so it stays correct: panics vs errors, types that keep their invariants, async that doesn't stall, fast paths that are measured, tests that catch real bugs, unsafe, docs and lints, and how to review. Use when writing, reviewing or refactoring Rust in yadbc.
 ---
 
-# Rust guidelines for yadbc
+# Rust in yadbc
 
-Everything needed is on this page; nothing here needs a network. Source:
-Microsoft's Pragmatic Rust Guidelines, version 2026.6 (site generated
-2026-11-30), all 90 rules read and cut to those that apply to yadbc. The
-`M-…` IDs are the source's, kept so a rule can be traced back, not to be
-looked up. AGENTS.md wins where the two disagree. How small code should be
-is the lean Rust skill's job (`.agents/skills/lean-rust/SKILL.md`); this
-one is about getting it right.
+How small code should be is in the lean Rust skill
+(`.agents/skills/lean-rust/SKILL.md`). This one is about making it right.
+AGENTS.md wins if they ever disagree.
 
 ## Panics and errors
-- A panic is a bug, never an expected failure (M-PANIC-IS-STOP, M-PANIC-ON-BUG).
-  Bad input, a dropped connection, a missing file: `Result`.
-- Outside tests, `expect("why it can't fail")`, not `unwrap()`. Assertions
-  name the values that broke them (M-PANIC-MESSAGE):
-  `assert!(row < rows, "row {row} past {rows} rows")`. No `catch_unwind` to carry on.
-- Errors are strings for people, with a hint when the fix isn't obvious
-  (M-APP-ERROR allows that in an application). A type only when
-  code branches on it, classified from the engine's error code, not its
-  message, with `From` so `?` converts (M-FROM-ERROR) and `map_err` to add context.
-- Secrets never reach `Debug`, logs or error text: redact by hand, with a
-  test that it holds (M-PUBLIC-DEBUG).
+- A panic means a bug. Bad input, a dropped connection, a missing file or a
+  failed query are `Result`s, never panics.
+- Outside tests, write `expect("why this can't fail")`, not `unwrap()`. An
+  assertion names the values that broke it:
+  `assert!(row < rows, "row {row} past {rows} rows")`.
+- Never `catch_unwind` to carry on as if nothing happened.
+- Errors are strings for people, with a hint when the fix isn't obvious. A
+  dedicated error type only when code branches on it, classified from the
+  database's error code, never its message. Give it `From` impls so `?`
+  converts; use `map_err` to add context.
+- Secrets (passwords, keys, tokens) never reach `Debug`, logs or error
+  text. A type holding one implements `Debug` by hand, redacted, with a
+  test that the secret doesn't leak.
 
 ## Types
-- The strongest std type: `Path`, `Duration`, a range rather than
-  `(start, end)` (M-STRONG-TYPES, M-IMPL-RANGEBOUNDS).
-- A type with an invariant checks it at every way in: constructor,
-  `TryFrom` (never `From`), and `Deserialize`, which a derive lets bypass
-  the constructor (M-STRONG-TYPES-GUARD).
-- Concrete, then generic, then `dyn`. Several implementations are an enum,
-  as `Session` is (M-DI-HIERARCHY). No `Rc`/`Arc`/`RefCell` in a signature
-  unless sharing is the point (M-AVOID-WRAPPERS).
-- Computation is a free function, not an associated one (M-REGULAR-FN).
-  Two short words, no `Manager`/`Service`/`Factory`, no module prefix
-  (M-WEASEL-WORDS, M-SHORT-NAMES).
-- A magic number is a named `const` with a comment on why that value (M-DOCUMENTED-MAGIC).
+- Use the type that says what the value is: `Path`/`PathBuf` for paths,
+  `Duration` for time, a `Range` rather than a `(start, end)` pair.
+- A type with an invariant checks it at every way in: its constructor,
+  `TryFrom` (never `From`, which can't fail), and `Deserialize`, which a
+  derive lets skip the constructor entirely.
+- A concrete type first, a generic when callers really choose, `dyn` last.
+  Several implementations are an enum, as `Session` is.
+- Keep `Rc`, `Arc` and `RefCell` out of function signatures unless sharing
+  is the point; take `&T` or `T`.
+- Computation is a free function; associated functions are constructors and
+  methods.
+- Names are one or two short words that say what the thing is: no
+  `Manager`, `Service`, `Factory`, and no module name repeated
+  (`history::Entry`, not `history::HistoryEntry`).
+- A magic number is a named `const` with a comment saying why that value.
 
 ## Async
-- `async fn` over `fn -> impl Future` (M-ASYNC-FN). Futures given to tokio
-  are `Send`: nothing `!Send` held across `.await` (M-TYPES-SEND).
-- CPU-bound work yields every 10 to 100 µs or moves to `spawn_blocking`; a
-  future that is always ready never yields (M-YIELD-POINTS). Know what
-  stays alive across each `.await`.
+- Prefer `async fn` to `fn -> impl Future`.
+- Futures handed to tokio must be `Send`: don't hold an `Rc` or a `RefCell`
+  borrow across an `.await`. Know what else stays alive across each one.
+- CPU-heavy work in a task yields every 10 to 100 µs or moves to
+  `spawn_blocking`. A future that is always ready never yields, and starves
+  everything else on its thread.
 
 ## Performance
-- Measure the same input and profile before and after
-  (`cargo run --release -p yadbc-core --example bench`). Time to first rows
-  counts as much as the total: a faster loop that buffers is slower
-  (M-HOTPATH, M-THROUGHPUT).
-- Per row: no allocation, copy, lock, log or `format!` you can lift out
-  (M-LOG-OVERHEAD); batch per chunk. `with_capacity` for known sizes, but
-  never from an untrusted length; `collect()` over `push` loops
-  (M-INITIAL-CAPACITY). Reuse buffers with `.clear()` (M-MEM-REUSE).
-- Immutable, often-made strings as `Arc<str>`/`Box<str>` (M-BOX-DST); no
-  nested `Arc<Box<…>>` on hot data (M-AVOID-INDIRECTION).
+- Measure the same input and build before and after:
+  `cargo run --release -p yadbc-core --example bench`. Time to the first
+  rows matters as much as the total; a faster loop that buffers is slower.
+- Per row, lift out every allocation, copy, lock, log line and `format!`
+  you can; work per chunk, not per row.
+- Reserve with `with_capacity` when the size is known, but never trust a
+  length from outside to size an allocation. `collect()` beats a `push`
+  loop. Reuse a buffer with `.clear()` instead of allocating a new one.
+- Strings that are made often and never change: `Arc<str>` or `Box<str>`.
+  Keep hot data one pointer away, not behind `Arc<Box<…>>`.
+- Call `shrink_to_fit` on a large collection that will live long after it
+  stops growing.
 
 ## Tests
-- A test fails for a plausible bug, with the expected value worked out
-  apart from the code, not a copy of a constant or of its branches
-  (M-TAUTOLOGICAL-TESTS). Streaming: hold back the second batch and check
-  the first already arrived; a final row count can't catch buffering.
+- A test must be able to fail for a plausible bug. Work the expected value
+  out separately; don't restate a constant or mirror the code's branches.
+- To test streaming, hold back the second batch and check the first has
+  already arrived. A final row count can't tell streaming from buffering.
+- Driver behaviour is tested against real, disposable databases; we add no
+  trait or seam just to mock.
 
 ## Unsafe
-None today. Adding it needs a reason (FFI, a measured speed-up), a
-`// SAFETY:` comment per block, Miri, and `unsafe fn` only where misuse is
-undefined behaviour; safe code that can cause UB is never acceptable
-(M-UNSAFE, M-UNSAFE-IMPLIES-UB, M-UNSOUND).
+There is none, and adding some needs a reason a safe version can't meet
+(FFI, or a speed-up you measured). Each block gets a `// SAFETY:` comment
+saying why it holds, and runs under Miri. Mark a function `unsafe` only if
+misuse causes undefined behaviour. Safe code that can cause undefined
+behaviour is never acceptable, whatever the inputs.
 
 ## Docs and lints
-- Doc comments open with a one-line summary (M-FIRST-DOC-SENTENCE);
-  modules have `//!`; public fallible or panicking items in `core` and `sql`
-  have `# Errors` / `# Panics` (M-CANONICAL-DOCS). Describe what is, not
-  how it came to be (M-NO-META-DESIGN-DOCUMENTATION).
-- `#[expect(lint, reason = "…")]`, not `#[allow]`: it warns when it goes
-  stale (M-LINT-OVERRIDE-EXPECT). Cargo features are additive (M-FEATURES-ADDITIVE).
+- A doc comment opens with one line, about 15 words, saying what the item
+  is. Modules have `//!` docs. Public items in `core` and `sql` that can
+  fail or panic say when, under `# Errors` and `# Panics`.
+- Docs describe the code as it is, not how it got that way.
+- Silence a lint with `#[expect(lint, reason = "…")]`, not `#[allow]`: it
+  warns once the lint stops firing, so stale exceptions don't pile up.
+- Cargo features only add; turning one on never removes or changes anything.
 
-## Reviews
-Lead with the failing scenario, where it is and the smallest fix. Keep
-defects apart from optional improvements, and measured results apart from predictions.
+## Deliberately not done here
+- Builders, injected mocks, a `test-util` feature: we test against real
+  databases.
+- Error structs carrying backtraces: our errors are for people, and none of
+  the crates are published.
+- A custom allocator or a faster hasher: only with a benchmark that shows
+  the gain.
+- Compiling for a newer CPU (`target-cpu`): a desktop app runs on machines
+  we don't choose.
+- Clippy's pedantic lints wholesale: add one lint at a time, with its fixes.
+- Macros where a function would do, FFI layers, or more crates: nothing
+  here needs them.
 
-## Not here
-- Builders, mockable syscalls, a `test-util` feature (M-INIT-BUILDER,
-  M-MOCKABLE-SYSCALLS, M-TEST-UTIL): drivers are tested against real,
-  disposable databases, and we add no trait or seam just to mock.
-- Error structs with backtraces (M-ERRORS-CANONICAL-STRUCTS): no published libraries.
-- `target-cpu` (M-TARGET-CPU): a desktop app runs on CPUs we don't pick.
-  mimalloc (M-MIMALLOC-APPS), `foldhash` (M-FAST-HASHER): only with a benchmark.
-- Clippy's pedantic group: the tree isn't clean against it; add lints one
-  at a time, each with its fixes.
-- Macros, FFI, `-sys` crates, splitting crates further: nothing here needs them.
+## Reviewing
+Lead with the failing scenario, where it is, and the smallest fix. Keep
+bugs apart from optional improvements, and say what you measured apart
+from what you expect.
