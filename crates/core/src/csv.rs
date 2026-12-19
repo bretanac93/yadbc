@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 
-use crate::{ResultSet, Session};
+use crate::{Dialect, ResultSet, Session};
 
 /// Rows per `insert`: big enough to load fast, small enough for any driver.
 const INSERT_ROWS: usize = 500;
@@ -51,9 +51,17 @@ pub fn read(text: &str) -> Result<Vec<Vec<Option<String>>>, String> {
     Ok(rows)
 }
 
-/// `insert` statements for the CSV `rows` (header first, naming the columns)
-/// into `schema.table`.
-pub fn inserts(session: &Session, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<Vec<String>, String> {
+impl Session {
+    /// Inserts the CSV `rows` (header first, naming the columns) into
+    /// `schema.table` in one transaction, and returns how many were inserted.
+    pub async fn import(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<usize, String> {
+        self.apply(inserts(self.dialect(), schema, table, rows)?).await?;
+        Ok(rows.len() - 1)
+    }
+}
+
+/// `insert` statements for the CSV `rows` (header first) into `schema.table`.
+fn inserts(dialect: Dialect, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<Vec<String>, String> {
     let (header, rows) = rows.split_first().ok_or("The file is empty.")?;
     let names: Vec<String> = header.iter().map(|h| h.as_deref().unwrap_or("").trim().to_string()).collect();
     if let Some(i) = names.iter().position(String::is_empty) {
@@ -64,15 +72,15 @@ pub fn inserts(session: &Session, schema: &str, table: &str, rows: &[Vec<Option<
     }
     let into = format!(
         "insert into {} ({}) values\n",
-        session.dialect().table(schema, table),
-        names.iter().map(|n| session.dialect().ident(n)).collect::<Vec<_>>().join(", ")
+        dialect.table(schema, table),
+        names.iter().map(|n| dialect.ident(n)).collect::<Vec<_>>().join(", ")
     );
     Ok(rows
         .chunks(INSERT_ROWS)
         .map(|chunk| {
             let values: Vec<String> = chunk
                 .iter()
-                .map(|r| format!("({})", r.iter().map(|v| crate::edit::literal(session.dialect(), v)).collect::<Vec<_>>().join(", ")))
+                .map(|r| format!("({})", r.iter().map(|v| crate::edit::literal(dialect, v)).collect::<Vec<_>>().join(", ")))
                 .collect();
             into.clone() + &values.join(",\n")
         })
@@ -149,9 +157,9 @@ mod tests {
                 csv += &format!("\"line {i}, \"\"q\"\"\nnext\",{i},{}.5\n", i * 2);
             }
             csv += ",5000,\n\"\",5001,1\n";
-            let statements = inserts(&session, schema, "yadbc_csv", &read(&csv).unwrap()).unwrap();
-            assert_eq!(statements.len(), 3);
-            RT.block_on(session.apply(statements)).unwrap();
+            let rows = read(&csv).unwrap();
+            assert_eq!(inserts(session.dialect(), schema, "yadbc_csv", &rows).unwrap().len(), 3);
+            assert_eq!(RT.block_on(session.import(schema, "yadbc_csv", &rows)).unwrap(), 1202);
             let rs = RT.block_on(crate::schema::collect(session.query("select * from yadbc_csv order by id".into()))).unwrap();
             let mut out = vec![];
             write(&rs, &mut out).unwrap();
@@ -160,12 +168,11 @@ mod tests {
             assert!(out.contains("7,\"line 7, \"\"q\"\"\nnext\",14.5\r\n"), "{}", &out[..300]);
             assert!(out.ends_with("5000,,\r\n5001,\"\",1\r\n"), "{}", &out[out.len() - 60..]);
             // A bad row (a duplicate key) stops all of it.
-            let bad = inserts(&session, schema, "yadbc_csv", &read("id\n9000\n1").unwrap()).unwrap();
-            assert!(RT.block_on(session.apply(bad)).is_err());
+            assert!(RT.block_on(session.import(schema, "yadbc_csv", &read("id\n9000\n1").unwrap())).is_err());
             assert_eq!(RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_csv".into()))).unwrap().get(0, 0), Some("1202"));
             run("drop table yadbc_csv");
         }
-        assert!(inserts(&Session::Sqlite(crate::Sqlite::new(String::new())), "main", "t", &read("a,b\n1").unwrap()).unwrap_err().contains("Row 2"));
+        assert!(inserts(Dialect::SQLITE, "main", "t", &read("a,b\n1").unwrap()).unwrap_err().contains("Row 2"));
     }
 
     #[test]

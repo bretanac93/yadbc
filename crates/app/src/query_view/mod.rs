@@ -15,7 +15,6 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::Session;
-use yadbc_core::edit::change_sql;
 use yadbc_core::history::{self, Entry};
 use yadbc_core::schema::{Browse, TableKind};
 use std::collections::BTreeMap;
@@ -489,7 +488,7 @@ impl QueryView {
         };
         let sql = match (what, &browse) {
             (Run::Browse, Some(b)) => {
-                let sql = b.sql(&self.session);
+                let sql = b.query(&self.session);
                 // Show what runs, so it can be tweaked and rerun by hand.
                 self.editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
                 self.sql_start = 0;
@@ -642,21 +641,17 @@ impl QueryView {
                 }
                 _ => return, // canceled
             };
-            let statements = cx
+            // Reading and building the inserts can take a while for a big file.
+            let result = cx
                 .background_executor()
                 .spawn({
-                    let (path, session, table) = (path.clone(), session.clone(), table.clone());
+                    let (path, table) = (path.clone(), table.clone());
                     async move {
                         let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-                        let rows = yadbc_core::csv::read(&text)?;
-                        Ok::<_, String>((rows.len().saturating_sub(1), yadbc_core::csv::inserts(&session, &schema, &table, &rows)?))
+                        session.import(&schema, &table, &yadbc_core::csv::read(&text)?).await
                     }
                 })
                 .await;
-            let result = match statements {
-                Ok((rows, statements)) => session.apply(statements).await.map(|()| rows),
-                Err(e) => Err(e),
-            };
             let _ = this.update_in(cx, |this, window, cx| {
                 // Reload first: running clears the notice.
                 if result.is_ok() {
