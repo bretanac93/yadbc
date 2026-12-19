@@ -1,0 +1,40 @@
+name: Tag release
+
+# Merging a version bump is the release: once CI passes on a master commit
+# whose crates/app/Cargo.toml version has no tag yet, this tags that commit
+# v<version> and starts release.yml on the tag. Any other merge finds the tag
+# already there and stops.
+on:
+  workflow_run:
+    workflows: [Rust]
+    types: [completed]
+    branches: [master]
+
+permissions:
+  contents: write # create the tag
+  actions: write # start release.yml
+
+jobs:
+  tag:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - name: Tag a new version and release it
+        run: |
+          tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "$tag is already tagged: nothing to release"
+            exit 0
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$SHA" > /dev/null
+          # A tag made with this token starts no workflows by itself, so start
+          # the release on it explicitly.
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          echo "Tagged $SHA as $tag and started the release"

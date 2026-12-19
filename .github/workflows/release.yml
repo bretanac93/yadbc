@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching crates/app/Cargo.toml) from a master commit
-# that passed CI. This builds every package, publishes the GitHub release, then
+# Runs on a tag like v0.2.0 (matching crates/app/Cargo.toml), which
+# tag-release.yml makes and starts this on once a version bump passes CI on
+# master; pushing such a tag by hand works too. This builds every package, publishes the GitHub release, then
 # updates the Homebrew tap and the Scoop bucket when their secrets are set:
 #   HOMEBREW_TAP_TOKEN: a token that can push to bretanac93/homebrew-tap
 #   SCOOP_BUCKET_TOKEN: a token that can push to bretanac93/scoop-bucket
@@ -9,6 +10,8 @@ name: Release
 on:
   push:
     tags: ['v[0-9]*']
+  # How tag-release.yml starts it, with --ref on the tag.
+  workflow_dispatch:
   pull_request:
     branches: [master]
     paths:

@@ -36,8 +36,11 @@ See [NOTICE](NOTICE) for attribution and exceptions.
 
 ## Releasing
 
-1. Bump `version` in `crates/app/Cargo.toml` (and `Cargo.lock`) in a PR, and merge it.
-2. Tag that master commit and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+Bump `version` in the crates' `Cargo.toml` (and `Cargo.lock`) in a PR, and
+merge it. That's all: once CI passes on master,
+[`tag-release.yml`](.github/workflows/tag-release.yml) tags the commit
+`v<version>` and starts the release. Pushing the tag by hand still works, for
+example to retry.
 
 [`release.yml`](.github/workflows/release.yml) builds the Linux tarballs and
 AppImages, the universal macOS app, the Windows zip and installer (Inno Setup,
