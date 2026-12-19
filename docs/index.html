@@ -7,55 +7,96 @@
 <link rel="icon" href="yadbc.svg">
 <style>
 *{box-sizing:border-box}
-body{margin:auto;padding:0 5vw 3rem;max-width:1120px;background:#f7f8f4;color:#142e26;font:17px/1.55 system-ui,sans-serif}
-nav,footer{display:flex;align-items:center;gap:1.2rem;padding:1.3rem 0;flex-wrap:wrap}
-nav{border-bottom:1px solid #ccd6cf}
-b{display:flex;align-items:center;gap:.45rem;margin-right:auto;font:bold 1.5rem monospace}
-h2,h3{line-height:1.2;letter-spacing:-.03em}
-h2{font-size:1.8rem}
-h3{margin:0;font-size:1.25rem}
-#features{margin-top:4rem;padding-top:1rem;border-block:1px solid #ccd6cf}
-#features section{display:flex;flex-direction:column}
-#features p{margin:.65rem 0 1.25rem}
-#features .shot{margin-top:auto}
+:root{color-scheme:dark;--line:#293043;--blue:#8dcfff}
+body{margin:auto;width:min(1100px,90%);background:#0b0e16;color:#b1bbcf;font:1rem/1.6 system-ui,sans-serif}
+body::before{content:"";position:absolute;inset:0 0 auto;height:min(1000px,100vw);z-index:-1;
+  background:radial-gradient(ellipse at 50% 70%,#25459166,transparent 70%)}
+nav,footer,.actions{display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap}
+nav,footer{padding:1.35rem 0;font-size:.92rem}
+nav{border-bottom:1px solid var(--line)}
+b{display:flex;align-items:center;gap:.45rem;margin-right:auto;font-size:1.4rem;letter-spacing:-.05em;color:white}
+a{color:var(--blue);text-underline-offset:.25em}
+nav a,footer a,.actions a{color:inherit;text-decoration:none}
+a:hover{color:white;text-decoration:underline}
+header{text-align:center;padding:clamp(3rem,6vw,5rem) 0 3rem}
+h1,h2,h3{margin:0;color:#f5f7ff;line-height:1.1;letter-spacing:-.045em}
+h1{font-size:clamp(2.6rem,6.6vw,5.75rem);letter-spacing:-.065em}
+h1 span{white-space:nowrap;color:var(--blue)}
+header p{font-size:clamp(1rem,2vw,1.25rem);margin:1rem auto 1.65rem;text-wrap:balance}
+.actions{justify-content:center;font-weight:600}
+.actions .button,button{background:#96d6ff;color:#081324;border:0;border-radius:8px;padding:.65rem 1.25rem}
+.actions .button:hover,button:hover{background:#bce6ff;text-decoration:none}
+.shot{display:block;cursor:zoom-in}
+.shot img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #ffffff30}
+main>.shot img{box-shadow:0 20px 70px #0005,0 0 65px #3764cc24}
+main>section{padding:clamp(3rem,6vw,5rem) 0;border-bottom:1px solid var(--line)}
+h2{font-size:clamp(2rem,4vw,3rem);margin-bottom:2rem}
+h3{font-size:1.4rem;letter-spacing:-.03em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:3rem 2rem}
+.grid section{display:flex;flex-direction:column;min-width:0}
+.grid p{margin:.75rem 0 1.35rem}
+.grid .shot{margin-top:auto}
 #editor{grid-column:1/-1}
 #editor img{aspect-ratio:1240/296;object-fit:cover;object-position:top}
-@media(max-width:600px){
-  nav{font-size:.875rem;gap:.8rem}
-  nav b{width:100%}
-  #features{margin-top:2rem}
-}
-a{color:#00634c;text-underline-offset:4px}
-h1{font-size:clamp(2.4rem,6vw,4.7rem);line-height:1.04;letter-spacing:-.055em;margin:.25em 0}
-header{margin:clamp(2rem,5vw,4rem) 0 2.3rem}
-header p{max-width:42rem;font-size:1.15rem}
-small{font:bold .9rem monospace;color:#00634c}
-.button{display:inline-block;background:#00634c;color:white;border-radius:6px;padding:.65rem 1.15rem;text-decoration:none}
-.shot{display:block;cursor:zoom-in}
-.shot img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #ccd6cf;box-shadow:0 14px 36px #142e2614}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:2.5rem;margin:2.5rem 0}
-section{min-width:0}
-pre{background:#142e26;color:white;padding:1rem;overflow:auto;border-radius:6px;font-size:.88rem}
-dl{display:grid;grid-template-columns:auto 1fr;gap:.8rem 1rem}
+.command{display:flex;align-items:center;gap:1rem;background:#141a28;border:1px solid #34405a;border-radius:10px;padding:.9rem 1rem;margin:1rem 0}
+.command code{overflow-wrap:anywhere;flex:1;color:#e3efff}
+button{cursor:pointer;font:600 .9rem system-ui;padding:.45rem .9rem}
+#install h3+ p{margin-top:.6rem}
+#install p+h3{margin-top:2rem}
+#install p:last-child,#keys p{margin-bottom:0;font-size:.92rem}
+dl{display:grid;grid-template-columns:auto 1fr;gap:1rem 2rem}
 dd{margin:0}
-kbd{font-size:.9rem}
-footer{border-top:1px solid #ccd6cf}
+kbd,code{font:.94em ui-monospace,monospace;color:#c7e7ff}
+dt kbd{display:inline-block;background:#161c29;border:1px solid var(--line);border-radius:5px;padding:0 .5rem;font-size:.86rem}
+@media(max-width:600px){
+  nav,footer,.actions{gap:1rem;font-size:.88rem}
+  nav a[href="#keys"],nav a[href="#features"]{display:none}
+  .command{flex-direction:column;align-items:start}
+  dl{gap:.8rem;font-size:.9rem}
+  dt kbd{font-size:.76rem}
+}
 </style>
-<nav><b><img src="yadbc.svg" width="32" height="32" alt="">yadbc</b><a href="#features">Features</a><a href="#install">Install</a><a href="#keys">Shortcuts</a><a href="https://github.com/bretanac93/yadbc">GitHub</a></nav>
+<nav><b><img src="yadbc.svg" width="36" height="36" alt="">yadbc</b><a href="#features">Features</a><a href="#keys">Shortcuts</a><a href="https://github.com/bretanac93/yadbc#readme">Docs</a><a href="https://github.com/bretanac93/yadbc">GitHub ↗</a></nav>
 <header>
-<small>PostgreSQL / MySQL / SQLite</small>
-<h1>A native SQL client<br>built in Rust.</h1>
-<p>Write SQL with live schema completion and optional Vim keys. See the first rows as they arrive, inspect query plans and review edits before saving.</p>
-<a class="button" href="#install">Run yadbc</a>
+<h1>A native <span>SQL client</span></h1>
+<p>Built in Rust for PostgreSQL, MySQL and SQLite.</p>
+<div class="actions"><a class="button" href="#install">Install yadbc ↓</a><a href="#features">Explore features</a></div>
 </header>
 <main>
 <a class="shot" href="query.png"><img src="query.png" width="1240" height="752" alt="PostgreSQL query and results in yadbc, ranking bookshop revenue by city in Catppuccin Macchiato"></a>
+<section id="install">
+<h2>Install yadbc</h2>
+<h3>Linux &amp; macOS</h3>
+<p>Install the latest release for your user account. No root required.</p>
+<div class="command"><code>curl -fsSL https://raw.githubusercontent.com/bretanac93/yadbc/master/install.sh | sh</code><button type="button" hidden aria-live="polite">Copy</button></div>
+<script>
+const copy = document.querySelector('.command button')
+if (navigator.clipboard) {
+  copy.hidden = false
+  copy.onclick = async () => {
+    const command = copy.previousElementSibling
+    try {
+      await navigator.clipboard.writeText(command.textContent)
+      copy.textContent = 'Copied'
+    } catch {
+      getSelection().selectAllChildren(command)
+      copy.textContent = 'Copy manually'
+    }
+    setTimeout(() => { copy.textContent = 'Copy' }, 2000)
+  }
+}
+</script>
+<p><a href="https://github.com/bretanac93/yadbc/blob/master/install.sh">Review the script</a>. On macOS, it clears the quarantine flag because the app isn’t notarized.</p>
+<h3>Other downloads</h3>
+<p><a href="https://github.com/bretanac93/yadbc/releases/latest/download/yadbc-windows-x86_64.zip">Windows ZIP (x64)</a> · Linux AppImage for <a href="https://github.com/bretanac93/yadbc/releases/latest/download/yadbc-x86_64.AppImage">x64</a> or <a href="https://github.com/bretanac93/yadbc/releases/latest/download/yadbc-aarch64.AppImage">ARM64</a></p>
+<p><a href="https://github.com/bretanac93/yadbc#install">Homebrew, Chocolatey, Nix and source builds</a> · <a href="https://github.com/bretanac93/yadbc/releases/latest">All downloads and checksums</a></p>
+</section>
 <section id="features">
 <h2>Features</h2>
 <div class="grid">
 <section id="editor">
 <h3>A fast SQL editor with Vim mode</h3>
-<p>Autocomplete understands table aliases. Type <code>c.</code> to see columns and types from <code>customers</code>. The editor underlines errors as you type. In Vim mode, change a word with <kbd>ciw</kbd>, repeat with <kbd>.</kbd> or run a visual selection.</p>
+<p>Autocomplete understands table aliases. Check SQL as you type and stream results as soon as the first rows arrive. In Vim mode, change a word with <kbd>ciw</kbd>, repeat with <kbd>.</kbd> or run a visual selection.</p>
 <a class="shot" href="editor.png"><img loading="lazy" src="editor.png" width="1240" height="752" alt="Vim in Insert mode with suggestions for the customers alias, including the primary key and column types"></a>
 </section>
 <section>
@@ -80,18 +121,6 @@ footer{border-top:1px solid #ccd6cf}
 </section>
 </div>
 </section>
-<div class="grid">
-<section id="install">
-<h2>Get started</h2>
-<p>On Linux with Nix and flakes enabled, run directly from GitHub.</p>
-<pre><code>nix run github:bretanac93/yadbc</code></pre>
-<p>With Rust and the <a href="https://github.com/bretanac93/yadbc/blob/master/.github/workflows/rust.yml">platform build dependencies</a>, build from source.</p>
-<pre><code>git clone https://github.com/bretanac93/yadbc
-cd yadbc
-cargo run --locked --release</code></pre>
-<p>Choose SQLite and open a local file, or connect to a PostgreSQL or MySQL server. For production databases, start with a read-only account.</p>
-<a href="https://github.com/bretanac93/yadbc/releases">Browse releases and checksums</a>
-</section>
 <section id="keys">
 <h2>Editor shortcuts</h2>
 <dl>
@@ -105,7 +134,6 @@ cargo run --locked --release</code></pre>
 </dl>
 <p>On macOS, use Command in place of Ctrl except for Ctrl + Space. Explain can execute the query to measure it. See the <a href="https://github.com/bretanac93/yadbc#readme">usage guide</a> for database-specific behavior.</p>
 </section>
-</div>
 </main>
 <footer><a href="https://github.com/bretanac93/yadbc/discussions">Discussions</a><a href="https://github.com/bretanac93/yadbc/blob/master/CONTRIBUTING.md">Contribute</a><a href="https://github.com/bretanac93/yadbc/blob/master/NOTICE">Attribution</a></footer>
 </html>
