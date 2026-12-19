@@ -1,7 +1,7 @@
 # 2. Making room for engines beyond plain SQL
 
-Proposed, December 2026. Not built: this records the plan for when an
-engine that needs it is actually planned.
+Proposed, December 2026. Only the first step is built: the rest is the
+plan for when an engine that needs it is actually planned.
 
 ## Context
 
@@ -34,12 +34,13 @@ each kind of difference in one place, as data wherever possible:
 
 ### The changes, in the order they'd be needed
 
-1. **Core offers operations, not SQL.** `Browse::sql`, `edit::change_sql`,
-   CSV import's inserts and the generic `COLUMNS`/`OBJECTS` parsing become
-   `Session` operations (`browse`, `apply`, `import`, `schema`) that each
-   driver fulfils its own way; the SQL drivers share today's code as
-   helpers. This also tidies the SQL code, so it's the one step worth doing
-   before any new engine.
+1. **Core offers operations, not SQL.** Done: grid edits go through
+   `Session::save` and CSV import through `Session::import`, and
+   `Session::schema` already picked each driver's catalog queries. An engine
+   without SQL adds its own arm to these. The one piece of text left is
+   `Browse::query`, the query that reads a page of a table: the app shows it
+   in the editor to change and run again, so it stays text, written in the
+   session's language.
 2. **A query language beside the dialect.** `Session::dialect()` becomes
    `Session::language()`, an enum such as `Sql(Dialect)`, `Mongo`,
    `Elastic`, each variant carrying its own data. Its methods are what the
@@ -77,7 +78,7 @@ driver with its own `Dialect` before its query DSL is supported.
 
 - No traits and no per-engine views: views draw whatever the data holds,
   and an engine without a feature shows less.
-- Each step lands with the first engine that needs it, shaped by that
-  engine, except step 1, which can land any time.
+- Each step after the first lands with the first engine that needs it,
+  shaped by that engine.
 - Until then, the add-database skill's "A database without SQL" section
   lists every place a new engine must be handled today.
