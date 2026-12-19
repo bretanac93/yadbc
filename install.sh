@@ -64,6 +64,9 @@ case "$asset" in
     ;;
   *)
     tar -xzf "$tmp/$asset" -C "$tmp"
+    # Remove the old binaries rather than write over them: Linux refuses to
+    # change a running program's file, and yadbc updates itself through this.
+    rm -f "$prefix/bin/yadbc" "$prefix/bin/yadbc-mcp"
     cp -R "$tmp/yadbc/." "$prefix/"
     # Launchers often don't have ~/.local/bin on PATH: point at the binary.
     desktop="$prefix/share/applications/com.cesarbretana.yadbc.desktop"

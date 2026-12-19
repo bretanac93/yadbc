@@ -20,6 +20,7 @@ pub mod session;
 pub mod settings;
 pub mod structure;
 pub mod ssh;
+pub mod update;
 
 mod drivers;
 mod query;

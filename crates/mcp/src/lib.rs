@@ -255,13 +255,7 @@ fn client_label(name: &str) -> String {
 /// Starts the app on its own, so it outlives this server and the client
 /// that started it.
 fn start(app: &std::path::Path) -> std::io::Result<()> {
-    let mut command = std::process::Command::new(app);
-    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0000_0008); // DETACHED_PROCESS
-    command.spawn().map(drop)
+    yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))
 }
 
 fn instructions(guard: Guard) -> &'static str {

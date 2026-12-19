@@ -14,6 +14,7 @@ mod schema_tree;
 mod scripts_panel;
 mod settings_view;
 mod theme;
+mod update_bar;
 mod vim;
 mod workspace;
 
@@ -103,6 +104,10 @@ struct Shell {
     focus: FocusHandle,
     /// Where SQL an agent sent went, when it couldn't go to an open tab.
     notice: Option<SharedString>,
+    /// A newer release, from the check update_bar runs.
+    update: Option<update_bar::Update>,
+    /// The version Later dismissed, not offered again until the app restarts.
+    dismissed_update: Option<String>,
 }
 
 impl Shell {
@@ -236,6 +241,7 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -353,9 +359,12 @@ fn main() {
                     settings: None,
                     focus: cx.focus_handle(),
                     notice: None,
+                    update: None,
+                    dismissed_update: None,
                 };
                 shell.focus.focus(window, cx);
                 Shell::watch_inbox(window, cx);
+                update_bar::watch(window, cx);
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
                     Start::Query { title, open, sql } => {
