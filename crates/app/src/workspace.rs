@@ -148,9 +148,13 @@ impl Workspace {
             _switching: None,
         };
         this.load_databases(window, cx);
-        // The script tabs open last time come back; else one new tab.
+        // The script tabs open last time come back; else the latest script; else one new tab.
         let restored: Vec<Opening> = match (&sql, &this.scripts) {
-            (None, Some((dir, _))) => scripts::open_tabs(dir).into_iter().map(Opening::Script).collect(),
+            (None, Some((dir, _))) => {
+                let open = scripts::open_tabs(dir);
+                let open = if open.is_empty() { scripts::list(dir).unwrap_or_default().into_iter().take(1).map(|s| s.path).collect() } else { open };
+                open.into_iter().map(Opening::Script).collect()
+            }
             _ => vec![],
         };
         if restored.is_empty() {
