@@ -102,15 +102,15 @@ impl QueryView {
         let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return };
         let (browse, pk) = (browse.clone(), pk.clone());
         let grid = self.table.read(cx).delegate();
-        let statements = match grid.changes.to_changes(&grid.rs, &pk) {
-            Ok(changes) => changes.iter().map(|c| change_sql(&self.session, &browse.schema, &browse.table, c)).collect::<Vec<_>>(),
+        let changes = match grid.changes.to_changes(&grid.rs, &pk) {
+            Ok(changes) => changes,
             Err(e) => return self.notice = Some(Err(e)),
         };
         let count = grid.changes.count();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = session.apply(statements).await;
+            let result = session.save(&browse.schema, &browse.table, &changes).await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());

@@ -1,4 +1,4 @@
-//! Changes to table rows, turned into SQL and applied in one transaction.
+//! Changes to table rows, applied in one transaction.
 
 use crate::Session;
 use crate::Dialect;
@@ -28,8 +28,16 @@ fn condition(dialect: Dialect, key: &[(String, Value)]) -> String {
     key.iter().map(|(c, v)| format!("{} = {}", dialect.ident(c), literal(dialect, v))).collect::<Vec<_>>().join(" and ")
 }
 
-pub fn change_sql(session: &Session, schema: &str, table: &str, change: &Change) -> String {
-    let d = session.dialect();
+impl Session {
+    /// Applies `changes` to `schema.table` in one transaction: all of them, or
+    /// none if one fails.
+    pub async fn save(&self, schema: &str, table: &str, changes: &[Change]) -> Result<(), String> {
+        let d = self.dialect();
+        self.apply(changes.iter().map(|c| statement(d, schema, table, c)).collect()).await
+    }
+}
+
+fn statement(d: Dialect, schema: &str, table: &str, change: &Change) -> String {
     let t = d.table(schema, table);
     match change {
         Change::Update { key, set } => {
@@ -64,12 +72,11 @@ mod tests {
     /// Edits a two-column table with a text key through `session`; `setup` creates it as `t`.
     fn roundtrip(session: &Session, schema: &str, setup: &str) {
         RT.block_on(session.apply(vec![setup.into()])).unwrap();
-        let sql = |c: Change| change_sql(session, schema, "t", &c);
-        RT.block_on(session.apply(vec![
-            sql(Change::Update { key: kv(&[("id", Some("a"))]), set: kv(&[("v", Some("it's 5"))]) }),
-            sql(Change::Update { key: kv(&[("id", Some("b"))]), set: kv(&[("n", Some("42")), ("v", None)]) }),
-            sql(Change::Delete { key: kv(&[("id", Some("c"))]) }),
-            sql(Change::Insert { values: kv(&[("id", Some("d"))]) }),
+        RT.block_on(session.save(schema, "t", &[
+            Change::Update { key: kv(&[("id", Some("a"))]), set: kv(&[("v", Some("it's 5"))]) },
+            Change::Update { key: kv(&[("id", Some("b"))]), set: kv(&[("n", Some("42")), ("v", None)]) },
+            Change::Delete { key: kv(&[("id", Some("c"))]) },
+            Change::Insert { values: kv(&[("id", Some("d"))]) },
         ]))
         .unwrap();
         let s = |v: &str| Some(v.to_string());
@@ -79,9 +86,9 @@ mod tests {
             [vec![s("a"), s("1"), s("it's 5")], vec![s("b"), s("42"), None], vec![s("d"), s("7"), s("dflt")]]
         );
         // One failing statement undoes the others.
-        let err = RT.block_on(session.apply(vec![
-            sql(Change::Delete { key: kv(&[("id", Some("a"))]) }),
-            sql(Change::Insert { values: kv(&[("id", Some("b"))]) }), // duplicate key
+        let err = RT.block_on(session.save(schema, "t", &[
+            Change::Delete { key: kv(&[("id", Some("a"))]) },
+            Change::Insert { values: kv(&[("id", Some("b"))]) }, // duplicate key
         ]));
         assert!(err.is_err());
         assert_eq!(rows(session, &format!("select id from {t}")).len(), 3);

@@ -184,7 +184,9 @@ impl Browse {
         Self { schema: schema.into(), table: table.into(), ..Default::default() }
     }
 
-    pub fn sql(&self, session: &Session) -> String {
+    /// The query that reads this page, in the session's language: shown in the
+    /// editor, so it can be changed and run again by hand.
+    pub fn query(&self, session: &Session) -> String {
         let dialect = session.dialect();
         let mut sql = format!("select * from {}", dialect.table(&self.schema, &self.table));
         let filter = self.filter.trim().trim_end_matches(';');
@@ -247,10 +249,10 @@ mod tests {
         assert_eq!(names(&tables[2].foreign_keys), [("(x) → users(id)".into(), String::new())]);
         // The generated SELECT works on the oddly named table.
         let mut b = Browse::new("main", "we\"ird");
-        RT.block_on(collect(session.query(b.sql(&session)))).unwrap();
+        RT.block_on(collect(session.query(b.query(&session)))).unwrap();
         b = Browse { filter: "id > 0 -- comment".into(), order: Some(("id".into(), true)), page: 2, ..Browse::new("main", "users") };
-        assert_eq!(b.sql(&session), "select * from \"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
-        RT.block_on(collect(session.query(b.sql(&session)))).unwrap();
+        assert_eq!(b.query(&session), "select * from \"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
+        RT.block_on(collect(session.query(b.query(&session)))).unwrap();
     }
 
     /// YADBC_TEST_MYSQL: databases are listed as schemas, the connected one first.
