@@ -4,20 +4,36 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>yadbc · Native SQL client</title>
 <meta name="description" content="Query PostgreSQL, MySQL and SQLite with yadbc, a native desktop SQL client built in Rust.">
+<link rel="icon" href="yadbc.svg">
 <style>
 *{box-sizing:border-box}
 body{margin:auto;padding:0 5vw 3rem;max-width:1120px;background:#f7f8f4;color:#142e26;font:17px/1.55 system-ui,sans-serif}
 nav,footer{display:flex;align-items:center;gap:1.2rem;padding:1.3rem 0;flex-wrap:wrap}
 nav{border-bottom:1px solid #ccd6cf}
-b{margin-right:auto;font:bold 1.5rem monospace}
+b{display:flex;align-items:center;gap:.45rem;margin-right:auto;font:bold 1.5rem monospace}
+h2,h3{line-height:1.2;letter-spacing:-.03em}
+h2{font-size:1.8rem}
+h3{margin:0;font-size:1.25rem}
+#features{margin-top:4rem;padding-top:1rem;border-block:1px solid #ccd6cf}
+#features section{display:flex;flex-direction:column}
+#features p{margin:.65rem 0 1.25rem}
+#features .shot{margin-top:auto}
+#editor{grid-column:1/-1}
+#editor img{aspect-ratio:1240/296;object-fit:cover;object-position:top}
+@media(max-width:600px){
+  nav{font-size:.875rem;gap:.8rem}
+  nav b{width:100%}
+  #features{margin-top:2rem}
+}
 a{color:#00634c;text-underline-offset:4px}
 h1{font-size:clamp(2.4rem,6vw,4.7rem);line-height:1.04;letter-spacing:-.055em;margin:.25em 0}
-header{margin:4rem 0 2.3rem}
+header{margin:clamp(2rem,5vw,4rem) 0 2.3rem}
 header p{max-width:42rem;font-size:1.15rem}
 small{font:bold .9rem monospace;color:#00634c}
 .button{display:inline-block;background:#00634c;color:white;border-radius:6px;padding:.65rem 1.15rem;text-decoration:none}
-img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #ccd6cf;box-shadow:0 14px 36px #142e2614}
-article{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:2.5rem;margin:2.5rem 0}
+.shot{display:block;cursor:zoom-in}
+.shot img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #ccd6cf;box-shadow:0 14px 36px #142e2614}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:2.5rem;margin:2.5rem 0}
 section{min-width:0}
 pre{background:#142e26;color:white;padding:1rem;overflow:auto;border-radius:6px;font-size:.88rem}
 dl{display:grid;grid-template-columns:auto 1fr;gap:.8rem 1rem}
@@ -25,15 +41,46 @@ dd{margin:0}
 kbd{font-size:.9rem}
 footer{border-top:1px solid #ccd6cf}
 </style>
-<nav><b>yadbc</b><a href="#install">Install</a><a href="#keys">Shortcuts</a><a href="https://github.com/bretanac93/yadbc">GitHub</a></nav>
+<nav><b><img src="yadbc.svg" width="32" height="32" alt="">yadbc</b><a href="#features">Features</a><a href="#install">Install</a><a href="#keys">Shortcuts</a><a href="https://github.com/bretanac93/yadbc">GitHub</a></nav>
 <header>
 <small>PostgreSQL / MySQL / SQLite</small>
 <h1>A native SQL client<br>built in Rust.</h1>
-<p>Explore tables, run queries and inspect execution plans. Work with large results in batches and review edits before saving them.</p>
+<p>Write SQL with live schema completion and optional Vim keys. See the first rows as they arrive, inspect query plans and review edits before saving.</p>
 <a class="button" href="#install">Run yadbc</a>
 </header>
-<a href="query.png"><img src="query.png" width="1280" height="760" alt="yadbc running a SQLite query that groups sample orders by region and sorts by revenue"></a>
-<article>
+<main>
+<a class="shot" href="query.png"><img src="query.png" width="1240" height="752" alt="PostgreSQL query and results in yadbc, ranking bookshop revenue by city in Catppuccin Macchiato"></a>
+<section id="features">
+<h2>Features</h2>
+<div class="grid">
+<section id="editor">
+<h3>A fast SQL editor with Vim mode</h3>
+<p>Autocomplete understands table aliases. Type <code>c.</code> to see columns and types from <code>customers</code>. The editor underlines errors as you type. In Vim mode, change a word with <kbd>ciw</kbd>, repeat with <kbd>.</kbd> or run a visual selection.</p>
+<a class="shot" href="editor.png"><img loading="lazy" src="editor.png" width="1240" height="752" alt="Vim in Insert mode with suggestions for the customers alias, including the primary key and column types"></a>
+</section>
+<section>
+<h3>EXPLAIN ANALYZE</h3>
+<p>Timing bars show where the query spends its time. Compare estimated and actual row counts at each step of the plan.</p>
+<a class="shot" href="explain.png"><img loading="lazy" src="explain.png" width="1240" height="752" alt="PostgreSQL execution tree with timing bars for the sort, hash join and sequential scans"></a>
+</section>
+<section>
+<h3>JSON and JSONB preview</h3>
+<p>Select a cell and press <kbd>Shift + Enter</kbd> to open its full value beside the grid. Move between rows to compare nested objects and arrays with indentation and syntax highlighting.</p>
+<a class="shot" href="jsonb.png"><img loading="lazy" src="jsonb.png" width="1240" height="752" alt="An order’s JSONB delivery details expanded beside the results, showing books and a shipping address"></a>
+</section>
+<section>
+<h3>AI agents over MCP</h3>
+<p>Connect Codex, Claude Code or Cursor to saved databases. Choose scratchpad only, read only or read and write. Review SQL in the editor and follow tool calls in the live activity log.</p>
+<a class="shot" href="mcp.png"><img loading="lazy" src="mcp.png" width="1240" height="752" alt="AI agent settings showing read-only access, client setup and example tool calls"></a>
+</section>
+<section>
+<h3>Light, dark and custom themes</h3>
+<p>Follow your desktop or switch palettes from the sidebar. Choose a built-in theme or edit your own JSON palette and see changes live.</p>
+<a class="shot" href="themes.png"><img loading="lazy" src="themes.png" width="1240" height="752" alt="The same bookshop query in Gruvbox Light with the theme picker open"></a>
+</section>
+</div>
+</section>
+<div class="grid">
 <section id="install">
 <h2>Get started</h2>
 <p>On Linux with Nix and flakes enabled, run directly from GitHub.</p>
@@ -53,10 +100,12 @@ cargo run --locked --release</code></pre>
 <dt><kbd>Ctrl + Space</kbd></dt><dd>Show completions</dd>
 <dt><kbd>Ctrl + Shift + F</kbd></dt><dd>Format SQL</dd>
 <dt><kbd>Ctrl + Shift + E</kbd></dt><dd>Explain the query</dd>
+<dt><kbd>Shift + Enter</kbd></dt><dd>Preview the selected grid cell</dd>
 <dt><kbd>Esc</kbd></dt><dd>Cancel execution</dd>
 </dl>
-<p>On macOS, use Command for the Shift shortcuts. Explain can execute the query to measure it. See the <a href="https://github.com/bretanac93/yadbc#readme">usage guide</a> for database-specific behavior.</p>
+<p>On macOS, use Command in place of Ctrl except for Ctrl + Space. Explain can execute the query to measure it. See the <a href="https://github.com/bretanac93/yadbc#readme">usage guide</a> for database-specific behavior.</p>
 </section>
-</article>
+</div>
+</main>
 <footer><a href="https://github.com/bretanac93/yadbc/discussions">Discussions</a><a href="https://github.com/bretanac93/yadbc/blob/master/CONTRIBUTING.md">Contribute</a><a href="https://github.com/bretanac93/yadbc/blob/master/NOTICE">Attribution</a></footer>
 </html>
