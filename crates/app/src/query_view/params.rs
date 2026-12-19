@@ -28,7 +28,7 @@ impl ParamStore {
         if let Some(path) = &self.path
             && let Err(e) = yadbc_core::params::save(path, &self.values)
         {
-            eprintln!("couldn't save parameter values: {e}");
+            crate::report(format!("couldn't save parameter values: {e}"));
         }
     }
 }

@@ -41,7 +41,7 @@ fn load_bundled(cx: &mut App) {
     let registry = ThemeRegistry::global_mut(cx);
     for json in BUNDLED {
         if let Err(e) = registry.load_themes_from_str(json) {
-            eprintln!("a bundled theme didn't load: {e}");
+            crate::report(format!("a bundled theme didn't load: {e}"));
         }
     }
 }
@@ -72,12 +72,13 @@ pub fn init(cx: &mut App) {
         apply(cx);
     };
     if let Err(e) = ThemeRegistry::watch_dir(dir, cx, reloaded) {
-        eprintln!("couldn't watch the themes folder: {e}");
+        crate::report(format!("couldn't watch the themes folder: {e}"));
     }
     apply(cx);
 }
 
-fn chosen(cx: &App) -> Option<String> {
+/// The chosen theme's name; `None` follows the system.
+pub fn chosen(cx: &App) -> Option<String> {
     cx.try_global::<Choice>().and_then(|c| c.0.clone())
 }
 
@@ -105,12 +106,13 @@ fn apply(cx: &mut App) {
     }
 }
 
-fn choose(name: Option<String>, cx: &mut App) {
+/// Applies and saves a theme; `None` follows the system.
+pub fn choose(name: Option<String>, cx: &mut App) {
     cx.set_global(Choice(name.clone()));
     apply(cx);
     let path = settings::default_path();
     if let Err(e) = settings::save(&path, &Settings { theme: name, ..settings::load(&path) }) {
-        eprintln!("couldn't save the theme choice: {e}");
+        crate::report(format!("couldn't save the theme choice: {e}"));
     }
 }
 

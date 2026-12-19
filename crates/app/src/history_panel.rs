@@ -23,7 +23,7 @@ impl Recorder {
     pub fn record(&self, entry: &Entry) {
         // ponytail: a synchronous write on the UI thread; WAL keeps it well under a millisecond.
         if let Err(e) = self.history.record(&self.connection, entry) {
-            eprintln!("couldn't record the query: {e}");
+            crate::report(format!("couldn't record the query: {e}"));
         }
     }
 }

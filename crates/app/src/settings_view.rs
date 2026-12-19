@@ -1,0 +1,222 @@
+//! Settings: preferences, and the logs to read back.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::setting::{SettingField, SettingGroup, SettingItem, SettingPage, Settings};
+use gpui_kit::component::theme::ThemeRegistry;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::*;
+use gpui_kit::*;
+use yadbc_core::history::{self, Entry, History};
+use yadbc_core::{connections, log};
+
+use crate::history_panel::ago;
+
+/// Entries shown in each log; the history's search box reaches older ones.
+const SHOWN: usize = 200;
+
+/// Back to whatever was showing.
+pub struct Close;
+
+pub struct SettingsView {
+    focus: FocusHandle,
+    /// `None` if the history file couldn't be opened.
+    history: Option<Arc<History>>,
+    search: Entity<InputState>,
+    /// Every connection's runs, newest first: (connection id, entry).
+    entries: Result<Vec<(String, Entry)>, String>,
+    /// Saved connections' names by id; a deleted connection shows its id.
+    names: HashMap<String, String>,
+    app_log: Vec<(u64, String)>,
+    _subscription: Subscription,
+}
+
+impl EventEmitter<Close> for SettingsView {}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsView {
+    pub fn new(history: Option<Arc<History>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search the SQL"));
+        let _subscription = cx.subscribe(&search, |this, _, ev, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.reload(cx);
+            }
+        });
+        let names = connections::load(&connections::default_path())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id, c.name))
+            .collect();
+        let mut this = Self { focus: cx.focus_handle(), history, search, entries: Ok(vec![]), names, app_log: vec![], _subscription };
+        this.reload(cx);
+        this
+    }
+
+    /// Reads the logs again.
+    pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let filter = self.search.read(cx).value().to_string();
+        self.entries = match &self.history {
+            Some(h) => h.search_all(filter.trim(), SHOWN).map_err(|e| e.to_string()),
+            None => Err("The history file couldn't be opened.".into()),
+        };
+        self.app_log = log::tail(&log::path("app"), SHOWN);
+        cx.notify();
+    }
+
+    /// `themes`: the names to choose from, besides following the system.
+    fn general(themes: Vec<SharedString>) -> SettingPage {
+        let theme = SettingField::scrollable_dropdown(
+            std::iter::once(("".into(), "System light or dark".into()))
+                .chain(themes.into_iter().map(|n| (n.clone(), n)))
+                .collect(),
+            |cx| crate::theme::chosen(cx).unwrap_or_default().into(),
+            |name, cx| crate::theme::choose((!name.is_empty()).then(|| name.to_string()), cx),
+        );
+        let vim = SettingField::switch(crate::vim::enabled, crate::vim::set);
+        SettingPage::new("General")
+            .group(SettingGroup::new().title("Appearance").item(SettingItem::new("Theme", theme).description("System follows the desktop's light or dark mode.")))
+            .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, insert and visual modes in the SQL editor.")))
+    }
+
+    fn history_page(view: Entity<Self>) -> SettingPage {
+        SettingPage::new("Query history")
+            .description("Statements run from the editor, on every connection. Click one to copy it.")
+            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| view.read(cx).render_history(cx))))
+    }
+
+    fn app_log_page(view: Entity<Self>) -> SettingPage {
+        SettingPage::new("App log")
+            .description("Errors the app hit, such as a setting it couldn't save.")
+            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| view.read(cx).render_app_log(cx))))
+    }
+
+    fn render_history(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let (muted, danger, hover) = (theme.muted_foreground, theme.danger, theme.list_hover);
+        let mono = theme.mono_font_family.clone();
+        let now = history::now();
+        let list = match &self.entries {
+            Err(e) => div().text_color(danger).child(format!("Couldn't read the history: {e}")).into_any_element(),
+            Ok(entries) if entries.is_empty() => div().text_color(muted).child("Nothing yet.").into_any_element(),
+            Ok(entries) => v_flex()
+                .children(entries.iter().enumerate().map(|(i, (conn, e))| {
+                    let first: String = e.sql.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect();
+                    let outcome = match (&e.error, e.rows) {
+                        (Some(err), _) => err.lines().next().unwrap_or("").to_string(),
+                        (None, Some(rows)) => format!("{rows} {}", if rows == 1 { "row" } else { "rows" }),
+                        (None, None) => "Canceled".into(),
+                    };
+                    let name = self.names.get(conn).map_or(conn.as_str(), String::as_str);
+                    let meta = format!("{name} · {} · {} ms · {outcome}", ago(now.saturating_sub(e.ran_at)), e.elapsed.as_millis());
+                    let sql = e.sql.clone();
+                    v_flex()
+                        .id(("settings-history", i))
+                        .px_2()
+                        .py_1p5()
+                        .gap_0p5()
+                        .rounded(cx.theme().radius)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .tooltip({
+                            let sql = SharedString::from(sql.chars().take(2000).collect::<String>());
+                            move |window, cx| Tooltip::new(sql.clone()).build(window, cx)
+                        })
+                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(sql.clone())))
+                        .child(div().font_family(mono.clone()).text_sm().truncate().child(first))
+                        .child(div().text_xs().truncate().text_color(if e.error.is_some() { danger } else { muted }).child(meta))
+                }))
+                .into_any_element(),
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(Input::new(&self.search).small().cleanable(true).aria_label("Search history"))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_app_log(&self, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let now = history::now();
+        let path = log::path("app");
+        let folder = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(muted).child(path.display().to_string()))
+                    .child(Button::new("show-log").small().ghost().label("Show in folder").on_click(move |_, _, cx| cx.reveal_path(&folder))),
+            )
+            .child(if self.app_log.is_empty() {
+                div().text_color(muted).child("Nothing logged.").into_any_element()
+            } else {
+                v_flex()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_xs()
+                    .children(self.app_log.iter().map(|(time, text)| {
+                        h_flex()
+                            .gap_3()
+                            .py_0p5()
+                            .items_start()
+                            .child(div().flex_shrink_0().w(px(80.)).text_color(muted).child(ago(now.saturating_sub(*time))))
+                            .child(div().flex_1().min_w_0().child(text.clone()))
+                    }))
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let themes = ThemeRegistry::global(cx).sorted_themes().iter().map(|t| t.name.clone()).collect();
+        let view = cx.entity();
+        let settings = Settings::new("settings")
+            .searchable(false)
+            .sidebar_width(px(200.))
+            .page(Self::general(themes))
+            .page(Self::history_page(view.clone()))
+            .page(Self::app_log_page(view));
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .key_context("SettingsView")
+            .capture_key_down(cx.listener(|_, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.emit(Close);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .px_2()
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new("close-settings")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ArrowLeft)
+                            .accessibility_label("Close settings")
+                            .tooltip("Back (Esc)")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(Close))),
+                    )
+                    .child(div().font_weight(FontWeight::MEDIUM).child("Settings")),
+            )
+            .child(div().flex_1().min_h_0().child(settings))
+    }
+}
