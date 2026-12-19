@@ -64,4 +64,5 @@ a network round trip.
 - Revisit this if either changes: drivers should come from plugins, or we
   end up with many databases that behave almost the same. A trait inside
   one driver, for interchangeable backends behind it, needs no new
-  decision.
+  decision. Engines beyond plain SQL are planned in
+  [ADR 2](0002-engines-beyond-sql.md).

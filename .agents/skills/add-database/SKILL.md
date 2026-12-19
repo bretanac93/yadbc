@@ -172,6 +172,9 @@ go through each place:
 Ship it in stages: read-only first (connect, browse, query, preview), then
 edits, explain and import.
 
+The refactors that would make room for such engines, and where each kind of
+difference belongs, are planned in `docs/adr/0002-engines-beyond-sql.md`.
+
 ## Pitfalls MySQL taught us
 
 - **Drain every result.** `mysql_async` returned a later statement's error on
