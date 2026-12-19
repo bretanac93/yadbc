@@ -2,9 +2,9 @@ name: Release
 
 # Push a tag like v0.2.0 (matching crates/app/Cargo.toml) from a master commit
 # that passed CI. This builds every package, publishes the GitHub release, then
-# updates the Homebrew tap and Chocolatey when their secrets are set:
+# updates the Homebrew tap and the Scoop bucket when their secrets are set:
 #   HOMEBREW_TAP_TOKEN: a token that can push to bretanac93/homebrew-tap
-#   CHOCO_API_KEY: a chocolatey.org API key
+#   SCOOP_BUCKET_TOKEN: a token that can push to bretanac93/scoop-bucket
 # PRs that change packaging build the packages too, without publishing.
 on:
   push:
@@ -117,23 +117,25 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo build --release --locked --workspace
-      - name: Zip and Chocolatey package
+      - name: Zip (for Scoop)
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
           mkdir yadbc
           cp target/release/yadbc.exe target/release/yadbc-mcp.exe LICENSE NOTICE crates/app/assets/icons/LICENSE-LUCIDE yadbc/
           7z a yadbc-windows-x86_64.zip ./yadbc/*
-          tools=packaging/chocolatey/tools
-          cp target/release/yadbc.exe target/release/yadbc-mcp.exe $tools/
-          cp LICENSE $tools/LICENSE.txt
-          sed -i "s/VERSION/$version/g" packaging/chocolatey/yadbc.nuspec
-          choco pack packaging/chocolatey/yadbc.nuspec --outdir .
+      - name: Installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path crates/app/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          & $iscc.FullName "/DVersion=$version" packaging/windows/yadbc.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: windows
           path: |
             yadbc-windows-x86_64.zip
-            yadbc.*.nupkg
+            yadbc-windows-x86_64-setup.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -183,17 +185,31 @@ jobs:
           git commit -m "yadbc $version"
           git push
 
-  chocolatey:
+  scoop:
     needs: release
-    runs-on: windows-2025
+    runs-on: ubuntu-latest
     env:
-      CHOCO_API_KEY: ${{ secrets.CHOCO_API_KEY }}
+      TOKEN: ${{ secrets.SCOOP_BUCKET_TOKEN }}
     steps:
+      - uses: actions/checkout@v7
+        if: env.TOKEN != ''
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
-        if: env.CHOCO_API_KEY != ''
+        if: env.TOKEN != ''
         with:
           name: windows
-      - name: Push to chocolatey.org
-        if: env.CHOCO_API_KEY != ''
-        shell: bash
-        run: choco push yadbc.*.nupkg --source https://push.chocolatey.org/ --api-key "$CHOCO_API_KEY"
+      - name: Update the manifest in bretanac93/scoop-bucket
+        if: env.TOKEN != ''
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/app/Cargo.toml)
+          sha=$(sha256sum yadbc-windows-x86_64.zip | cut -d' ' -f1)
+          git clone "https://x-access-token:$TOKEN@github.com/bretanac93/scoop-bucket" bucket
+          mkdir -p bucket/bucket
+          sed "s/VERSION/$version/g; s/SHA256/$sha/" packaging/scoop/yadbc.json > bucket/bucket/yadbc.json
+          cd bucket
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bucket/yadbc.json
+          git commit -m "yadbc $version"
+          git push

@@ -35,7 +35,9 @@ Website: [cesarbretana.com/yadbc](http://cesarbretana.com/yadbc/)
 curl -fsSL https://raw.githubusercontent.com/bretanac93/yadbc/master/install.sh | sh
 ```
 
-On Linux that puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a desktop entry; on macOS, `yadbc.app` in `~/Applications`. On **NixOS** it installs the [flake](#with-nix) with `nix profile` instead, since prebuilt Linux binaries can't start there.
+**Windows**: `yadbc-windows-x86_64-setup.exe` from [releases](https://github.com/bretanac93/yadbc/releases/latest), a setup wizard that installs for your user (no admin), with a Start menu entry and an uninstaller.
+
+On Linux the script puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a desktop entry; on macOS, `yadbc.app` in `~/Applications`. On **NixOS** it installs the [flake](#with-nix) with `nix profile` instead, since prebuilt Linux binaries can't start there.
 
 **Other ways:**
 
@@ -43,10 +45,11 @@ On Linux that puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a desktop ent
 |---|---|
 | Linux, any distro | `yadbc-<arch>.AppImage` from [releases](https://github.com/bretanac93/yadbc/releases): `chmod +x` and run (on NixOS: `appimage-run`, or Nix below) |
 | macOS (Homebrew) | `brew install --cask bretanac93/tap/yadbc` |
+| Windows (Scoop) | `scoop bucket add bretanac93 https://github.com/bretanac93/scoop-bucket` then `scoop install yadbc` |
 | Nix, NixOS included | `nix profile install github:bretanac93/yadbc` ([more](#with-nix)) |
 | Anything else | the archives on [releases](https://github.com/bretanac93/yadbc/releases), checked by `SHA256SUMS` |
 
-The macOS app isn't notarized yet: the install script and the cask clear its quarantine flag so it opens. From a downloaded zip, run `xattr -dr com.apple.quarantine yadbc.app` once.
+The macOS app isn't notarized yet: the install script and the cask clear its quarantine flag so it opens. From a downloaded zip, run `xattr -dr com.apple.quarantine yadbc.app` once. The Windows installer isn't signed yet either: SmartScreen warns "Windows protected your PC"; choose **More info → Run anyway**.
 
 **From source**, with stable Rust. On Linux you also need the Wayland/X11, fontconfig and Vulkan development packages (the list is in [`.github/workflows/rust.yml`](.github/workflows/rust.yml)).
 
