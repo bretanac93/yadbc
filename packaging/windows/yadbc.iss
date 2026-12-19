@@ -50,3 +50,11 @@ Name: "{autodesktop}\yadbc"; Filename: "{app}\yadbc.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\yadbc.exe"; Description: "{cm:LaunchProgram,yadbc}"; Flags: nowait postinstall skipifsilent
+; The app updates itself by running this silently with /RELAUNCH=1: start the new version.
+Filename: "{app}\yadbc.exe"; Flags: nowait skipifnotsilent; Check: Relaunch
+
+[Code]
+function Relaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;

@@ -51,6 +51,8 @@ On Linux the script puts `yadbc` and `yadbc-mcp` in `~/.local/bin`, with a deskt
 
 The macOS app isn't notarized yet: the install script and the cask clear its quarantine flag so it opens. From a downloaded zip, run `xattr -dr com.apple.quarantine yadbc.app` once. The Windows installer isn't signed yet either: SmartScreen warns "Windows protected your PC"; choose **More info → Run anyway**.
 
+**Updates**: yadbc asks GitHub for the latest release at start and once a day, and offers it in a bar at the top. Copies installed with the install script or the Windows installer update themselves (**Update and restart**); Homebrew, Scoop and Nix copies show the command that updates them. Turn the check off in Settings → General → Updates.
+
 **From source**, with stable Rust. On Linux you also need the Wayland/X11, fontconfig and Vulkan development packages (the list is in [`.github/workflows/rust.yml`](.github/workflows/rust.yml)).
 
 ```sh

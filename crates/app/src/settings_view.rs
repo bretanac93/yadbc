@@ -115,8 +115,14 @@ impl SettingsView {
             e
         });
         let sample_table = cx.new(|cx| TableState::new(SampleTable, window, cx));
-        let agents = settings::load(&settings::default_path()).agents;
-        let saved = Prefs { theme: crate::theme::chosen(cx), vim: crate::vim::enabled(cx), fonts: crate::fonts::current(cx).clone(), agents };
+        let file = settings::load(&settings::default_path());
+        let saved = Prefs {
+            theme: crate::theme::chosen(cx),
+            vim: crate::vim::enabled(cx),
+            fonts: crate::fonts::current(cx).clone(),
+            agents: file.agents,
+            check_updates: file.check_updates,
+        };
         let mut this = Self {
             focus: cx.focus_handle(),
             history,
@@ -298,6 +304,19 @@ impl SettingsView {
                 })
             },
         );
+        let updates = SettingField::switch(
+            {
+                let view = view.clone();
+                move |cx| view.read(cx).draft.check_updates
+            },
+            {
+                let view = view.clone();
+                move |on, cx| view.update(cx, |v, cx| {
+                    v.draft.check_updates = on;
+                    cx.notify();
+                })
+            },
+        );
         let preview = {
             let view = view.clone();
             SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))
@@ -310,6 +329,12 @@ impl SettingsView {
                     .item(preview),
             )
             .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, insert and visual modes in the SQL editor.")))
+            .group(
+                SettingGroup::new().title("Updates").item(
+                    SettingItem::new("Check for updates", updates)
+                        .description("Asks GitHub for the latest release at start and once a day, and offers it."),
+                ),
+            )
     }
 
     /// A sample editor and table, drawn in the theme being picked.
