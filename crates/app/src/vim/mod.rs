@@ -16,7 +16,7 @@ mod text;
 
 use std::ops::Range;
 
-pub use app::{Enabled, enabled, init, toggle};
+pub use app::{Enabled, enabled, init, set, toggle};
 pub use editor::VimCursor;
 use text::*;
 

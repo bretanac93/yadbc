@@ -11,11 +11,13 @@ mod history_panel;
 mod query_view;
 mod schema_tree;
 mod scripts_panel;
+mod settings_view;
 mod theme;
 mod vim;
 mod workspace;
 
 use connections_view::{Connected, ConnectionsView};
+use settings_view::SettingsView;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -42,6 +44,7 @@ impl AssetSource for Assets {
             "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
             "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
             "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
+            "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             _ => None,
         };
         match ours {
@@ -53,6 +56,29 @@ impl AssetSource for Assets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         gpui_kit::assets::Assets.list(path)
     }
+}
+
+actions!(yadbc, [OpenSettings]);
+
+/// An error the user should be able to find later: printed, and kept in the
+/// app log that Settings shows.
+pub fn report(message: impl AsRef<str>) {
+    let message = message.as_ref();
+    eprintln!("{message}");
+    let _ = yadbc_core::log::append(&yadbc_core::log::path("app"), yadbc_core::history::now(), message);
+}
+
+/// A button that opens Settings, for the screens' headers.
+pub fn settings_button(id: &'static str) -> impl IntoElement {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::{Icon, Sizable as _};
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Icon::empty().path("icons/settings.svg"))
+        .accessibility_label("Settings")
+        .tooltip(if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" })
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
 }
 
 enum Screen {
@@ -69,9 +95,31 @@ struct Shell {
     history: Option<Arc<History>>,
     _subscription: Option<Subscription>,
     _reopen: Option<Subscription>,
+    /// Shown over the screen, which keeps running beneath.
+    settings: Option<(Entity<SettingsView>, Subscription)>,
+    /// Holds focus when nothing in a screen does, so app-wide keys like Ctrl+, still arrive.
+    focus: FocusHandle,
 }
 
 impl Shell {
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.settings {
+            view.update(cx, |v, cx| v.reload(cx));
+            return;
+        }
+        let view = cx.new(|cx| SettingsView::new(self.history.clone(), window, cx));
+        // Focus goes back where it was, so the screen's keys keep working.
+        let before = window.focused(cx);
+        let close = cx.subscribe_in(&view, window, move |this, _, _: &settings_view::Close, window, cx| {
+            this.settings = None;
+            before.as_ref().unwrap_or(&this.focus).focus(window, cx);
+            cx.notify();
+        });
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        self.settings = Some((view, close));
+        cx.notify();
+    }
+
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| ConnectionsView::new(window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
@@ -109,12 +157,19 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match &self.screen {
-            Screen::Connections(view) => view.clone().into_any_element(),
-            Screen::Query(view) => view.clone().into_any_element(),
-            Screen::Message(text) => div().p_6().child(text.clone()).into_any_element(),
+        let body = match (&self.settings, &self.screen) {
+            (Some((view, _)), _) => view.clone().into_any_element(),
+            (None, Screen::Connections(view)) => view.clone().into_any_element(),
+            (None, Screen::Query(view)) => view.clone().into_any_element(),
+            (None, Screen::Message(text)) => div().p_6().child(text.clone()).into_any_element(),
         };
-        div().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(body)
+        div()
+            .size_full()
+            .track_focus(&self.focus)
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .child(body)
     }
 }
 
@@ -156,6 +211,13 @@ fn parse_args(cx: &App) -> Start {
 fn main() {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        // A crash leaves its reason in the app log, besides stderr.
+        let default_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = yadbc_core::log::append(&yadbc_core::log::path("app"), yadbc_core::history::now(), &format!("crashed: {info}"));
+            default_hook(info);
+        }));
+        cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," }, OpenSettings, None)]);
         theme::init(cx);
         vim::init(cx);
         // Ctrl+Enter runs the statement under the cursor; this runs everything.
@@ -200,7 +262,7 @@ fn main() {
             window.set_window_title("yadbc");
             cx.new(|cx| {
                 let history = History::open(&history::default_path())
-                    .map_err(|e| eprintln!("query history is off: {e}"))
+                    .map_err(|e| report(format!("query history is off: {e}")))
                     .ok()
                     .map(Arc::new);
                 // "System" follows the desktop switching between light and dark.
@@ -210,7 +272,8 @@ fn main() {
                     }
                 })
                 .detach();
-                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None, _reopen: None };
+                let mut shell = Shell { screen: Screen::Message("Connecting…".into()), history, _subscription: None, _reopen: None, settings: None, focus: cx.focus_handle() };
+                shell.focus.focus(window, cx);
                 match start {
                     Start::Connections => shell.show_connections(window, cx),
                     Start::Query { title, open, sql } => {

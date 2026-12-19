@@ -248,7 +248,7 @@ impl Workspace {
         let Some((dir, _)) = &self.scripts else { return };
         let open: Vec<PathBuf> = self.tabs.iter().filter_map(|t| t.read(cx).script().map(PathBuf::from)).collect();
         if let Err(e) = scripts::set_open_tabs(dir, &open) {
-            eprintln!("couldn't note the open scripts: {e}");
+            crate::report(format!("couldn't note the open scripts: {e}"));
         }
         self.reload_scripts(cx);
     }
@@ -476,7 +476,8 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
             )
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
-            .child(crate::theme::picker("theme-workspace"));
+            .child(crate::theme::picker("theme-workspace"))
+            .child(crate::settings_button("settings-workspace"));
         let sidebar = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)

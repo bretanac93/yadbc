@@ -68,21 +68,33 @@ impl History {
 
     /// Newest first; `filter` matches anywhere in the SQL, case ignored.
     pub fn search(&self, connection: &str, filter: &str, limit: usize) -> rusqlite::Result<Vec<Entry>> {
+        Ok(self.query(Some(connection), filter, limit)?.into_iter().map(|(_, e)| e).collect())
+    }
+
+    /// Like [`History::search`], over every connection: (connection id, entry).
+    pub fn search_all(&self, filter: &str, limit: usize) -> rusqlite::Result<Vec<(String, Entry)>> {
+        self.query(None, filter, limit)
+    }
+
+    fn query(&self, connection: Option<&str>, filter: &str, limit: usize) -> rusqlite::Result<Vec<(String, Entry)>> {
         let db = self.db.lock().unwrap();
         let pattern = format!("%{}%", filter.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let mut stmt = db.prepare_cached(
-            "select sql, ran_at, elapsed_ms, rows, error from history
-             where connection = ?1 and sql like ?2 escape '\\'
+            "select connection, sql, ran_at, elapsed_ms, rows, error from history
+             where (?1 is null or connection = ?1) and sql like ?2 escape '\\'
              order by id desc limit ?3",
         )?;
         stmt.query_map(params![connection, pattern, limit as i64], |r| {
-            Ok(Entry {
-                sql: r.get(0)?,
-                ran_at: r.get::<_, i64>(1)? as u64,
-                elapsed: Duration::from_millis(r.get::<_, i64>(2)? as u64),
-                rows: r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
-                error: r.get(4)?,
-            })
+            Ok((
+                r.get(0)?,
+                Entry {
+                    sql: r.get(1)?,
+                    ran_at: r.get::<_, i64>(2)? as u64,
+                    elapsed: Duration::from_millis(r.get::<_, i64>(3)? as u64),
+                    rows: r.get::<_, Option<i64>>(4)?.map(|n| n as u64),
+                    error: r.get(5)?,
+                },
+            ))
         })?
         .collect()
     }
@@ -112,6 +124,8 @@ mod tests {
         assert_eq!(h.search("a", "USERS_", 10).unwrap().len(), 1);
         assert_eq!(h.search("a", "s_1", 10).unwrap().len(), 0);
         assert_eq!(h.search("b", "users", 10).unwrap()[0].rows, Some(9));
+        let all: Vec<_> = h.search_all("users", 10).unwrap().into_iter().map(|(c, e)| (c, e.sql)).collect();
+        assert_eq!(all, [("b".to_string(), "select * from users".to_string()), ("a".to_string(), "select * from users_2".to_string())]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
