@@ -390,7 +390,7 @@ impl Shell {
     fn render_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-        use gpui_kit::component::{h_flex, IconName, Selectable as _, Sizable as _};
+        use gpui_kit::component::{h_flex, Icon, IconName, Sizable as _};
         use open_connections::{Chip, Sizes};
 
         let active = matches!(self.screen, Screen::Query).then_some(self.active);
@@ -405,8 +405,10 @@ impl Shell {
             })
             .collect();
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
-        // Less the + button and the theme and settings buttons.
-        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0;
+        // While picking, a "New connection" tab stands where the new one will open.
+        let picking = matches!(self.screen, Screen::Connections(_));
+        // Less the + button, the theme and settings buttons, and that tab.
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - if picking { 180.0 } else { 0.0 };
         let chips = open_connections::fit(&labeled, active, sizes, room);
 
         let theme = cx.theme();
@@ -502,15 +504,48 @@ impl Shell {
                 menu
             }));
         }
+        if picking {
+            let back = !self.open.is_empty();
+            strip = strip.child(
+                h_flex()
+                    .id("new-connection-tab")
+                    .h(px(30.))
+                    .pl_2p5()
+                    .when(back, |el| el.pr_1())
+                    .when(!back, |el| el.pr_2p5())
+                    .gap_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(background)
+                    .child(Icon::new(IconName::Plus).xsmall().text_color(muted))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("New connection"))
+                    .when(back, |el| {
+                        el.child(
+                            Button::new("close-new-connection")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label("Close New connection")
+                                .tooltip("Back to the open connection")
+                                .on_click(cx.listener(|this, _, window, cx| this.activate(this.active, window, cx))),
+                        )
+                    }),
+            );
+        }
         strip.child(
             Button::new("open-connection")
                 .ghost()
                 .small()
                 .icon(IconName::Plus)
-                .selected(matches!(self.screen, Screen::Connections(_)))
                 .accessibility_label("Open another connection")
                 .tooltip("Open another connection")
-                .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Already picking: keep what's typed in the form.
+                    if !picking {
+                        this.show_connections(window, cx);
+                    }
+                })),
         )
         .child(div().flex_1())
         .child(crate::theme::picker("theme-strip"))
