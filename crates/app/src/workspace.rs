@@ -33,7 +33,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Asks the shell to go back to the connections screen.
+/// Asks the shell to close this connection.
 pub struct Back;
 
 /// Asks the shell to open the workspace again on this session: the same
@@ -373,8 +373,14 @@ impl Workspace {
         }));
     }
 
-    /// Back to the connections screen, unless a tab has unsaved edits: that tab shows instead.
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Focuses the active tab's editor, as on coming back to this connection.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(self.active, window, cx);
+    }
+
+    /// Asks the shell to close this connection, unless a tab has unsaved edits:
+    /// that tab shows instead.
+    pub fn close_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
             Some(ix) => self.activate(ix, window, cx),
             None => cx.emit(Back),
@@ -477,18 +483,10 @@ impl Render for Workspace {
             }));
         let connection = h_flex()
             .gap_1()
-            .px_2()
+            .pl_3()
+            .pr_2()
             .h(px(36.))
             .text_sm()
-            .child(
-                Button::new("back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .accessibility_label("Back to connections")
-                    .tooltip("Back to connections")
-                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-            )
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
             .child(crate::theme::picker("theme-workspace"))
             .child(crate::settings_button("settings-workspace"));
