@@ -19,6 +19,12 @@ short version for agents, plus the house rules.
 
 Dependencies point one way: `app` → `mcp` → `sql` → `core`.
 
+## Filing issues
+
+When asked to draft or file a bug report or feature request, first read
+[Filing issues](.github/FILING_ISSUES.md) and the matching GitHub form.
+For issue-only requests, skip the code-change workflow below.
+
 ## Workflow
 
 1. **Start clean.** If the checkout is on a branch with staged, unstaged or

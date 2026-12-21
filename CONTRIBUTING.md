@@ -4,6 +4,9 @@ For a bug report, include your OS, database engine and version, steps to reprodu
 and what you expected and observed. A small schema and query using synthetic data help.
 Remove credentials, connection strings and private data from logs and screenshots.
 
+Using Codex or Claude Code to file an issue? Point it to the
+[issue filing guide](.github/FILING_ISSUES.md).
+
 ## Making a change
 
 Coding agents: start with [AGENTS.md](AGENTS.md) (workflow, checks and the code quality bar).
