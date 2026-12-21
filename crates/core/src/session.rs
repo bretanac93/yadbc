@@ -151,7 +151,7 @@ mod tests {
         RT.block_on(pg.apply(vec!["create database yadbc_other".into()])).unwrap();
         let (current, all) = RT.block_on(pg.databases()).unwrap().unwrap();
         assert_eq!(current, "postgres");
-        assert!(all.contains(&"yadbc_other".to_string()) && !all.iter().any(|d| d.starts_with("template")), "{all:?}");
+        assert!(all.iter().any(|name| name == "yadbc_other") && !all.iter().any(|d| d.starts_with("template")), "{all:?}");
 
         let mut config: tokio_postgres::Config = url.parse().unwrap();
         config.options("-c default_transaction_read_only=on");

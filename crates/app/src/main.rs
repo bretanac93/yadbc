@@ -106,6 +106,8 @@ struct Open {
     name: SharedString,
     color: Option<String>,
     engine: &'static str,
+    /// The original session knows the default even when the saved database is blank.
+    initial_database: Option<String>,
     /// The database switched to; `None` for the connection's own.
     database: Option<SharedString>,
     /// The saved connection it came from; `None` for one from the command line.
@@ -163,12 +165,18 @@ impl Shell {
                         if let Err(e) = handoff::publish_open(&inbox, &open) {
                             eprintln!("couldn't list the open connections for agents: {e}");
                         }
-                        handoff::take(&inbox)
+                        handoff::pending(&inbox)
                     })
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    for (connection, text) in sent {
-                        this.received(connection, text, window, cx);
+                    if sent.is_empty() {
+                        return;
+                    }
+                    let open = this.published();
+                    for (path, note) in sent {
+                        if handoff::claim(&path, &note, &open) {
+                            this.received(note.connection, note.text, window, cx);
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -241,8 +249,7 @@ impl Shell {
         cx.notify();
     }
 
-    /// Opens a workspace on `session` beside the others and shows it. A saved
-    /// connection that's already open shows that one instead.
+    /// Reuse an open workspace only while its saved settings still match.
     fn add(
         &mut self,
         session: Session,
@@ -252,21 +259,31 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let already = saved.as_ref().and_then(|c| self.open.iter().position(|o| o.saved.as_ref().is_some_and(|s| s.id == c.id)));
-        if let (Some(ix), None) = (already, &sql) {
-            return self.activate(ix, window, cx);
-        }
-        let open = self.new_open(session, name, None, sql, saved, window, cx);
-        self.open.push(open);
-        self.activate(self.open.len() - 1, window, cx);
+        use open_connections::Destination;
+        let destination = open_connections::destination(self.open.iter().map(|o| o.saved.as_ref()), saved.as_ref());
+        let index = match destination {
+            Destination::Activate(i) => return self.activate(i, window, cx),
+            Destination::Replace(i) => {
+                if !self.open[i].workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
+                    self.notice = Some("Still using the previous connection. Save or discard edits, then reconnect.".into());
+                    return self.activate(i, window, cx);
+                }
+                self.open[i] = self.new_open(session, name, sql, saved, window, cx);
+                i
+            }
+            Destination::New => {
+                let open = self.new_open(session, name, sql, saved, window, cx);
+                self.open.push(open);
+                self.open.len() - 1
+            }
+        };
+        self.activate(index, window, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_open(
         &mut self,
         session: Session,
         name: SharedString,
-        database: Option<SharedString>,
         sql: Option<String>,
         saved: Option<yadbc_core::connections::Connection>,
         window: &mut Window,
@@ -275,6 +292,7 @@ impl Shell {
         // History and scripts belong to a saved connection.
         let recorder = saved.as_ref().zip(self.history.clone()).map(|(c, history)| Recorder { history, connection: c.id.clone() });
         let engine = engine(&session);
+        let initial_database = session.database();
         let color = saved.as_ref().and_then(|c| c.color.clone());
         let workspace = cx.new(|cx| Workspace::new(session, sql, saved.clone(), recorder, window, cx));
         let close = cx.subscribe_in(&workspace, window, |this, workspace, _: &Back, window, cx| {
@@ -286,10 +304,16 @@ impl Shell {
         let reopen = cx.subscribe_in(&workspace, window, |this, workspace, ev: &workspace::Reopen, window, cx| {
             let Some(ix) = this.index_of(workspace) else { return };
             let (name, saved) = (this.open[ix].name.clone(), this.open[ix].saved.clone());
-            this.open[ix] = this.new_open(ev.session.clone(), name, Some(ev.database.clone().into()), None, saved, window, cx);
+            if !workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
+                return this.activate(ix, window, cx);
+            }
+            let mut next = this.new_open(ev.session.clone(), name, None, saved, window, cx);
+            next.initial_database = this.open[ix].initial_database.take();
+            next.database = open_connections::database_override(next.initial_database.as_deref(), &ev.database).map(Into::into);
+            this.open[ix] = next;
             this.activate(ix, window, cx);
         });
-        Open { workspace, name, color, engine, database, saved, _subscriptions: [close, reopen] }
+        Open { workspace, name, color, engine, initial_database, database: None, saved, _subscriptions: [close, reopen] }
     }
 
     fn index_of(&self, workspace: &Entity<Workspace>) -> Option<usize> {

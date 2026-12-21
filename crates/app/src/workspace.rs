@@ -381,12 +381,19 @@ impl Workspace {
         self.activate(self.active, window, cx);
     }
 
-    /// Asks the shell to close this connection, unless a tab has unsaved edits:
-    /// that tab shows instead.
+    /// Flush pending script saves before another workspace restores the same files.
+    pub fn can_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.update(cx, |t, cx| t.unsaved(cx) || !t.flush_script(cx))) {
+            self.activate(ix, window, cx);
+            return false;
+        }
+        true
+    }
+
+    /// Asks the shell to close this connection once its edits are safe.
     pub fn close_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
-            Some(ix) => self.activate(ix, window, cx),
-            None => cx.emit(Back),
+        if self.can_replace(window, cx) {
+            cx.emit(Back);
         }
     }
 

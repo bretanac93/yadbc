@@ -263,13 +263,17 @@ impl ConnectionsView {
             Ok(conn) => conn,
             Err(e) => return self.set_status(Err(e), cx),
         };
-        let mut saved = self.saved.clone();
-        match saved.iter_mut().find(|c| c.id == conn.id) {
-            Some(existing) => *existing = conn.clone(),
-            None => saved.push(conn.clone()),
-        }
+        let password = self.password.read(cx).value().to_string();
+        let ssh_secret = self.ssh_secret.read(cx).value().to_string();
+        self.save_connection(&conn, password, ssh_secret, cx);
+    }
+
+    // Rebuilding the form after connecting would generate a second id for a new connection.
+    fn save_connection(&mut self, conn: &Connection, password: String, ssh_secret: String, cx: &mut Context<Self>) -> bool {
+        let saved = with_connection(self.saved.clone(), conn);
         if let Err(e) = connections::save(&self.file, &saved) {
-            return self.set_status(Err(format!("Couldn't save: {e}")), cx);
+            self.set_status(Err(format!("Couldn't save: {e}")), cx);
+            return false;
         }
         self.saved = saved;
         self.selected = Some(conn.id.clone());
@@ -277,12 +281,12 @@ impl ConnectionsView {
         // With a password command nothing is kept: the command gives a fresh one each time.
         let password = match conn.kind.server() {
             Some(s) if s.password_command.is_some() => String::new(),
-            _ => self.password.read(cx).value().to_string(),
+            _ => password,
         };
-        let ssh_secret = self.ssh_secret.read(cx).value().to_string();
+        let id = conn.id.clone();
         let store = cx.background_spawn(async move {
-            connections::set_password(&conn.id, &password)?;
-            connections::set_password(&connections::ssh_secret_id(&conn.id), &ssh_secret)
+            connections::set_password(&id, &password)?;
+            connections::set_password(&connections::ssh_secret_id(&id), &ssh_secret)
         });
         cx.spawn(async move |this, cx| {
             if let Err(e) = store.await {
@@ -290,6 +294,7 @@ impl ConnectionsView {
             }
         })
         .detach();
+        true
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -323,15 +328,15 @@ impl ConnectionsView {
         let ssh = conn.kind.server().and_then(|s| s.ssh.as_ref()).map(|s| (s.host.clone(), s.port));
         self.set_status(Ok("Connecting…".into()), cx);
         cx.spawn(async move |this, cx| {
-            let result = Session::open(&conn, password, ssh_secret).await;
+            let result = Session::open(&conn, password.clone(), ssh_secret.clone()).await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
                     Ok(session) if then_connect => {
                         // A connection that worked is worth keeping, password included.
-                        this.save(cx);
-                        this.status = None;
-                        cx.emit(Connected { session, connection: conn });
+                        if this.save_connection(&conn, password.unwrap_or_default(), ssh_secret.unwrap_or_default(), cx) {
+                            cx.emit(Connected { session, connection: conn });
+                        }
                     }
                     Ok(_) => this.set_status(Ok("Connection works.".into()), cx),
                     Err(e) => {

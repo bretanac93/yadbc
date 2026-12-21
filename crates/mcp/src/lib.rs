@@ -23,7 +23,7 @@ const MAX_ROWS: u64 = 5000;
 struct Server {
     rt: tokio::runtime::Runtime,
     /// Open sessions by connection id and database, reused between calls.
-    sessions: HashMap<(String, Option<String>), Session>,
+    sessions: HashMap<(String, Option<String>), (Connection, Session)>,
     /// Who's asking, as the client introduced itself: names the activity log's
     /// entries and the scratchpad's comments.
     client: String,
@@ -35,10 +35,10 @@ struct Server {
     used: Option<String>,
 }
 
-/// A connection by id, on a database the app switched it to, if any.
+/// A saved connection as last used, on a database the app switched it to, if any.
 #[derive(Clone, Debug, PartialEq)]
 struct Pinned {
-    id: String,
+    connection: Connection,
     database: Option<String>,
 }
 
@@ -132,7 +132,7 @@ impl Server {
     fn session(&mut self, args: &Value) -> Result<&Session, String> {
         let (conn, database) = self.connection(args)?;
         let key = (conn.id.clone(), database.clone());
-        if self.sessions.get(&key).is_none_or(Session::is_closed) {
+        if self.sessions.get(&key).is_none_or(|(saved, session)| saved != &conn || session.is_closed()) {
             // Keyring errors mean no saved secret; the server then says what it wants.
             let password = connections::password(&conn.id).ok().flatten();
             let ssh = connections::password(&connections::ssh_secret_id(&conn.id)).ok().flatten();
@@ -140,9 +140,9 @@ impl Server {
             if let Some(database) = &database {
                 session = self.rt.block_on(session.with_database(database))?;
             }
-            self.sessions.insert(key.clone(), session);
+            self.sessions.insert(key.clone(), (conn, session));
         }
-        Ok(&self.sessions[&key])
+        Ok(&self.sessions[&key].1)
     }
 
     fn list_tables(&mut self, args: &Value) -> Result<String, String> {
@@ -222,12 +222,17 @@ impl Server {
     /// starts the app if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Give the sql to add.")?;
-        let (conn, _) = self.connection(args)?;
+        let (conn, database) = self.connection(args)?;
         let text = handoff::entry(&self.client, args["title"].as_str(), sql);
         let inbox = handoff::inbox();
-        if handoff::app_running(&inbox) {
-            handoff::send(&inbox, &conn.id, &text)?;
-            return Ok(format!("Added to the scratchpad for {} in yadbc. The person reviews and runs it.", conn.name));
+        let open = handoff::open_in_app(&inbox);
+        let current = open.iter().find(|o| o.id == conn.id);
+        if !handoff::matches_database(database.as_deref(), current) {
+            return Err(format!("The database for {} changed. Switch back to the intended database or name the connection to use its current database.", conn.name));
+        }
+        if current.is_some() || handoff::app_running(&inbox) {
+            handoff::send(&inbox, &conn.id, database.as_deref(), &text)?;
+            return Ok(format!("Queued for the scratchpad for {} in yadbc. The person reviews and runs it.", conn.name));
         }
         let path = handoff::append_to_latest(&scripts::dir(&conn.id), &text)?;
         let opened = match handoff::app_program() {
@@ -261,13 +266,22 @@ impl Server {
     fn connection(&mut self, args: &Value) -> Result<(Connection, Option<String>), String> {
         let saved = connections::load(&connections::default_path())?;
         let open = handoff::open_in_app(&handoff::inbox());
-        let (conn, database) = choose(args["connection"].as_str(), self.pinned.as_ref(), &saved, &open)?;
-        self.pinned = Some(Pinned { id: conn.id.clone(), database: database.clone() });
+        let (conn, database) = choose(requested(args)?, self.pinned.as_ref(), &saved, &open)?;
+        self.pinned = Some(Pinned { connection: conn.clone(), database: database.clone() });
         self.used = Some(match &database {
             Some(d) => format!("{}, database {d}", conn.name),
             None => conn.name.clone(),
         });
         Ok((conn, database))
+    }
+}
+
+/// Only an omitted name may use the default target.
+fn requested(args: &Value) -> Result<Option<&str>, String> {
+    match args.get("connection") {
+        None => Ok(None),
+        Some(Value::String(name)) if !name.trim().is_empty() => Ok(Some(name)),
+        Some(_) => Err("Give a non-empty connection name from list_connections.".into()),
     }
 }
 
@@ -288,9 +302,11 @@ fn choose(
         let found = saved.iter().find(|c| c.name == name);
         return found.map(with_database).ok_or_else(|| format!("No connection named {name:?}. Saved: {}", names(saved)));
     }
-    // Deleted since: choose afresh.
-    if let Some((p, c)) = pinned.and_then(|p| Some((p, saved.iter().find(|c| c.id == p.id)?))) {
-        return Ok((c.clone(), p.database.clone()));
+    if let Some(pin) = pinned {
+        if !saved.contains(&pin.connection) {
+            return Err(format!("The last connection changed or was deleted. Name a connection from list_connections. Saved: {}", names(saved)));
+        }
+        return Ok((pin.connection.clone(), pin.database.clone()));
     }
     if let Some((c, _)) = open.iter().find(|(_, o)| o.active) {
         return Ok(with_database(c));
@@ -465,7 +481,7 @@ mod tests {
     #[test]
     fn without_a_name_it_keeps_to_the_last_one_used() {
         let all = [saved("billing"), saved("orders")];
-        let pin = Pinned { id: "billing".into(), database: Some("archive".into()) };
+        let pin = Pinned { connection: saved("billing"), database: Some("archive".into()) };
         // The person clicked over to orders since: the agent stays put.
         let app = [open("billing", None, false), open("orders", None, true)];
         let got = choose(None, Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
@@ -473,10 +489,20 @@ mod tests {
         // Naming one still wins.
         let got = choose(Some("orders-prod"), Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
         assert_eq!(got, Ok(("orders-prod".into(), None)));
-        // Deleted since: back to the one showing.
-        let gone = Pinned { id: "gone".into(), database: None };
-        let got = choose(None, Some(&gone), &all, &app).map(|(c, d)| (c.name, d));
-        assert_eq!(got, Ok(("orders-prod".into(), None)));
+        assert!(choose(None, Some(&pin), &all[1..], &app).is_err());
+        let mut edited = all.clone();
+        edited[0].kind = Kind::Sqlite { path: "/other.db".into() };
+        assert!(choose(None, Some(&pin), &edited, &app).is_err());
+        assert_eq!(choose(Some("orders-prod"), Some(&pin), &all[1..], &app).unwrap().0, all[1]);
+    }
+
+    #[test]
+    fn only_a_missing_name_can_default() {
+        assert_eq!(requested(&json!({})), Ok(None));
+        assert_eq!(requested(&json!({"connection": "orders"})), Ok(Some("orders")));
+        for bad in [json!(42), json!(null), json!(" "), json!([]), json!(false)] {
+            assert!(requested(&json!({"connection": bad})).is_err());
+        }
     }
 
     #[test]

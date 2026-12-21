@@ -226,9 +226,27 @@ impl ConnectionForm {
     }
 }
 
+/// The saved list after adding or updating the exact connection opened by the form.
+pub(super) fn with_connection(mut saved: Vec<Connection>, connection: &Connection) -> Vec<Connection> {
+    match saved.iter_mut().find(|c| c.id == connection.id) {
+        Some(existing) => *existing = connection.clone(),
+        None => saved.push(connection.clone()),
+    }
+    saved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_uses_the_opened_id_for_new_and_edited_connections() {
+        let mut opened = Connection::new("local".into(), Kind::Sqlite { path: "a.db".into() });
+        let saved = with_connection(vec![], &opened);
+        assert_eq!(saved[0].id, opened.id);
+        opened.kind = Kind::Sqlite { path: "b.db".into() };
+        assert_eq!(with_connection(saved, &opened), [opened]);
+    }
 
     fn blank_pg() -> ConnectionForm {
         ConnectionForm::from(&Connection::new(String::new(), Kind::Postgres(ServerSettings::default())))

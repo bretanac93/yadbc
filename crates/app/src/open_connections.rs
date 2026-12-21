@@ -1,6 +1,32 @@
 //! The strip of open connections above the workspace: what each chip shows
 //! and which connection is active after one closes. No GPUI here.
 
+use yadbc_core::connections::Connection;
+
+/// Returning to the original database clears the override for pinned agents.
+pub fn database_override<'a>(initial: Option<&str>, selected: &'a str) -> Option<&'a str> {
+    (initial != Some(selected)).then_some(selected)
+}
+
+/// What to do with a newly connected session.
+#[derive(Debug, PartialEq)]
+pub enum Destination {
+    New,
+    Activate(usize),
+    Replace(usize),
+}
+
+/// A saved id survives edits to the server, database and read-only setting.
+pub fn destination<'a>(open: impl Iterator<Item = Option<&'a Connection>>, saved: Option<&Connection>) -> Destination {
+    let Some(saved) = saved else { return Destination::New };
+    for (i, current) in open.enumerate() {
+        if let Some(current) = current && current.id == saved.id {
+            return if current == saved { Destination::Activate(i) } else { Destination::Replace(i) };
+        }
+    }
+    Destination::New
+}
+
 /// How a connection's chip is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chip {
@@ -83,6 +109,27 @@ mod tests {
     use Chip::*;
 
     const SIZES: Sizes = Sizes { initials: 32.0, more: 80.0, gap: 4.0 };
+
+    #[test]
+    fn switching_back_restores_the_original_target() {
+        assert_eq!(database_override(Some("shop"), "archive"), Some("archive"));
+        assert_eq!(database_override(Some("shop"), "shop"), None);
+    }
+
+    #[test]
+    fn only_unchanged_connections_reuse_the_workspace() {
+        use yadbc_core::connections::Kind;
+        let mut saved = Connection::new("local".into(), Kind::Sqlite { path: "a.db".into() });
+        let old = saved.clone();
+        let open = || [None, Some(&old)].into_iter();
+        assert_eq!(destination(open(), None), Destination::New);
+        assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1));
+        saved.read_only = true;
+        assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
+        saved.read_only = false;
+        saved.kind = Kind::Sqlite { path: "b.db".into() };
+        assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
+    }
 
     #[test]
     fn all_labeled_when_they_fit() {
