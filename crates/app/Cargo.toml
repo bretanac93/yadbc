@@ -14,6 +14,8 @@ gpui-fps = "1"
 async-channel = "2"
 serde_json = "1"
 jiff = "1"
+url = "2"
+percent-encoding = "2"
 
 [features]
 # Lets scripts click and screenshot the running app (debug builds only).

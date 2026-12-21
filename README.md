@@ -140,6 +140,14 @@ Every statement run from the editor goes into a per-connection **history** (`~/.
 
 Saved connections live in `~/.config/yadbc/connections.toml`. Passwords live only in the OS keyring (Secret Service on Linux), never in that file.
 
+**Paste URL** beside **Add connection** fills a new, editable connection from the clipboard. Review the fields, then choose **Test**, **Save** or **Connect**. Examples:
+
+- `postgresql://alice@localhost:5432/shop?sslmode=require` (`postgres://` also works)
+- `mysql://alice@localhost/shop?ssl-mode=REQUIRED`
+- `sqlite:///tmp/shop.db?mode=ro` or `sqlite://shop.db` for a relative path
+
+Percent-encode special characters in credentials, such as `%40` for `@`. Unsupported URL options stop the import.
+
 ### Signing in
 
 - **Password**, kept in the OS keyring. On PostgreSQL, if it's left empty it's looked up in `~/.pgpass` (or `$PGPASSFILE`) as libpq does; the file is ignored if others can read it.
