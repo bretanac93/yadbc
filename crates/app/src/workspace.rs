@@ -490,9 +490,7 @@ impl Render for Workspace {
             .pr_2()
             .h(px(36.))
             .text_sm()
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
-            .child(crate::theme::picker("theme-workspace"))
-            .child(crate::settings_button("settings-workspace"));
+            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()));
         let sidebar = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)

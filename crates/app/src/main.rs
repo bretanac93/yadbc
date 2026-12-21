@@ -405,7 +405,9 @@ impl Shell {
             })
             .collect();
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
-        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap;
+        // The connections screen has its own theme and settings buttons.
+        let tools = active.is_some();
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - if tools { 68.0 } else { 0.0 };
         let chips = open_connections::fit(&labeled, active, sizes, room);
 
         let theme = cx.theme();
@@ -511,6 +513,12 @@ impl Shell {
                 .tooltip("Open another connection")
                 .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
         )
+        .when(tools, |strip| {
+            strip
+                .child(div().flex_1())
+                .child(crate::theme::picker("theme-strip"))
+                .child(settings_button("settings-strip"))
+        })
     }
 }
 
