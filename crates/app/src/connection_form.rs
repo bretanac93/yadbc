@@ -49,6 +49,8 @@ pub struct ConnectionForm {
     pub ssh_key: String,
     pub color: &'static str,
     pub read_only: bool,
+    /// The group's id, kept as is: the view picks it.
+    pub group: Option<String>,
 }
 
 impl From<&Connection> for ConnectionForm {
@@ -88,6 +90,7 @@ impl From<&Connection> for ConnectionForm {
             ssh_key: ssh.key,
             color: COLOR_LABELS.into_iter().find(|l| conn.color.as_deref().is_some_and(|c| l.eq_ignore_ascii_case(c))).unwrap_or("None"),
             read_only: conn.read_only,
+            group: conn.group.clone(),
         }
     }
 }
@@ -219,6 +222,7 @@ impl ConnectionForm {
         let mut conn = Connection::new(name, kind);
         conn.color = COLORS.into_iter().find(|c| c.eq_ignore_ascii_case(self.color)).map(String::from);
         conn.read_only = self.read_only;
+        conn.group = self.group.clone();
         if let Some(id) = id {
             conn.id = id.to_string();
         }
@@ -266,7 +270,7 @@ mod tests {
             password_command: Some("pass db".into()),
         };
         let mut prod = Connection::new("prod".into(), Kind::Postgres(pg));
-        (prod.color, prod.read_only) = (Some("red".into()), true);
+        (prod.color, prod.read_only, prod.group) = (Some("red".into()), true, Some("shop".into()));
         let my = Connection::new("my".into(), Kind::Mysql(ServerSettings { port: 3307, ..ServerSettings::default() }));
         for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
             let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();

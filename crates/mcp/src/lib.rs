@@ -264,7 +264,7 @@ impl Server {
     /// The connection a call means and its database, which later calls
     /// that name none keep to.
     fn connection(&mut self, args: &Value) -> Result<(Connection, Option<String>), String> {
-        let saved = connections::load(&connections::default_path())?;
+        let saved = connections::load(&connections::default_path())?.connections;
         let open = handoff::open_in_app(&handoff::inbox());
         let (conn, database) = choose(requested(args)?, self.pinned.as_ref(), &saved, &open)?;
         self.pinned = Some(Pinned { connection: conn.clone(), database: database.clone() });
@@ -361,7 +361,7 @@ fn names(conns: &[Connection]) -> String {
 }
 
 fn list_connections() -> Result<String, String> {
-    let conns = connections::load(&connections::default_path())?;
+    let conns = connections::load(&connections::default_path())?.connections;
     Ok(describe(&conns, &handoff::open_in_app(&handoff::inbox())))
 }
 
@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn saved(id: &str) -> Connection {
-        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, kind: Kind::Sqlite { path: format!("/{id}.db") } }
+        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, group: None, kind: Kind::Sqlite { path: format!("/{id}.db") } }
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {

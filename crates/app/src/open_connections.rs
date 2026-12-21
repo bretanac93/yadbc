@@ -17,11 +17,13 @@ pub enum Destination {
 }
 
 /// A saved id survives edits to the server, database and read-only setting.
+/// Filing it under another group changes nothing about the session.
 pub fn destination<'a>(open: impl Iterator<Item = Option<&'a Connection>>, saved: Option<&Connection>) -> Destination {
     let Some(saved) = saved else { return Destination::New };
     for (i, current) in open.enumerate() {
         if let Some(current) = current && current.id == saved.id {
-            return if current == saved { Destination::Activate(i) } else { Destination::Replace(i) };
+            let same = Connection { group: saved.group.clone(), ..current.clone() } == *saved;
+            return if same { Destination::Activate(i) } else { Destination::Replace(i) };
         }
     }
     Destination::New
@@ -124,6 +126,8 @@ mod tests {
         let open = || [None, Some(&old)].into_iter();
         assert_eq!(destination(open(), None), Destination::New);
         assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1));
+        saved.group = Some("shop".into());
+        assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1), "moved to a group");
         saved.read_only = true;
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
         saved.read_only = false;
