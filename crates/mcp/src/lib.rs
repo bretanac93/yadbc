@@ -27,12 +27,25 @@ struct Server {
     /// Who's asking, as the client introduced itself: names the activity log's
     /// entries and the scratchpad's comments.
     client: String,
+    /// The connection and database this agent last used, which a call that
+    /// names none keeps to: clicking another tab in the app mid-task mustn't
+    /// move its queries.
+    pinned: Option<Pinned>,
+    /// The connection the current call resolved to, for its answer and the log.
+    used: Option<String>,
+}
+
+/// A connection by id, on a database the app switched it to, if any.
+#[derive(Clone, Debug, PartialEq)]
+struct Pinned {
+    id: String,
+    database: Option<String>,
 }
 
 /// Answers MCP requests on stdin until it closes.
 pub fn serve() {
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
-    let mut server = Server { rt, sessions: HashMap::new(), client: "An agent".into() };
+    let mut server = Server { rt, sessions: HashMap::new(), client: "An agent".into(), pinned: None, used: None };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -73,6 +86,7 @@ impl Server {
             "tools/call" => {
                 let args = &params["arguments"];
                 let tool = params["name"].as_str().unwrap_or("");
+                self.used = None;
                 let text = match tool {
                     "list_connections" => list_connections(),
                     "list_tables" => self.list_tables(args),
@@ -85,7 +99,12 @@ impl Server {
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
-                Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+                let mut content = vec![json!({"type": "text", "text": text})];
+                // Says where it ran, so neither agent nor person has to guess.
+                if let (false, "list_tables" | "run_query", Some(used)) = (is_error, tool, &self.used) {
+                    content.push(json!({"type": "text", "text": format!("Connection: {used}")}));
+                }
+                Ok(json!({"content": content, "isError": is_error}))
             }
             method => Err(json!({"code": -32601, "message": format!("Unknown method {method}")})),
         }
@@ -94,7 +113,7 @@ impl Server {
     /// Writes the call to the activity log, which Settings shows.
     fn note(&self, tool: &str, args: &Value, result: &Result<String, String>) {
         let mut text = format!("{} · {tool}", self.client);
-        if let Some(connection) = args["connection"].as_str() {
+        if let Some(connection) = self.used.as_deref().or(args["connection"].as_str()) {
             text += &format!(" · {connection}");
         }
         if let Some(sql) = args["sql"].as_str() {
@@ -111,7 +130,7 @@ impl Server {
     /// The open session for the connection the call means (see [`choose`]),
     /// on the database the app has it on, connecting on first use.
     fn session(&mut self, args: &Value) -> Result<&Session, String> {
-        let (conn, database) = connection(args)?;
+        let (conn, database) = self.connection(args)?;
         let key = (conn.id.clone(), database.clone());
         if self.sessions.get(&key).is_none_or(Session::is_closed) {
             // Keyring errors mean no saved secret; the server then says what it wants.
@@ -203,7 +222,7 @@ impl Server {
     /// starts the app if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Give the sql to add.")?;
-        let (conn, _) = connection(args)?;
+        let (conn, _) = self.connection(args)?;
         let text = handoff::entry(&self.client, args["title"].as_str(), sql);
         let inbox = handoff::inbox();
         if handoff::app_running(&inbox) {
@@ -236,22 +255,42 @@ fn guard() -> Guard {
     settings::load(&settings::default_path()).agents
 }
 
-/// The connection a call means, and the database the app has it on.
-fn connection(args: &Value) -> Result<(Connection, Option<String>), String> {
-    let saved = connections::load(&connections::default_path())?;
-    choose(args["connection"].as_str(), &saved, &handoff::open_in_app(&handoff::inbox()))
+impl Server {
+    /// The connection a call means and its database, which later calls
+    /// that name none keep to.
+    fn connection(&mut self, args: &Value) -> Result<(Connection, Option<String>), String> {
+        let saved = connections::load(&connections::default_path())?;
+        let open = handoff::open_in_app(&handoff::inbox());
+        let (conn, database) = choose(args["connection"].as_str(), self.pinned.as_ref(), &saved, &open)?;
+        self.pinned = Some(Pinned { id: conn.id.clone(), database: database.clone() });
+        self.used = Some(match &database {
+            Some(d) => format!("{}, database {d}", conn.name),
+            None => conn.name.clone(),
+        });
+        Ok((conn, database))
+    }
 }
 
-/// Which saved connection a call means: the one it names; else the one
-/// showing in the app; else the only one open there; else the only one
-/// saved. With it, the database the app has switched it to, if any.
-fn choose(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(Connection, Option<String>), String> {
+/// Which saved connection a call means: the one it names; else the one this
+/// agent last used; else the one showing in the app; else the only one open
+/// there; else the only one saved. With it, the database: the pinned one, or
+/// the one the app has switched it to.
+fn choose(
+    asked: Option<&str>,
+    pinned: Option<&Pinned>,
+    saved: &[Connection],
+    open: &[handoff::Open],
+) -> Result<(Connection, Option<String>), String> {
     // Open connections since deleted from the saved list don't count.
     let open: Vec<(&Connection, &handoff::Open)> = open.iter().filter_map(|o| Some((saved.iter().find(|c| c.id == o.id)?, o))).collect();
     let with_database = |c: &Connection| (c.clone(), open.iter().find(|(s, _)| s.id == c.id).and_then(|(_, o)| o.database.clone()));
     if let Some(name) = asked {
         let found = saved.iter().find(|c| c.name == name);
         return found.map(with_database).ok_or_else(|| format!("No connection named {name:?}. Saved: {}", names(saved)));
+    }
+    // Deleted since: choose afresh.
+    if let Some((p, c)) = pinned.and_then(|p| Some((p, saved.iter().find(|c| c.id == p.id)?))) {
+        return Ok((c.clone(), p.database.clone()));
     }
     if let Some((c, _)) = open.iter().find(|(_, o)| o.active) {
         return Ok(with_database(c));
@@ -290,13 +329,13 @@ fn start(app: &std::path::Path) -> std::io::Result<()> {
 fn instructions(guard: Guard) -> &'static str {
     match guard {
         Guard::Strict => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables. Queries don't run here: write them with add_to_scratchpad, and the person runs them in yadbc."
+            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables. Queries don't run here: write them with add_to_scratchpad, and the person runs them in yadbc."
         }
         Guard::Reads => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables, then run_query, which can't change anything. For SQL that changes data or schema, use add_to_scratchpad: the person reviews and runs it in yadbc."
+            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables, then run_query, which can't change anything. For SQL that changes data or schema, use add_to_scratchpad: the person reviews and runs it in yadbc."
         }
         Guard::Off => {
-            "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables, then run_query, which runs anything, writes included: be careful. add_to_scratchpad leaves SQL for the person to run instead."
+            "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables, then run_query, which runs anything, writes included: be careful, and name the connection for writes. add_to_scratchpad leaves SQL for the person to run instead."
         }
     }
 }
@@ -331,7 +370,7 @@ fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
                 None => line,
                 Some(o) => {
                     let on = o.database.as_ref().map_or(String::new(), |d| format!(" on database {d}"));
-                    let showing = if o.active { ", showing (used when no connection is given)" } else { "" };
+                    let showing = if o.active { ", showing" } else { "" };
                     format!("{line} [open in yadbc{on}{showing}]")
                 }
             }
@@ -341,7 +380,7 @@ fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
 }
 
 fn tools(guard: Guard) -> Value {
-    let connection = json!({"type": "string", "description": "A connection's name, as list_connections gives it. Leave it out to use the one showing in yadbc, unless the person meant another."});
+    let connection = json!({"type": "string", "description": "A connection's name, as list_connections gives it. Left out: the one you last used, or at first the one showing in yadbc."});
     let mut tools = vec![
         json!({
             "name": "list_connections",
@@ -420,7 +459,24 @@ mod tests {
     }
 
     fn chosen(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(String, Option<String>), String> {
-        choose(asked, saved, open).map(|(c, d)| (c.name, d))
+        choose(asked, None, saved, open).map(|(c, d)| (c.name, d))
+    }
+
+    #[test]
+    fn without_a_name_it_keeps_to_the_last_one_used() {
+        let all = [saved("billing"), saved("orders")];
+        let pin = Pinned { id: "billing".into(), database: Some("archive".into()) };
+        // The person clicked over to orders since: the agent stays put.
+        let app = [open("billing", None, false), open("orders", None, true)];
+        let got = choose(None, Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
+        assert_eq!(got, Ok(("billing-prod".into(), Some("archive".into()))));
+        // Naming one still wins.
+        let got = choose(Some("orders-prod"), Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
+        assert_eq!(got, Ok(("orders-prod".into(), None)));
+        // Deleted since: back to the one showing.
+        let gone = Pinned { id: "gone".into(), database: None };
+        let got = choose(None, Some(&gone), &all, &app).map(|(c, d)| (c.name, d));
+        assert_eq!(got, Ok(("orders-prod".into(), None)));
     }
 
     #[test]
@@ -459,7 +515,7 @@ mod tests {
         let text = describe(&all, &[open("billing", Some("archive"), false), open("orders", None, true)]);
         assert_eq!(
             text,
-            "billing-prod: SQLite, /billing.db [open in yadbc on database archive]\norders-prod: SQLite, /orders.db [open in yadbc, showing (used when no connection is given)]"
+            "billing-prod: SQLite, /billing.db [open in yadbc on database archive]\norders-prod: SQLite, /orders.db [open in yadbc, showing]"
         );
     }
 }
