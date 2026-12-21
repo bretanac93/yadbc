@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::accordion::Accordion;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
@@ -61,6 +62,8 @@ pub struct ConnectionsView {
     route: Choice,
     color: Choice,
     read_only: bool,
+    /// The folded sections that are open.
+    open: Vec<Section>,
     ssh_host: Entity<InputState>,
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
@@ -118,20 +121,7 @@ impl ConnectionsView {
             cx.notify()
         };
         let subscriptions = vec![
-            // A server's usual port and user follow the driver, unless changed.
-            cx.subscribe_in(&driver, window, |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, window, cx| {
-                let (port, user) = defaults(Self::chosen(&this.driver, cx));
-                let all = [defaults(POSTGRES), defaults(MYSQL)];
-                for (input, new, old) in [(&this.port, port, all.map(|d| d.0)), (&this.user, user, all.map(|d| d.1))] {
-                    if old.contains(&input.read(cx).value().as_ref()) {
-                        input.update(cx, |s, cx| s.set_value(new, window, cx));
-                    }
-                }
-                this.status = None;
-                cx.notify()
-            }),
             cx.subscribe_in(&trust, window, rerender),
-            cx.subscribe_in(&route, window, rerender),
             cx.subscribe_in(&password_from, window, rerender),
             cx.subscribe_in(&ssl_mode, window, rerender),
             cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
@@ -166,6 +156,7 @@ impl ConnectionsView {
             route,
             color,
             read_only: false,
+            open: vec![],
             ssh_host,
             ssh_port,
             ssh_user,
@@ -181,6 +172,31 @@ impl ConnectionsView {
             None => this.edit_new(None, window, cx),
         }
         this
+    }
+
+    /// Picks the driver. A server's usual port and user follow it, unless changed.
+    fn pick_driver(&mut self, driver: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        Self::choose(&self.driver, driver, window, cx);
+        let (port, user) = defaults(driver);
+        let all = [defaults(POSTGRES), defaults(MYSQL)];
+        for (input, new, old) in [(&self.port, port, all.map(|d| d.0)), (&self.user, user, all.map(|d| d.1))] {
+            if old.contains(&input.read(cx).value().as_ref()) {
+                input.update(cx, |s, cx| s.set_value(new, window, cx));
+            }
+        }
+        self.status = None;
+        cx.notify()
+    }
+
+    /// Opens the sections holding settings, as after a failed check: the
+    /// setting it names is in one of them.
+    fn open_customized(&mut self, cx: &App) {
+        let draft = self.draft(cx);
+        for section in Section::for_driver(draft.driver) {
+            if draft.customized(*section) && !self.open.contains(section) {
+                self.open.push(*section);
+            }
+        }
     }
 
     fn chosen(choice: &Choice, cx: &App) -> &'static str {
@@ -258,6 +274,7 @@ impl ConnectionsView {
         }
         self.read_only = form.read_only;
         self.choose_group(form.group.as_deref(), window, cx);
+        self.open = Section::for_driver(form.driver).iter().copied().filter(|s| form.customized(*s)).collect();
         for secret in [&self.password, &self.ssh_secret] {
             secret.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -266,6 +283,11 @@ impl ConnectionsView {
 
     /// Reads and checks the form.
     fn form(&self, cx: &App) -> Result<Connection, String> {
+        self.draft(cx).to_connection(self.selected.as_deref(), &std::env::var("USER").unwrap_or_default())
+    }
+
+    /// The form's values as typed.
+    fn draft(&self, cx: &App) -> ConnectionForm {
         let mut form = ConnectionForm::default();
         for (input, value) in self.inputs().into_iter().zip(form.texts_mut()) {
             *value = input.read(cx).value().to_string();
@@ -275,7 +297,7 @@ impl ConnectionsView {
         }
         form.read_only = self.read_only;
         form.group = self.chosen_group(cx);
-        form.to_connection(self.selected.as_deref(), &std::env::var("USER").unwrap_or_default())
+        form
     }
 
     /// The text inputs, in [`ConnectionForm::texts`] order.
@@ -306,7 +328,10 @@ impl ConnectionsView {
     fn save(&mut self, cx: &mut Context<Self>) {
         let conn = match self.form(cx) {
             Ok(conn) => conn,
-            Err(e) => return self.set_status(Err(e), cx),
+            Err(e) => {
+                self.open_customized(cx);
+                return self.set_status(Err(e), cx);
+            }
         };
         let password = self.password.read(cx).value().to_string();
         let ssh_secret = self.ssh_secret.read(cx).value().to_string();
@@ -427,7 +452,10 @@ impl ConnectionsView {
     fn open(&mut self, then_connect: bool, cx: &mut Context<Self>) {
         let conn = match self.form(cx) {
             Ok(conn) => conn,
-            Err(e) => return self.set_status(Err(e), cx),
+            Err(e) => {
+                self.open_customized(cx);
+                return self.set_status(Err(e), cx);
+            }
         };
         let password = self.password.read(cx).value().to_string();
         let password = (!password.is_empty()).then_some(password);
@@ -642,95 +670,148 @@ fn group_items(saved: &Saved) -> Vec<SharedString> {
 
 impl Render for ConnectionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sqlite = Self::chosen(&self.driver, cx) == SQLITE;
-        let pgpass = Self::chosen(&self.driver, cx) == POSTGRES;
+        let driver = Self::chosen(&self.driver, cx);
+        let sqlite = driver == SQLITE;
         let trust_file = Self::chosen(&self.trust, cx) == TRUST_FILE;
         let insecure = Self::chosen(&self.trust, cx) == TRUST_NONE;
         let ssh = Self::chosen(&self.route, cx) == THROUGH_SSH;
         let command = Self::chosen(&self.password_from, cx) == PW_COMMAND;
         let tls = Self::chosen(&self.ssl_mode, cx) != "Disable";
         let busy = self.busy;
+        let muted = cx.theme().muted_foreground;
+        let color = Self::chosen(&self.color, cx);
+        let swatches = h_flex().flex_shrink_0().gap_0p5().children(COLOR_LABELS.into_iter().enumerate().map(|(i, label)| {
+            let tag = crate::theme::tag(&label.to_lowercase(), cx);
+            let dot = div().size(px(14.)).rounded_full().map(|d| match tag {
+                Some(tag) => d.bg(tag),
+                None => d.border_1().border_color(muted),
+            });
+            Button::new(("color", i))
+                .ghost()
+                .xsmall()
+                .selected(color == label)
+                .accessibility_label(format!("Color: {label}"))
+                .tooltip(if label == "None" { "No color" } else { label })
+                .child(dot)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    Self::choose(&this.color, label, window, cx);
+                    cx.notify();
+                }))
+        }));
+        let drivers = [POSTGRES, MYSQL, SQLITE];
+        let engines = ButtonGroup::new("driver")
+            .outline()
+            .small()
+            .children(drivers.map(|d| Button::new(d).label(d).selected(driver == d)))
+            .on_click(cx.listener(move |this, clicked: &Vec<usize>, window, cx| {
+                if let Some(d) = clicked.first().and_then(|i| drivers.get(*i)) {
+                    this.pick_driver(d, window, cx);
+                }
+            }));
         let mut form = Form::new()
-            .child(Field::new().label("Name").child(Input::new(&self.name).aria_label("Name")))
-            .child(Field::new().label("Driver").child(Select::new(&self.driver).accessibility_label("Driver")));
+            .columns(4)
+            .child(Field::new().col_span(4).label("Name").child(h_flex().gap_2().child(div().flex_1().child(Input::new(&self.name).aria_label("Name"))).child(swatches)))
+            .child(Field::new().col_span(4).child(engines));
         form = if sqlite {
-            form.child(Field::new().label("Database file").child(Input::new(&self.sqlite_path).aria_label("Database file")))
+            form.child(Field::new().col_span(4).label("Database file").child(Input::new(&self.sqlite_path).aria_label("Database file")))
         } else {
-            form.child(Field::new().label("Host").child(Input::new(&self.host).aria_label("Host")))
+            form.child(Field::new().col_span(3).label("Host").child(Input::new(&self.host).aria_label("Host")))
                 .child(Field::new().label("Port").child(Input::new(&self.port).aria_label("Port")))
-                .child(Field::new().label("User").child(Input::new(&self.user).aria_label("User")))
-                .child(Field::new().label("Password from").child(Select::new(&self.password_from).accessibility_label("Password from")))
-                .map(|form| match command {
-                    true => form.child(
-                        Field::new()
-                            .label("Password command")
-                            .description("Runs at each connect and prints the password: AWS RDS IAM, Cloud SQL or Azure AD tokens, a password manager.")
-                            .child(Input::new(&self.password_command).aria_label("Password command")),
-                    ),
-                    false => form.child(
-                        Field::new()
-                            .label("Password")
-                            .when(pgpass, |field| field.description("Empty: ~/.pgpass, if a line matches."))
-                            .child(Input::new(&self.password).aria_label("Password").mask_toggle()),
-                    ),
+                .child(Field::new().col_span(if command { 4 } else { 2 }).label("User").child(Input::new(&self.user).aria_label("User")))
+                .child(match command {
+                    true => Field::new()
+                        .col_span(4)
+                        .label("Password command")
+                        .description("Runs at each connect and prints the password: AWS RDS IAM, Cloud SQL or Azure AD tokens, a password manager.")
+                        .child(Input::new(&self.password_command).aria_label("Password command")),
+                    false => Field::new().col_span(2).label("Password").child(Input::new(&self.password).aria_label("Password").mask_toggle()),
                 })
-                .child(Field::new().label("Database").child(Input::new(&self.database).aria_label("Database")))
-                .child(Field::new().label("TLS").child(Select::new(&self.ssl_mode).accessibility_label("TLS")))
-                .child(Field::new().label("Server certificate").child(Select::new(&self.trust).accessibility_label("Server certificate")))
-                .when(trust_file, |form| form.child(Field::new().label("Certificate file").child(Input::new(&self.ca_file).aria_label("Certificate file"))))
-                .when(tls, |form| {
-                    form.child(
-                        Field::new()
-                            .label("Client certificate")
-                            .description("For servers that ask for one. PEM files; the key unencrypted.")
-                            .child(Input::new(&self.client_cert).aria_label("Client certificate")),
-                    )
-                    .child(Field::new().label("Client key").child(Input::new(&self.client_key).aria_label("Client key")))
-                })
-                .child(
-                    Field::new()
-                        .label("Connection")
-                        .when(ssh, |f| f.description("Host and port above are as the SSH server sees them, often localhost."))
-                        .child(Select::new(&self.route).accessibility_label("Connection")),
-                )
-                .when(ssh, |form| {
-                    form.child(Field::new().label("SSH host").child(Input::new(&self.ssh_host).aria_label("SSH host")))
-                        .child(Field::new().label("SSH port").child(Input::new(&self.ssh_port).aria_label("SSH port")))
-                        .child(Field::new().label("SSH user").child(Input::new(&self.ssh_user).aria_label("SSH user")))
-                        .child(Field::new().label("SSH key file").child(Input::new(&self.ssh_key).aria_label("SSH key file")))
-                        .child(
-                            Field::new()
-                                .label("SSH passphrase or password")
-                                .child(Input::new(&self.ssh_secret).aria_label("SSH passphrase or password").mask_toggle()),
-                        )
-                })
+                .child(Field::new().col_span(4).label("Database").child(Input::new(&self.database).aria_label("Database")))
         };
+        let draft = self.draft(cx);
+        let group_name = self.saved.groups.iter().find(|g| Some(&g.id) == draft.group.as_ref()).map(|g| g.name.as_str());
+        let sections = Section::for_driver(driver);
         let read_only = self.read_only;
-        form = form
-            .child(
-                Field::new()
-                    .label("Group")
-                    .child(Select::new(&self.group).accessibility_label("Group")),
-            )
-            .child(
-                Field::new()
-                    .label("Color")
-                    .description("Shown across the top of its tabs, to tell production apart at a glance.")
-                    .child(Select::new(&self.color).accessibility_label("Color")),
-            )
-            .child(
-                Field::new()
-                    .description("Every transaction is read-only, so the database refuses writes; tables can't be edited.")
+        let mut accordion = Accordion::new("connection-sections").multiple(true).bordered(false);
+        for section in sections {
+            let summary = draft.summary(*section, group_name);
+            let content = match section {
+                Section::Security => Form::new()
+                    .columns(2)
+                    .child(Field::new().label("TLS").child(Select::new(&self.ssl_mode).accessibility_label("TLS")))
+                    .child(Field::new().label("Server certificate").child(Select::new(&self.trust).accessibility_label("Server certificate")))
+                    .when(trust_file, |form| form.child(Field::new().col_span(2).label("Certificate file").child(Input::new(&self.ca_file).aria_label("Certificate file"))))
+                    .when(tls, |form| {
+                        form.child(
+                            Field::new()
+                                .label("Client certificate")
+                                .description("Only if the server asks for one. PEM files; the key unencrypted.")
+                                .child(Input::new(&self.client_cert).aria_label("Client certificate")),
+                        )
+                        .child(Field::new().label("Client key").child(Input::new(&self.client_key).aria_label("Client key")))
+                    })
+                    .child(Field::new().col_span(2).label("Password from").child(Select::new(&self.password_from).accessibility_label("Password from")))
+                    .into_any_element(),
+                Section::Ssh => Form::new()
+                    .columns(4)
                     .child(
-                        Switch::new("read-only")
-                            .label("Read-only")
-                            .checked(read_only)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        Field::new()
+                            .col_span(4)
+                            .when(ssh, |f| f.description("Host and port above are as the SSH server sees them, often localhost."))
+                            .child(Switch::new("through-ssh").label("Connect through an SSH server").checked(ssh).on_click(cx.listener(|this, on: &bool, window, cx| {
+                                Self::choose(&this.route, if *on { THROUGH_SSH } else { DIRECT }, window, cx);
+                                cx.notify();
+                            }))),
+                    )
+                    .when(ssh, |form| {
+                        form.child(Field::new().col_span(3).label("SSH host").child(Input::new(&self.ssh_host).aria_label("SSH host")))
+                            .child(Field::new().label("SSH port").child(Input::new(&self.ssh_port).aria_label("SSH port")))
+                            .child(Field::new().col_span(2).label("SSH user").child(Input::new(&self.ssh_user).aria_label("SSH user")))
+                            .child(Field::new().col_span(2).label("SSH key file").child(Input::new(&self.ssh_key).aria_label("SSH key file")))
+                            .child(
+                                Field::new()
+                                    .col_span(4)
+                                    .label("SSH passphrase or password")
+                                    .child(Input::new(&self.ssh_secret).aria_label("SSH passphrase or password").mask_toggle()),
+                            )
+                    })
+                    .into_any_element(),
+                Section::Organize => Form::new()
+                    .columns(2)
+                    .child(Field::new().label("Group").child(Select::new(&self.group).accessibility_label("Group")))
+                    .child(
+                        Field::new()
+                            .description("The database refuses writes; tables can't be edited.")
+                            .child(Switch::new("read-only").label("Read-only").checked(read_only).on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.read_only = *checked;
                                 cx.notify();
-                            })),
-                    ),
-            );
+                            }))),
+                    )
+                    .into_any_element(),
+            };
+            let open = self.open.contains(section);
+            accordion = accordion.item(|item| {
+                item.open(open)
+                    .title(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .child(div().flex_shrink_0().font_weight(FontWeight::MEDIUM).child(section.title()))
+                            // Open, the fields say it all.
+                            .when(!open, |row| row.child(div().min_w_0().truncate().text_color(muted).child(summary))),
+                    )
+                    .child(div().pb_2().child(content))
+            });
+        }
+        let view = cx.entity().downgrade();
+        let accordion = accordion.on_toggle_click(move |open: &[usize], _, cx| {
+            let open: Vec<Section> = open.iter().filter_map(|i| sections.get(*i).copied()).collect();
+            let _ = view.update(cx, |this, cx| {
+                this.open = open;
+                cx.notify();
+            });
+        });
         // Pinned below the scrolling form, so Connect is reachable in a short window.
         let trust = self.untrusted.as_ref().map(|_| {
             Button::new("trust-host")
@@ -786,7 +867,7 @@ impl Render for ConnectionsView {
                             .overflow_y_scroll()
                             .p_6()
                             .gap_4()
-                            .child(div().max_w(px(560.)).child(form))
+                            .child(v_flex().max_w(px(560.)).gap_4().child(form).child(accordion))
                             .when(insecure && !sqlite, |col| {
                                 col.child(
                                     div()
