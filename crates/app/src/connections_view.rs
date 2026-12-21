@@ -412,7 +412,7 @@ impl ConnectionsView {
                     Button::new("new-connection")
                         .flex_1()
                         .icon(IconName::Plus)
-                        .label("New connection")
+                        .label("Add connection")
                         .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
                 ),
             )
