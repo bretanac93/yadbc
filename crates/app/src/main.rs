@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod changes;
 mod completions;
 mod connection_form;
+mod connection_list;
 mod connection_url;
 mod connections_view;
 mod fonts;
@@ -210,7 +211,7 @@ impl Shell {
             window.activate_window();
             return;
         }
-        let saved = yadbc_core::connections::load(&yadbc_core::connections::default_path()).unwrap_or_default();
+        let saved = yadbc_core::connections::load(&yadbc_core::connections::default_path()).unwrap_or_default().connections;
         let name = saved.iter().find(|c| c.id == connection).map_or("a connection".to_string(), |c| format!("“{}”", c.name));
         let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&connection), &text) {
             Ok(path) => format!("Agent SQL added to “{}” for {name}. Connect to review.", yadbc_core::scripts::name(&path)),

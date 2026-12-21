@@ -4,19 +4,25 @@ use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::form::{Field, Form};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::Session;
-use yadbc_core::connections::{self, Connection, Kind, ServerSettings};
+use yadbc_core::connections::{self, Connection, Kind, Saved, ServerSettings};
 
 use crate::connection_form::*;
+use crate::connection_list;
 
 type Choice = Entity<SelectState<Vec<&'static str>>>;
+/// "No group", then the groups' names in order.
+type GroupChoice = Entity<SelectState<Vec<SharedString>>>;
+
+const NO_GROUP: &str = "No group";
 
 /// A session is open; the shell switches to the query screen.
 pub struct Connected {
@@ -27,7 +33,14 @@ pub struct Connected {
 
 pub struct ConnectionsView {
     file: PathBuf,
-    saved: Vec<Connection>,
+    saved: Saved,
+    /// Filters the list by name, group, engine, host, database or file.
+    search: Entity<InputState>,
+    /// The group the connection being edited is filed under.
+    group: GroupChoice,
+    /// The group being renamed, and its name box.
+    renaming: Option<(String, Entity<InputState>)>,
+    _rename: Option<Subscription>,
     /// The saved connection being edited; `None` while editing a new one.
     selected: Option<String>,
     driver: Choice,
@@ -70,7 +83,7 @@ impl ConnectionsView {
         let file = connections::default_path();
         let (saved, status) = match connections::load(&file) {
             Ok(saved) => (saved, None),
-            Err(e) => (vec![], Some(Err(format!("Couldn't read saved connections: {e}")))),
+            Err(e) => (Saved::default(), Some(Err(format!("Couldn't read saved connections: {e}")))),
         };
         let mut input = |placeholder: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let (name, host, port, user, database, ca_file, sqlite_path) = (
@@ -97,6 +110,8 @@ impl ConnectionsView {
         let route = choice(vec![DIRECT, THROUGH_SSH]);
         let password_from = choice(vec![PW_SAVED, PW_COMMAND]);
         let color = choice(COLOR_LABELS.to_vec());
+        let group = cx.new(|cx| SelectState::new(group_items(&saved), Some(IndexPath::default()), window, cx));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections"));
         // The form shows different fields per driver and trust choice.
         let rerender = |this: &mut Self, _: &Choice, _: &SelectEvent<Vec<&'static str>>, _: &mut Window, cx: &mut Context<Self>| {
             this.status = None;
@@ -119,10 +134,19 @@ impl ConnectionsView {
             cx.subscribe_in(&route, window, rerender),
             cx.subscribe_in(&password_from, window, rerender),
             cx.subscribe_in(&ssl_mode, window, rerender),
+            cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify()
+                }
+            }),
         ];
         let mut this = Self {
             file,
             saved,
+            search,
+            group,
+            renaming: None,
+            _rename: None,
             selected: None,
             driver,
             name,
@@ -152,9 +176,9 @@ impl ConnectionsView {
             busy: false,
             _subscriptions: subscriptions,
         };
-        match this.saved.first().map(|c| c.id.clone()) {
+        match this.saved.connections.first().map(|c| c.id.clone()) {
             Some(id) => this.select(id, window, cx),
-            None => this.edit_new(window, cx),
+            None => this.edit_new(None, window, cx),
         }
         this
     }
@@ -167,10 +191,12 @@ impl ConnectionsView {
         choice.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
     }
 
-    fn edit_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts a new connection, filed under `group`.
+    fn edit_new(&mut self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
         (self.status, self.untrusted) = (None, None);
-        let defaults = Connection::new(String::new(), Kind::Postgres(ServerSettings::default()));
+        let mut defaults = Connection::new(String::new(), Kind::Postgres(ServerSettings::default()));
+        defaults.group = group;
         self.fill(&defaults, window, cx);
     }
 
@@ -192,7 +218,7 @@ impl ConnectionsView {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(conn) = self.saved.iter().find(|c| c.id == id).cloned() else { return };
+        let Some(conn) = self.saved.connections.iter().find(|c| c.id == id).cloned() else { return };
         self.selected = Some(id.clone());
         (self.status, self.untrusted) = (None, None);
         self.fill(&conn, window, cx);
@@ -231,6 +257,7 @@ impl ConnectionsView {
             Self::choose(choice, value, window, cx);
         }
         self.read_only = form.read_only;
+        self.choose_group(form.group.as_deref(), window, cx);
         for secret in [&self.password, &self.ssh_secret] {
             secret.update(cx, |s, cx| s.set_value("", window, cx));
         }
@@ -247,6 +274,7 @@ impl ConnectionsView {
             *value = Self::chosen(choice, cx);
         }
         form.read_only = self.read_only;
+        form.group = self.chosen_group(cx);
         form.to_connection(self.selected.as_deref(), &std::env::var("USER").unwrap_or_default())
     }
 
@@ -287,12 +315,11 @@ impl ConnectionsView {
 
     // Rebuilding the form after connecting would generate a second id for a new connection.
     fn save_connection(&mut self, conn: &Connection, password: String, ssh_secret: String, cx: &mut Context<Self>) -> bool {
-        let saved = with_connection(self.saved.clone(), conn);
-        if let Err(e) = connections::save(&self.file, &saved) {
+        let saved = Saved { connections: with_connection(self.saved.connections.clone(), conn), ..self.saved.clone() };
+        if let Err(e) = self.persist(saved) {
             self.set_status(Err(format!("Couldn't save: {e}")), cx);
             return false;
         }
-        self.saved = saved;
         self.selected = Some(conn.id.clone());
         self.set_status(Ok(format!("Saved “{}”.", conn.name)), cx);
         // With a password command nothing is kept: the command gives a fresh one each time.
@@ -316,17 +343,83 @@ impl ConnectionsView {
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else { return };
-        let saved: Vec<_> = self.saved.iter().filter(|c| c.id != id).cloned().collect();
-        if let Err(e) = connections::save(&self.file, &saved) {
+        let mut saved = self.saved.clone();
+        saved.connections.retain(|c| c.id != id);
+        if let Err(e) = self.persist(saved) {
             return self.set_status(Err(format!("Couldn't delete: {e}")), cx);
         }
-        self.saved = saved;
         cx.background_spawn(async move {
             let _ = connections::forget_password(&id);
             let _ = connections::forget_password(&connections::ssh_secret_id(&id));
         })
         .detach();
-        self.edit_new(window, cx);
+        self.edit_new(None, window, cx);
+    }
+
+    /// Writes the file, then keeps `saved`; on failure nothing changes.
+    fn persist(&mut self, saved: Saved) -> Result<(), String> {
+        connections::save(&self.file, &saved)?;
+        self.saved = saved;
+        Ok(())
+    }
+
+    /// Changes the groups, keeping the form's group choice in step.
+    fn change_groups(&mut self, change: impl FnOnce(&mut Saved), window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = self.chosen_group(cx);
+        let mut saved = self.saved.clone();
+        change(&mut saved);
+        if let Err(e) = self.persist(saved) {
+            return self.set_status(Err(format!("Couldn't save the groups: {e}")), cx);
+        }
+        let items = group_items(&self.saved);
+        self.group.update(cx, |state, cx| state.set_items(items, window, cx));
+        // A removed group's connections are ungrouped, and so is the form.
+        let chosen = chosen.filter(|id| self.saved.groups.iter().any(|g| g.id == *id));
+        self.choose_group(chosen.as_deref(), window, cx);
+        cx.notify();
+    }
+
+    fn new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut id = String::new();
+        self.change_groups(|saved| id = saved.add_group("New group".into()), window, cx);
+        if self.saved.groups.iter().any(|g| g.id == id) {
+            self.start_rename(id, window, cx);
+        }
+    }
+
+    fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(group) = self.saved.groups.iter().find(|g| g.id == id) else { return };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(group.name.clone()));
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all_from_edit_menu(window, cx);
+        });
+        let renamed = id.clone();
+        self._rename = Some(cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| match ev {
+            // Leaving the box keeps the name typed, as Enter does; an empty one keeps the old name.
+            InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                let name = input.read(cx).value().trim().to_string();
+                this.renaming = None;
+                if !name.is_empty() {
+                    let id = renamed.clone();
+                    this.change_groups(|saved| saved.rename_group(&id, name), window, cx);
+                }
+                cx.notify();
+            }
+            _ => {}
+        }));
+        self.renaming = Some((id, input));
+        cx.notify();
+    }
+
+    fn chosen_group(&self, cx: &App) -> Option<String> {
+        let ix = self.group.read(cx).selected_index(cx)?.row;
+        ix.checked_sub(1).and_then(|i| self.saved.groups.get(i)).map(|g| g.id.clone())
+    }
+
+    fn choose_group(&self, id: Option<&str>, window: &mut Window, cx: &mut App) {
+        let row = id.and_then(|id| self.saved.groups.iter().position(|g| g.id == id)).map_or(0, |i| i + 1);
+        self.group.update(cx, |state, cx| state.set_selected_index(Some(IndexPath::default().row(row)), window, cx));
     }
 
     /// Opens a session from the form. `then_connect` switches to it; otherwise
@@ -380,43 +473,138 @@ impl ConnectionsView {
         cx.notify();
     }
 
+    fn render_connection(&self, conn: &Connection, cx: &mut Context<Self>) -> AnyElement {
+        let id = conn.id.clone();
+        let detail = match (&conn.kind, conn.kind.server()) {
+            (_, Some(s)) => match &s.ssh {
+                Some(ssh) => format!("{} · {}:{} via {}", conn.kind.label(), s.host, s.port, ssh.host),
+                None => format!("{} · {}:{}", conn.kind.label(), s.host, s.port),
+            },
+            (Kind::Sqlite { path }, None) => format!("SQLite · {path}"),
+            (_, None) => conn.kind.label().to_string(),
+        };
+        // The group is in the name people hear, so "local" in two projects can be told apart.
+        let label = match self.saved.group_of(conn) {
+            Some(group) => format!("{} in {}", conn.name, group.name),
+            None => conn.name.clone(),
+        };
+        ListItem::new(SharedString::from(format!("conn-{}", conn.id)))
+            .accessibility_label(label)
+            .selected(self.selected.as_deref() == Some(conn.id.as_str()))
+            .on_click(cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)))
+            .child(
+                v_flex()
+                    .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .when_some(conn.color.as_deref().and_then(|c| crate::theme::tag(c, cx)), |row, color| {
+                                row.child(div().flex_shrink_0().size_2().rounded_full().bg(color))
+                            })
+                            .child(div().truncate().child(conn.name.clone()))
+                            .when(conn.read_only, |row| {
+                                row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("read-only"))
+                            }),
+                    )
+                    .child(div().truncate().text_xs().text_color(cx.theme().muted_foreground).child(detail)),
+            )
+            .into_any_element()
+    }
+
+    /// A group's name with its menu, or its name box while renaming.
+    fn render_group_header(&self, ix: usize, group: &connections::Group, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((_, input)) = self.renaming.as_ref().filter(|(id, _)| *id == group.id) {
+            return div().px_1().pt_2().child(Input::new(input).small().aria_label("Group name")).into_any_element();
+        }
+        let view = cx.entity().downgrade();
+        let (id, last) = (group.id.clone(), ix + 1 == self.saved.groups.len());
+        h_flex()
+            .pl_2()
+            .pt_2()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(group.name.clone()),
+            )
+            .child(
+                Button::new(("group-menu", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Ellipsis)
+                    .accessibility_label(format!("{} group actions", group.name))
+                    .tooltip("Group actions")
+                    .dropdown_menu(move |menu, _, _| {
+                        let action = |f: fn(&mut Self, String, &mut Window, &mut Context<Self>)| {
+                            let (view, id) = (view.clone(), id.clone());
+                            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                                let _ = view.update(cx, |this, cx| f(this, id.clone(), window, cx));
+                            }
+                        };
+                        menu.item(PopupMenuItem::new("Add connection").on_click(action(|this, id, window, cx| this.edit_new(Some(id), window, cx))))
+                            .item(PopupMenuItem::new("Rename").on_click(action(Self::start_rename)))
+                            .item(PopupMenuItem::new("Move up").disabled(ix == 0).on_click(action(|this, id, window, cx| {
+                                this.change_groups(|saved| saved.move_group(&id, -1), window, cx)
+                            })))
+                            .item(PopupMenuItem::new("Move down").disabled(last).on_click(action(|this, id, window, cx| {
+                                this.change_groups(|saved| saved.move_group(&id, 1), window, cx)
+                            })))
+                            .separator()
+                            .item(PopupMenuItem::new("Remove group, keep connections").on_click(action(|this, id, window, cx| {
+                                this.change_groups(|saved| saved.remove_group(&id), window, cx)
+                            })))
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = self.saved.iter().map(|conn| {
-            let id = conn.id.clone();
-            let detail = match (&conn.kind, conn.kind.server()) {
-                (_, Some(s)) => match &s.ssh {
-                    Some(ssh) => format!("{} · {}:{} via {}", conn.kind.label(), s.host, s.port, ssh.host),
-                    None => format!("{} · {}:{}", conn.kind.label(), s.host, s.port),
-                },
-                (Kind::Sqlite { path }, None) => format!("SQLite · {path}"),
-                (_, None) => conn.kind.label().to_string(),
-            };
-            ListItem::new(SharedString::from(format!("conn-{}", conn.id)))
-                .accessibility_label(conn.name.clone())
-                .selected(self.selected.as_deref() == Some(conn.id.as_str()))
-                .on_click(cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)))
-                .child(
-                    v_flex()
-                        .overflow_hidden()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .when_some(conn.color.as_deref().and_then(|c| crate::theme::tag(c, cx)), |row, color| {
-                                    row.child(div().flex_shrink_0().size_2().rounded_full().bg(color))
-                                })
-                                .child(div().truncate().child(conn.name.clone()))
-                                .when(conn.read_only, |row| {
-                                    row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("read-only"))
-                                }),
-                        )
-                        .child(div().truncate().text_xs().text_color(cx.theme().muted_foreground).child(detail)),
-                )
-        });
+        let query = self.search.read(cx).value().to_string();
+        let sections = connection_list::sections(&self.saved, &query);
+        let muted = cx.theme().muted_foreground;
+        let mut rows: Vec<AnyElement> = vec![];
+        for section in &sections {
+            if let Some(group) = section.group {
+                let ix = self.saved.groups.iter().position(|g| g.id == group.id).expect("a section's group is saved");
+                rows.push(self.render_group_header(ix, group, cx));
+                if section.connections.is_empty() {
+                    rows.push(div().px_2().pb_1().text_xs().text_color(muted).child("No connections").into_any_element());
+                }
+            }
+            for conn in &section.connections {
+                rows.push(self.render_connection(conn, cx));
+            }
+        }
+        let empty = match () {
+            _ if self.saved.connections.is_empty() && self.saved.groups.is_empty() => Some("No saved connections yet."),
+            _ if sections.is_empty() => Some("No connections match."),
+            _ => None,
+        };
         v_flex()
             .w(px(280.))
             .h_full()
             .border_r_1()
             .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.search).small().cleanable(true).aria_label("Search connections")))
+                    .child(
+                        Button::new("new-group")
+                            .ghost()
+                            .small()
+                            .label("New group")
+                            .on_click(cx.listener(|this, _, window, cx| this.new_group(window, cx))),
+                    ),
+            )
             .child(
                 v_flex()
                     .id("saved-connections")
@@ -424,10 +612,8 @@ impl ConnectionsView {
                     .p_2()
                     .gap_1()
                     .overflow_y_scroll()
-                    .when(self.saved.is_empty(), |list| {
-                        list.child(div().p_2().text_color(cx.theme().muted_foreground).child("No saved connections yet."))
-                    })
-                    .children(items),
+                    .children(empty.map(|text| div().p_2().text_color(muted).child(text)))
+                    .children(rows),
             )
             .child(
                 h_flex().gap_1().p_2().border_t_1().border_color(cx.theme().border)
@@ -436,7 +622,7 @@ impl ConnectionsView {
                             .flex_1()
                             .icon(IconName::Plus)
                             .label("Add connection")
-                            .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_new(None, window, cx))),
                     )
                     .child(
                         Button::new("paste-url")
@@ -447,6 +633,11 @@ impl ConnectionsView {
                     ),
             )
     }
+}
+
+/// The form's group choices: "No group", then each group's name.
+fn group_items(saved: &Saved) -> Vec<SharedString> {
+    std::iter::once(NO_GROUP.into()).chain(saved.groups.iter().map(|g| g.name.clone().into())).collect()
 }
 
 impl Render for ConnectionsView {
@@ -516,6 +707,11 @@ impl Render for ConnectionsView {
         };
         let read_only = self.read_only;
         form = form
+            .child(
+                Field::new()
+                    .label("Group")
+                    .child(Select::new(&self.group).accessibility_label("Group")),
+            )
             .child(
                 Field::new()
                     .label("Color")

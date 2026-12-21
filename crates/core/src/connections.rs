@@ -18,8 +18,19 @@ pub struct Connection {
     /// Refuse writes: every transaction is read-only, and tables can't be edited.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The [`Group`] it is filed under, by id; `None` is ungrouped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(flatten)]
     pub kind: Kind,
+}
+
+/// A named set of connections, such as a project's local, staging and production.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Group {
+    /// Stable; connections refer to it, so renaming keeps them in place.
+    pub id: String,
+    pub name: String,
 }
 
 /// The colours a connection can be tagged with.
@@ -103,12 +114,68 @@ pub enum SslMode {
     Require,
 }
 
+/// A new id, unique enough for one person's list: the time in nanoseconds.
+fn new_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{nanos:x}")
+}
+
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        Self { id: format!("{nanos:x}"), name, color: None, read_only: false, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, kind }
+    }
+}
+
+/// Everything in the connections file: the groups, in the order they're
+/// listed, and the connections.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(default, rename = "group", skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
+    #[serde(default, rename = "connection")]
+    pub connections: Vec<Connection>,
+}
+
+impl Saved {
+    /// Adds a group at the end and returns its id.
+    pub fn add_group(&mut self, name: String) -> String {
+        let mut id = new_id();
+        // Two groups made within the same clock tick would share an id.
+        while self.groups.iter().any(|g| g.id == id) {
+            id.push('0');
+        }
+        self.groups.push(Group { id: id.clone(), name });
+        id
+    }
+
+    pub fn rename_group(&mut self, id: &str, name: String) {
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.name = name;
+        }
+    }
+
+    /// Moves a group one place up (`-1`) or down (`1`) the list; at an end it stays.
+    pub fn move_group(&mut self, id: &str, by: isize) {
+        let Some(from) = self.groups.iter().position(|g| g.id == id) else { return };
+        if let Some(to) = from.checked_add_signed(by).filter(|to| *to < self.groups.len()) {
+            self.groups.swap(from, to);
+        }
+    }
+
+    /// Removes a group; its connections stay, ungrouped, with their ids,
+    /// so their history, scripts and keyring entries stay theirs.
+    pub fn remove_group(&mut self, id: &str) {
+        self.groups.retain(|g| g.id != id);
+        for conn in self.connections.iter_mut().filter(|c| c.group.as_deref() == Some(id)) {
+            conn.group = None;
+        }
+    }
+
+    /// The group a connection is filed under, if it still exists.
+    pub fn group_of(&self, conn: &Connection) -> Option<&Group> {
+        conn.group.as_deref().and_then(|id| self.groups.iter().find(|g| g.id == id))
     }
 }
 
@@ -117,27 +184,26 @@ pub fn default_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("yadbc").join("connections.toml")
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct File {
-    #[serde(default, rename = "connection")]
-    connections: Vec<Connection>,
-}
-
-pub fn load(path: &Path) -> Result<Vec<Connection>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => toml::from_str::<File>(&text)
-            .map(|f| f.connections)
-            .map_err(|e| format!("{}: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+/// A missing file is an empty list. A connection filed under a group that
+/// isn't there, as after editing the file by hand, loads ungrouped.
+pub fn load(path: &Path) -> Result<Saved, String> {
+    let mut saved = match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str::<Saved>(&text).map_err(|e| format!("{}: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let groups: Vec<String> = saved.groups.iter().map(|g| g.id.clone()).collect();
+    for conn in &mut saved.connections {
+        conn.group = conn.group.take().filter(|id| groups.contains(id));
     }
+    Ok(saved)
 }
 
 /// Writes to a temporary file and renames it over the old one, so a crash
 /// mid-write never leaves a truncated file behind.
-pub fn save(path: &Path, connections: &[Connection]) -> Result<(), String> {
+pub fn save(path: &Path, saved: &Saved) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let text = toml::to_string(&File { connections: connections.to_vec() }).map_err(|e| e.to_string())?;
+    let text = toml::to_string(saved).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
@@ -199,8 +265,8 @@ mod tests {
     #[test]
     fn save_and_load_roundtrip() {
         let path = tmp("roundtrip");
-        assert_eq!(load(&path).unwrap(), vec![]); // missing file is an empty list
-        let list = vec![
+        assert_eq!(load(&path).unwrap(), Saved::default()); // missing file is an empty list
+        let connections = vec![
             Connection::new("local".into(), Kind::Postgres(ServerSettings::default())),
             Connection::new(
                 "staging".into(),
@@ -213,9 +279,68 @@ mod tests {
             Connection::new("insecure".into(), Kind::Postgres(ServerSettings { trust: Trust::Insecure, ..Default::default() })),
             Connection::new("file".into(), Kind::Sqlite { path: "/tmp/x.db".into() }),
         ];
-        save(&path, &list).unwrap();
-        assert_eq!(load(&path).unwrap(), list);
+        let mut saved = Saved { groups: vec![], connections };
+        let shop = saved.add_group("shop".into());
+        saved.connections[1].group = Some(shop);
+        save(&path, &saved).unwrap();
+        assert_eq!(load(&path).unwrap(), saved);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("driver = \"postgres\"") && !text.contains("password"), "{text}");
+    }
+
+    #[test]
+    fn files_from_before_groups_load_ungrouped() {
+        let path = tmp("before-groups");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let old = "[[connection]]\nid = \"1\"\nname = \"local\"\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
+        std::fs::write(&path, old).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!((saved.groups.len(), saved.connections[0].group.as_deref()), (0, None));
+        // No groups: the file is written as before.
+        save(&path, &saved).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn a_missing_group_loads_ungrouped() {
+        let path = tmp("missing-group");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let text = "[[connection]]\nid = \"1\"\nname = \"x\"\ngroup = \"gone\"\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(load(&path).unwrap().connections[0].group, None);
+    }
+
+    fn with_two_groups() -> (Saved, String, String) {
+        let mut saved = Saved::default();
+        let (a, b) = (saved.add_group("a".into()), saved.add_group("b".into()));
+        assert_ne!(a, b, "groups made in the same tick still differ");
+        let mut conn = Connection::new("prod".into(), Kind::Sqlite { path: "/p.db".into() });
+        (conn.group, conn.color, conn.read_only) = (Some(a.clone()), Some("red".into()), true);
+        saved.connections.push(conn);
+        (saved, a, b)
+    }
+
+    #[test]
+    fn groups_rename_and_reorder() {
+        let (mut saved, a, b) = with_two_groups();
+        saved.rename_group(&a, "shop".into());
+        saved.move_group(&a, 1);
+        let names = |s: &Saved| s.groups.iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&saved), ["b", "shop"]);
+        saved.move_group(&a, 1); // already last
+        saved.move_group(&b, -1); // already first
+        assert_eq!(names(&saved), ["b", "shop"]);
+        assert_eq!(saved.group_of(&saved.connections[0]).map(|g| g.name.as_str()), Some("shop"));
+    }
+
+    #[test]
+    fn removing_a_group_keeps_its_connections() {
+        let (mut saved, a, _) = with_two_groups();
+        let before = saved.connections[0].clone();
+        saved.remove_group(&a);
+        assert_eq!(saved.groups.len(), 1);
+        let after = &saved.connections[0];
+        assert_eq!(after.group, None);
+        assert_eq!((&after.id, &after.color, after.read_only), (&before.id, &before.color, before.read_only));
     }
 }

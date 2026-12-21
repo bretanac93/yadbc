@@ -106,6 +106,7 @@ impl SettingsView {
         });
         let names = connections::load(&connections::default_path())
             .unwrap_or_default()
+            .connections
             .into_iter()
             .map(|c| (c.id, c.name))
             .collect();
