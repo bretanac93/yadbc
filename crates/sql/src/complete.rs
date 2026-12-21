@@ -604,7 +604,7 @@ mod tests {
 
     fn table(name: &str, columns: &[&str]) -> Table {
         let columns = columns.iter().map(|c| Column { name: c.to_string(), data_type: "int4".into(), nullable: true, primary_key: false }).collect();
-        Table { name: name.into(), kind: TableKind::Table, columns, indexes: vec![], foreign_keys: vec![], triggers: vec![] }
+        Table { name: name.into(), kind: TableKind::Table, columns, indexes: vec![], foreign_keys: vec![], triggers: vec![], references: vec![] }
     }
 
     fn labels(sql: &str, schemas: &[Schema]) -> Vec<String> {

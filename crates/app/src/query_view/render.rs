@@ -1,6 +1,7 @@
 //! Drawing the query view.
 
 use super::*;
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::tooltip::Tooltip;
 
 impl Render for QueryView {
@@ -119,6 +120,9 @@ impl Render for QueryView {
                                     .on_action(cx.listener(|this, _: &ExtendLeft, _, cx| this.extend(0, -1, cx)))
                                     .on_action(cx.listener(|this, _: &ExtendRight, _, cx| this.extend(0, 1, cx)))
                                     .on_action(cx.listener(|this, _: &PreviewCell, window, cx| this.toggle_preview(window, cx)))
+                                    .on_action(cx.listener(|this, _: &FollowReference, window, cx| this.follow_selected(window, cx)))
+                                    .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
+                                    .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
                                     .child(crate::fonts::table(&self.table, cx))
                                     .into_any_element()),
                             })
@@ -250,6 +254,7 @@ impl QueryView {
                     .py_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
+                    .children(self.history_buttons(cx))
                     .child(view)
                     .child(div().flex_1())
                     .child(self.structure_actions(cx))
@@ -278,6 +283,7 @@ impl QueryView {
                 .py_1()
                 .border_b_1()
                 .border_color(cx.theme().border)
+                .children(self.history_buttons(cx))
                 .child(view)
                 .when(finished && !self.session.is_read_only(), |bar| {
                     bar.child(
@@ -290,6 +296,7 @@ impl QueryView {
                     )
                 })
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
+                .children(self.related_button(cx))
                 .map(|bar| match &b.pk {
                     None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
                         if self.session.is_read_only() { "Read-only connection" } else { "Read-only: no primary key" },
@@ -345,6 +352,60 @@ impl QueryView {
                         ),
                 )
                 .into_any_element(),
+        )
+    }
+
+    /// Back and Forward, once a link has been followed or another table opened.
+    fn history_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (back, forward) = (self.history.can_go_back(), self.history.can_go_forward());
+        if !back && !forward {
+            return None;
+        }
+        let keys = if cfg!(target_os = "macos") { ("Cmd+[", "Cmd+]") } else { ("Alt+Left", "Alt+Right") };
+        Some(
+            h_flex()
+                .child(
+                    Button::new("go-back")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ArrowLeft)
+                        .accessibility_label("Back")
+                        .tooltip(format!("Back ({})", keys.0))
+                        .disabled(!back)
+                        .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
+                )
+                .child(
+                    Button::new("go-forward")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ArrowRight)
+                        .accessibility_label("Forward")
+                        .tooltip(format!("Forward ({})", keys.1))
+                        .disabled(!forward)
+                        .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
+                ),
+        )
+    }
+
+    /// The selected row's related rows, while the table has foreign keys either way.
+    fn related_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if !self.has_links(cx) {
+            return None;
+        }
+        let row = Grid::selected_row(self.table.read(cx).selection());
+        let view = cx.entity().downgrade();
+        Some(
+            Button::new("related")
+                .small()
+                .ghost()
+                .label("Related")
+                .tooltip("Rows the selected row references, and rows that reference it (Alt+Enter opens the selected cell's)")
+                .disabled(row.is_none())
+                .dropdown_menu(move |menu, _, cx| {
+                    let (Some(row), Some(this)) = (row, view.upgrade()) else { return menu };
+                    let (outgoing, incoming) = this.read(cx).row_links(row, cx);
+                    navigation::link_menu(view.clone(), menu.max_w(px(480.)), outgoing, incoming)
+                }),
         )
     }
 

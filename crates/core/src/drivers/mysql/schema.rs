@@ -112,3 +112,14 @@ from (
 ) x
 order by 1, 2, 3, 4"
 );
+
+pub(crate) const FOREIGN_KEYS: &str = concat!(
+    "
+select k.table_schema, k.table_name, k.constraint_name, k.column_name,
+       k.referenced_table_schema, k.referenced_table_name, k.referenced_column_name
+from information_schema.key_column_usage k
+where k.referenced_table_name is not null and ",
+    user_schemas!("k.table_schema"),
+    "
+order by k.table_schema, k.table_name, k.constraint_name, k.ordinal_position"
+);
