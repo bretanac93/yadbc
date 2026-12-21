@@ -273,7 +273,7 @@ impl Shell {
         let recorder = saved.as_ref().zip(self.history.clone()).map(|(c, history)| Recorder { history, connection: c.id.clone() });
         let engine = engine(&session);
         let color = saved.as_ref().and_then(|c| c.color.clone());
-        let workspace = cx.new(|cx| Workspace::new(session, name.clone(), sql, saved.clone(), recorder, window, cx));
+        let workspace = cx.new(|cx| Workspace::new(session, sql, saved.clone(), recorder, window, cx));
         let close = cx.subscribe_in(&workspace, window, |this, workspace, _: &Back, window, cx| {
             if let Some(ix) = this.index_of(workspace) {
                 this.close(ix, window, cx);

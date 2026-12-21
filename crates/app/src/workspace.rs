@@ -64,7 +64,6 @@ enum Side {
 pub struct Workspace {
     /// The sidebar's connection; tabs get their own, forked from it.
     session: Session,
-    name: SharedString,
     /// The connection's colour tag, drawn across the top.
     color: Option<String>,
     sidebar: Entity<SchemaTree>,
@@ -95,7 +94,6 @@ impl EventEmitter<Reopen> for Workspace {}
 impl Workspace {
     pub fn new(
         session: Session,
-        name: SharedString,
         sql: Option<String>,
         saved: Option<yadbc_core::connections::Connection>,
         recorder: Option<Recorder>,
@@ -132,7 +130,6 @@ impl Workspace {
         });
         let mut this = Self {
             session,
-            name,
             color,
             sidebar,
             history,
@@ -484,17 +481,9 @@ impl Render for Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.close(i, window, cx))),
                 )
             }));
-        let connection = h_flex()
-            .gap_1()
-            .pl_3()
-            .pr_2()
-            .h(px(36.))
-            .text_sm()
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()));
         let sidebar = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
-            .child(connection)
             .child(div().flex_1().min_h_0().child(self.render_side(cx)));
         let header = h_flex()
             .gap_2()
