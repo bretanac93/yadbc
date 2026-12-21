@@ -9,6 +9,7 @@ mod connection_form;
 mod connections_view;
 mod fonts;
 mod history_panel;
+mod open_connections;
 mod query_view;
 mod schema_tree;
 mod scripts_panel;
@@ -21,6 +22,7 @@ mod workspace;
 use connections_view::{Connected, ConnectionsView};
 use settings_view::SettingsView;
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use std::sync::Arc;
 
@@ -62,6 +64,8 @@ impl AssetSource for Assets {
 }
 
 actions!(yadbc, [OpenSettings]);
+// ⌘1…9 (Alt+1…9 elsewhere): switch to that open connection.
+actions!(yadbc, [Connection1, Connection2, Connection3, Connection4, Connection5, Connection6, Connection7, Connection8, Connection9]);
 
 /// An error the user should be able to find later: printed, and kept in the
 /// app log that Settings shows.
@@ -71,7 +75,7 @@ pub fn report(message: impl AsRef<str>) {
     let _ = yadbc_core::log::append(&yadbc_core::log::path("app"), yadbc_core::history::now(), message);
 }
 
-/// A button that opens Settings, for the screens' headers.
+/// A button that opens Settings, at the end of the connection strip.
 pub fn settings_button(id: &'static str) -> impl IntoElement {
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
@@ -84,20 +88,44 @@ pub fn settings_button(id: &'static str) -> impl IntoElement {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
 }
 
+/// The connection strip's height; on macOS, the title bar's.
+const STRIP_HEIGHT: f32 = 40.;
+
 enum Screen {
+    /// Picking a connection to open: at start, after closing the last one, or from +.
     Connections(Entity<ConnectionsView>),
-    Query(Entity<Workspace>),
+    /// The active open connection's workspace; `open` isn't empty.
+    Query,
     /// Only while a command-line connection is being opened, or if it fails.
     Message(SharedString),
 }
 
-/// Holds whichever screen is showing and switches between them.
+/// An open connection: its workspace and what its chip in the strip shows.
+struct Open {
+    workspace: Entity<Workspace>,
+    name: SharedString,
+    color: Option<String>,
+    engine: &'static str,
+    /// The original session knows the default even when the saved database is blank.
+    initial_database: Option<String>,
+    /// The database switched to; `None` for the connection's own.
+    database: Option<SharedString>,
+    /// The saved connection it came from; `None` for one from the command line.
+    saved: Option<yadbc_core::connections::Connection>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// Holds the open connections and whichever screen is showing.
 struct Shell {
     screen: Screen,
+    /// Every open connection, in the strip's order. Each keeps its tabs while another shows.
+    open: Vec<Open>,
+    /// Which of `open` shows when the screen is `Query`.
+    active: usize,
     /// `None` if the history file couldn't be opened; queries still run.
     history: Option<Arc<History>>,
+    /// The connections screen's.
     _subscription: Option<Subscription>,
-    _reopen: Option<Subscription>,
     /// Shown over the screen, which keeps running beneath.
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Holds focus when nothing in a screen does, so app-wide keys like Ctrl+, still arrive.
@@ -110,16 +138,45 @@ struct Shell {
     dismissed_update: Option<String>,
 }
 
+/// The engine, as the strip names it.
+fn engine(session: &Session) -> &'static str {
+    match session {
+        Session::Pg(_) => "pg",
+        Session::Mysql(_) => "mysql",
+        Session::Sqlite(_) => "sqlite",
+        Session::Synthetic { .. } => "synthetic",
+    }
+}
+
 impl Shell {
-    /// Checks every second for SQL agents sent through the MCP server.
+    /// Checks every second for SQL agents sent through the MCP server, and
+    /// tells the server which connections are open.
     fn watch_inbox(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let sent = cx.background_executor().spawn(async { handoff::take(&handoff::inbox()) }).await;
+                let Ok(open) = this.update(cx, |this, _| this.published()) else { break };
+                let sent = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let inbox = handoff::inbox();
+                        // Failing that, the server sees nothing open and asks
+                        // for a connection by name: nothing is lost.
+                        if let Err(e) = handoff::publish_open(&inbox, &open) {
+                            eprintln!("couldn't list the open connections for agents: {e}");
+                        }
+                        handoff::pending(&inbox)
+                    })
+                    .await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    for (connection, text) in sent {
-                        this.received(connection, text, window, cx);
+                    if sent.is_empty() {
+                        return;
+                    }
+                    let open = this.published();
+                    for (path, note) in sent {
+                        if handoff::claim(&path, &note, &open) {
+                            this.received(note.connection, note.text, window, cx);
+                        }
                     }
                 });
                 if alive.is_err() {
@@ -130,13 +187,25 @@ impl Shell {
         .detach();
     }
 
-    /// SQL from an agent: after the open tab's when its connection is open, else
+    /// The open saved connections, for the MCP server; ones from the command line have no id.
+    fn published(&self) -> Vec<handoff::Open> {
+        let showing = matches!(self.screen, Screen::Query).then_some(self.active);
+        self.open
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let id = o.saved.as_ref()?.id.clone();
+                Some(handoff::Open { id, database: o.database.as_ref().map(ToString::to_string), active: showing == Some(i) })
+            })
+            .collect()
+    }
+
+    /// SQL from an agent: after the active tab's of its connection when that's open, else
     /// at the end of that connection's latest script, which opens on connecting.
     fn received(&mut self, connection: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Screen::Query(workspace) = &self.screen
-            && workspace.read(cx).is_connection(&connection)
-        {
-            workspace.update(cx, |w, cx| w.append_sql(text, window, cx));
+        if let Some(ix) = self.open.iter().position(|o| o.workspace.read(cx).is_connection(&connection)) {
+            self.activate(ix, window, cx);
+            self.open[ix].workspace.update(cx, |w, cx| w.append_sql(text, window, cx));
             window.activate_window();
             return;
         }
@@ -174,13 +243,14 @@ impl Shell {
     fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = cx.new(|cx| ConnectionsView::new(window, cx));
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
-            this.show_query(ev.session.clone(), ev.connection.name.clone().into(), None, Some(ev.connection.clone()), window, cx);
+            this.add(ev.session.clone(), ev.connection.name.clone().into(), None, Some(ev.connection.clone()), window, cx);
         }));
         self.screen = Screen::Connections(view);
         cx.notify();
     }
 
-    fn show_query(
+    /// Reuse an open workspace only while its saved settings still match.
+    fn add(
         &mut self,
         session: Session,
         name: SharedString,
@@ -189,29 +259,104 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use open_connections::Destination;
+        let destination = open_connections::destination(self.open.iter().map(|o| o.saved.as_ref()), saved.as_ref());
+        let index = match destination {
+            Destination::Activate(i) => return self.activate(i, window, cx),
+            Destination::Replace(i) => {
+                if !self.open[i].workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
+                    self.notice = Some("Still using the previous connection. Save or discard edits, then reconnect.".into());
+                    return self.activate(i, window, cx);
+                }
+                self.open[i] = self.new_open(session, name, sql, saved, window, cx);
+                i
+            }
+            Destination::New => {
+                let open = self.new_open(session, name, sql, saved, window, cx);
+                self.open.push(open);
+                self.open.len() - 1
+            }
+        };
+        self.activate(index, window, cx);
+    }
+
+    fn new_open(
+        &mut self,
+        session: Session,
+        name: SharedString,
+        sql: Option<String>,
+        saved: Option<yadbc_core::connections::Connection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Open {
         // History and scripts belong to a saved connection.
         let recorder = saved.as_ref().zip(self.history.clone()).map(|(c, history)| Recorder { history, connection: c.id.clone() });
-        let (name_for_reopen, saved_for_reopen) = (name.clone(), saved.clone());
-        let view = cx.new(|cx| Workspace::new(session, name, sql, saved, recorder, window, cx));
-        self._subscription = Some(cx.subscribe_in(&view, window, |this, _, _: &Back, window, cx| {
-            this.show_connections(window, cx);
-        }));
-        // Another database on the same server: the same connection, opened again.
-        let (name, saved) = (name_for_reopen, saved_for_reopen);
-        self._reopen = Some(cx.subscribe_in(&view, window, move |this, _, ev: &workspace::Reopen, window, cx| {
-            this.show_query(ev.0.clone(), name.clone(), None, saved.clone(), window, cx);
-        }));
-        self.screen = Screen::Query(view);
+        let engine = engine(&session);
+        let initial_database = session.database();
+        let color = saved.as_ref().and_then(|c| c.color.clone());
+        let workspace = cx.new(|cx| Workspace::new(session, sql, saved.clone(), recorder, window, cx));
+        let close = cx.subscribe_in(&workspace, window, |this, workspace, _: &Back, window, cx| {
+            if let Some(ix) = this.index_of(workspace) {
+                this.close(ix, window, cx);
+            }
+        });
+        // Another database on the same server: the same connection, opened again in its place.
+        let reopen = cx.subscribe_in(&workspace, window, |this, workspace, ev: &workspace::Reopen, window, cx| {
+            let Some(ix) = this.index_of(workspace) else { return };
+            let (name, saved) = (this.open[ix].name.clone(), this.open[ix].saved.clone());
+            if !workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
+                return this.activate(ix, window, cx);
+            }
+            let mut next = this.new_open(ev.session.clone(), name, None, saved, window, cx);
+            next.initial_database = this.open[ix].initial_database.take();
+            next.database = open_connections::database_override(next.initial_database.as_deref(), &ev.database).map(Into::into);
+            this.open[ix] = next;
+            this.activate(ix, window, cx);
+        });
+        Open { workspace, name, color, engine, initial_database, database: None, saved, _subscriptions: [close, reopen] }
+    }
+
+    fn index_of(&self, workspace: &Entity<Workspace>) -> Option<usize> {
+        self.open.iter().position(|o| o.workspace == *workspace)
+    }
+
+    /// Shows the open connection at `ix`.
+    fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.open.get(ix) else { return };
+        self.active = ix;
+        self.screen = Screen::Query;
+        self._subscription = None;
+        open.workspace.update(cx, |w, cx| w.focus(window, cx));
         cx.notify();
+    }
+
+    /// Closes the open connection at `ix`, dropping its tabs and their
+    /// connections. The workspace has already checked for unsaved edits.
+    fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.open.len() {
+            return;
+        }
+        self.open.remove(ix);
+        match open_connections::after_close(self.active, ix, self.open.len()) {
+            Some(next) if matches!(self.screen, Screen::Query) => self.activate(next, window, cx),
+            Some(next) => {
+                self.active = next;
+                cx.notify();
+            }
+            None => self.show_connections(window, cx),
+        }
     }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match (&self.settings, &self.screen) {
             (Some((view, _)), _) => view.clone().into_any_element(),
             (None, Screen::Connections(view)) => view.clone().into_any_element(),
-            (None, Screen::Query(view)) => view.clone().into_any_element(),
+            (None, Screen::Query) => match self.open.get(self.active) {
+                Some(open) => open.workspace.clone().into_any_element(),
+                None => div().into_any_element(),
+            },
             (None, Screen::Message(text)) => div().p_6().child(text.clone()).into_any_element(),
         };
         let notice = self.notice.clone().map(|text| {
@@ -241,9 +386,211 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .child(self.render_top(window, cx))
             .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
             .child(div().flex_1().min_h_0().child(body))
+            .map(|el| on_connection_keys(el, cx))
+    }
+}
+
+/// The key that switches to the `n`th open connection, as tooltips show it.
+fn connection_key(n: usize) -> String {
+    if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Alt+{n}") }
+}
+
+fn on_connection_keys(el: Div, cx: &mut Context<Shell>) -> Div {
+    el.on_action(cx.listener(|this, _: &Connection1, window, cx| this.activate(0, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection2, window, cx| this.activate(1, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection3, window, cx| this.activate(2, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection4, window, cx| this.activate(3, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection5, window, cx| this.activate(4, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection6, window, cx| this.activate(5, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection7, window, cx| this.activate(6, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection8, window, cx| this.activate(7, window, cx)))
+        .on_action(cx.listener(|this, _: &Connection9, window, cx| this.activate(8, window, cx)))
+}
+
+impl Shell {
+    /// One chip per open connection, then + to open another. Chips that don't
+    /// fit shrink to initials, then go to a "more" menu (see `open_connections::fit`).
+    /// The bar across the top: the connection strip, except while Settings
+    /// shows. On macOS it is the window's title bar, beside the traffic lights.
+    fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.settings.is_none().then(|| self.render_strip(window, cx).into_any_element());
+        let (bg, border) = (cx.theme().secondary, cx.theme().border);
+        if cfg!(target_os = "macos") {
+            gpui_kit::component::TitleBar::new().h(px(STRIP_HEIGHT)).bg(bg).border_color(border).children(strip).into_any_element()
+        } else {
+            div().flex_shrink_0().when(strip.is_some(), |d| d.h(px(STRIP_HEIGHT)).flex().bg(bg).border_b_1().border_color(border)).children(strip).into_any_element()
+        }
+    }
+
+    fn render_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+        use gpui_kit::component::{h_flex, Icon, IconName, Sizable as _};
+        use open_connections::{Chip, Sizes};
+
+        let active = matches!(self.screen, Screen::Query).then_some(self.active);
+        // Text widths are estimated, not measured: close enough to decide when to shrink.
+        let labeled: Vec<f32> = self
+            .open
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let name = o.name.chars().count() + o.database.as_ref().map_or(0, |d| d.chars().count() + 3);
+                44.0 + 7.5 * name as f32 + 6.5 * o.engine.len() as f32 + if active == Some(i) { 28.0 } else { 0.0 }
+            })
+            .collect();
+        let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
+        // While picking, a "New connection" tab stands where the new one will open.
+        let picking = matches!(self.screen, Screen::Connections(_));
+        // Less the + button, the theme and settings buttons, that tab, and on
+        // macOS the traffic lights.
+        let lights = if cfg!(target_os = "macos") { 80.0 } else { 0.0 };
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - lights - if picking { 180.0 } else { 0.0 };
+        let chips = open_connections::fit(&labeled, active, sizes, room);
+
+        let theme = cx.theme();
+        let (muted, border, background) = (theme.muted_foreground, theme.border, theme.background);
+        let dot = |color: Option<Hsla>| div().flex_shrink_0().size(px(8.)).rounded_full().when_some(color, |d, c| d.bg(c)).when(color.is_none(), |d| d.border_1().border_color(muted));
+        let mut strip = h_flex().id("connections").flex_1().h_full().min_w_0().px_2().gap_1();
+        let mut more = vec![];
+        for (i, (open, chip)) in self.open.iter().zip(&chips).enumerate() {
+            let color = open.color.as_deref().and_then(|c| theme::tag(c, cx));
+            let hint = match i {
+                0..=8 => format!("{} · {} ({})", open.name, open.engine, connection_key(i + 1)),
+                _ => format!("{} · {}", open.name, open.engine),
+            };
+            let pick = cx.listener(move |this, _, window, cx| this.activate(i, window, cx));
+            strip = match chip {
+                Chip::Labeled if active == Some(i) => strip.child(
+                    h_flex()
+                        .h(px(30.))
+                        .max_w(px(260.))
+                        .min_w_0()
+                        .pl_2p5()
+                        .pr_1()
+                        .gap_1p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(border)
+                        .bg(background)
+                        .child(dot(color))
+                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(open.name.clone()))
+                        .children(open.database.clone().map(|d| div().flex_shrink_0().text_color(muted).child(format!("/ {d}"))))
+                        .child(div().text_xs().text_color(muted).child(open.engine))
+                        .child(
+                            Button::new(("close-connection", i))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label(format!("Close {}", open.name))
+                                .tooltip("Close connection")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    // The workspace checks for unsaved edits, then asks to be closed.
+                                    let workspace = this.open.get(i).map(|o| o.workspace.clone());
+                                    if let Some(w) = workspace {
+                                        w.update(cx, |w, cx| w.close_connection(window, cx));
+                                    }
+                                })),
+                        ),
+                ),
+                Chip::Labeled => strip.child(
+                    Button::new(("connection", i))
+                        .ghost()
+                        .small()
+                        .max_w(px(260.))
+                        .tooltip(hint)
+                        .on_click(pick)
+                        .child(h_flex().min_w_0().gap_1p5().child(dot(color)).child(div().min_w_0().truncate().child(open.name.clone())).children(open.database.clone().map(|d| div().flex_shrink_0().text_color(muted).child(format!("/ {d}")))).child(div().text_xs().text_color(muted).child(open.engine))),
+                ),
+                Chip::Initials => strip.child(
+                    Button::new(("connection", i))
+                        .ghost()
+                        .small()
+                        .accessibility_label(open.name.clone())
+                        .tooltip(hint)
+                        .on_click(pick)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(22.))
+                                .rounded_sm()
+                                .border_2()
+                                .border_color(color.unwrap_or(muted))
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .child(open_connections::initials(&open.name)),
+                        ),
+                ),
+                Chip::More => {
+                    more.push((i, open.name.clone()));
+                    strip
+                }
+            };
+        }
+        if !more.is_empty() {
+            let shell = cx.entity().downgrade();
+            strip = strip.child(Button::new("more-connections").ghost().small().label(format!("{} more", more.len())).dropdown_caret(true).dropdown_menu(move |mut menu, _, _| {
+                for (i, name) in &more {
+                    let (i, shell) = (*i, shell.clone());
+                    menu = menu.item(PopupMenuItem::new(name.clone()).on_click(move |_, window, cx| {
+                        let _ = shell.update(cx, |this, cx| this.activate(i, window, cx));
+                    }));
+                }
+                menu
+            }));
+        }
+        if picking {
+            let back = !self.open.is_empty();
+            strip = strip.child(
+                h_flex()
+                    .id("new-connection-tab")
+                    .h(px(30.))
+                    .pl_2p5()
+                    .when(back, |el| el.pr_1())
+                    .when(!back, |el| el.pr_2p5())
+                    .gap_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(background)
+                    .child(Icon::new(IconName::Plus).xsmall().text_color(muted))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("New connection"))
+                    .when(back, |el| {
+                        el.child(
+                            Button::new("close-new-connection")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .accessibility_label("Close New connection")
+                                .tooltip("Back to the open connection")
+                                .on_click(cx.listener(|this, _, window, cx| this.activate(this.active, window, cx))),
+                        )
+                    }),
+            );
+        }
+        strip.child(
+            Button::new("open-connection")
+                .ghost()
+                .small()
+                .icon(IconName::Plus)
+                .accessibility_label("Open another connection")
+                .tooltip("Open another connection")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    // Already picking: keep what's typed in the form.
+                    if !picking {
+                        this.show_connections(window, cx);
+                    }
+                })),
+        )
+        .child(div().flex_1())
+        .child(crate::theme::picker("theme-strip"))
+        .child(settings_button("settings-strip"))
     }
 }
 
@@ -296,6 +643,22 @@ fn main() {
             default_hook(info);
         }));
         cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," }, OpenSettings, None)]);
+        let switch = if cfg!(target_os = "macos") {
+            ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9"]
+        } else {
+            ["alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9"]
+        };
+        cx.bind_keys([
+            KeyBinding::new(switch[0], Connection1, None),
+            KeyBinding::new(switch[1], Connection2, None),
+            KeyBinding::new(switch[2], Connection3, None),
+            KeyBinding::new(switch[3], Connection4, None),
+            KeyBinding::new(switch[4], Connection5, None),
+            KeyBinding::new(switch[5], Connection6, None),
+            KeyBinding::new(switch[6], Connection7, None),
+            KeyBinding::new(switch[7], Connection8, None),
+            KeyBinding::new(switch[8], Connection9, None),
+        ]);
         theme::init(cx);
         vim::init(cx);
         // Ctrl+Enter runs the statement under the cursor; this runs everything.
@@ -330,11 +693,21 @@ fn main() {
             KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
         ]);
         let start = parse_args(cx);
+        let base = if cfg!(target_os = "macos") {
+            // The connection strip is the title bar, the traffic lights centred in it.
+            let mut options = gpui_kit::component::TitleBar::window_options();
+            if let Some(titlebar) = &mut options.titlebar {
+                titlebar.traffic_light_position = Some(point(px(12.), px((STRIP_HEIGHT - 16.) / 2.)));
+            }
+            options
+        } else {
+            WindowOptions::default()
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),
             // Matches the desktop entry, so Linux docks show the right icon.
             app_id: Some("com.cesarbretana.yadbc".into()),
-            ..Default::default()
+            ..base
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("yadbc");
@@ -353,9 +726,10 @@ fn main() {
                 .detach();
                 let mut shell = Shell {
                     screen: Screen::Message("Connecting…".into()),
+                    open: vec![],
+                    active: 0,
                     history,
                     _subscription: None,
-                    _reopen: None,
                     settings: None,
                     focus: cx.focus_handle(),
                     notice: None,
@@ -373,7 +747,7 @@ fn main() {
                             let result = task.await;
                             let _ = this.update_in(cx, |this, window, cx| match result {
                                 // Benchmark runs stay out of the history.
-                                Ok(session) => this.show_query(session, title.into(), Some(sql), None, window, cx),
+                                Ok(session) => this.add(session, title.into(), Some(sql), None, window, cx),
                                 Err(e) => {
                                     this.screen = Screen::Message(format!("Couldn't connect: {e}").into());
                                     cx.notify();

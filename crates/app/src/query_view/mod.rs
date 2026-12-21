@@ -404,6 +404,16 @@ impl QueryView {
         }));
     }
 
+    /// Whether the script is safe to close, including when it needed no write.
+    pub fn flush_script(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((_, saved)) = &self.script else { return true };
+        if self.editor.read(cx).value().as_ref() == saved || self.save_script(cx) {
+            return true;
+        }
+        cx.notify();
+        false
+    }
+
     /// Writes the script if the text changed; true if it wrote.
     pub fn save_script(&mut self, cx: &mut App) -> bool {
         let text = self.editor.read(cx).value().to_string();

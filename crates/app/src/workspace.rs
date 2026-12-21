@@ -33,12 +33,15 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Asks the shell to go back to the connections screen.
+/// Asks the shell to close this connection.
 pub struct Back;
 
 /// Asks the shell to open the workspace again on this session: the same
 /// connection, another database.
-pub struct Reopen(pub Session);
+pub struct Reopen {
+    pub session: Session,
+    pub database: String,
+}
 
 type DatabasePicker = Entity<gpui_kit::component::select::SelectState<Vec<SharedString>>>;
 
@@ -58,10 +61,12 @@ enum Side {
     Scripts,
 }
 
+/// The editor's tab header's height.
+const HEADER: f32 = 36.;
+
 pub struct Workspace {
     /// The sidebar's connection; tabs get their own, forked from it.
     session: Session,
-    name: SharedString,
     /// The connection's colour tag, drawn across the top.
     color: Option<String>,
     sidebar: Entity<SchemaTree>,
@@ -92,7 +97,6 @@ impl EventEmitter<Reopen> for Workspace {}
 impl Workspace {
     pub fn new(
         session: Session,
-        name: SharedString,
         sql: Option<String>,
         saved: Option<yadbc_core::connections::Connection>,
         recorder: Option<Recorder>,
@@ -129,7 +133,6 @@ impl Workspace {
         });
         let mut this = Self {
             session,
-            name,
             color,
             sidebar,
             history,
@@ -364,7 +367,7 @@ impl Workspace {
         self._switching = Some(cx.spawn(async move |this, cx| {
             let result = session.with_database(&database).await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(session) => cx.emit(Reopen(session)),
+                Ok(session) => cx.emit(Reopen { session, database: database.clone() }),
                 Err(e) => {
                     this.switch_error = Some(format!("Couldn't open {database}: {e}"));
                     cx.notify();
@@ -373,11 +376,24 @@ impl Workspace {
         }));
     }
 
-    /// Back to the connections screen, unless a tab has unsaved edits: that tab shows instead.
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
-            Some(ix) => self.activate(ix, window, cx),
-            None => cx.emit(Back),
+    /// Focuses the active tab's editor, as on coming back to this connection.
+    pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate(self.active, window, cx);
+    }
+
+    /// Flush pending script saves before another workspace restores the same files.
+    pub fn can_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.update(cx, |t, cx| t.unsaved(cx) || !t.flush_script(cx))) {
+            self.activate(ix, window, cx);
+            return false;
+        }
+        true
+    }
+
+    /// Asks the shell to close this connection once its edits are safe.
+    pub fn close_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_replace(window, cx) {
+            cx.emit(Back);
         }
     }
 
@@ -415,7 +431,8 @@ impl Workspace {
 
 impl Workspace {
     /// Schema, History and Scripts, with a switch when there's more than the schema.
-    fn render_side(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// `top`: the editor's tab header's height, so the switch lines up with it.
+    fn render_side(&self, top: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let mut sides = vec![(Side::Schema, "Schema", self.sidebar.clone().into_any_element())];
         if let Some(history) = &self.history {
             sides.push((Side::History, "History", history.clone().into_any_element()));
@@ -445,7 +462,9 @@ impl Workspace {
         let body = sides.into_iter().nth(selected).map(|(.., el)| el);
         v_flex()
             .size_full()
-            .child(div().px_2().pt_2().child(switch))
+            // Level with the editor's tabs, which sit at the bottom of the header;
+            // a sidebar dragged too narrow for the labels clips the switch.
+            .child(h_flex().flex_shrink_0().h(top).px_2().pb(px(3.)).items_end().overflow_hidden().child(switch))
             .child(div().flex_1().min_h_0().children(body))
             .into_any_element()
     }
@@ -475,32 +494,17 @@ impl Render for Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.close(i, window, cx))),
                 )
             }));
-        let connection = h_flex()
-            .gap_1()
-            .px_2()
-            .h(px(36.))
-            .text_sm()
-            .child(
-                Button::new("back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .accessibility_label("Back to connections")
-                    .tooltip("Back to connections")
-                    .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
-            )
-            .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(self.name.clone()))
-            .child(crate::theme::picker("theme-workspace"))
-            .child(crate::settings_button("settings-workspace"));
+        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
+        // The header, under the colour tag when there is one.
+        let top = px(if tag.is_some() { HEADER + 3. } else { HEADER });
         let sidebar = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
-            .child(connection)
-            .child(div().flex_1().min_h_0().child(self.render_side(cx)));
+            .child(div().flex_1().min_h_0().child(self.render_side(top, cx)));
         let header = h_flex()
             .gap_2()
             .px_3()
-            .h(px(36.))
+            .h(px(HEADER))
             .children(self.databases.as_ref().map(|picker| {
                 div().w(px(180.)).child(
                     gpui_kit::component::select::Select::new(picker).small().accessibility_label("Database"),
@@ -537,7 +541,6 @@ impl Render for Workspace {
                 .child(self.error.clone().unwrap_or_else(|| "Connecting…".into()))
                 .into_any_element(),
         };
-        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
         let main = v_flex()
             .size_full()
             .when_some(tag, |main, color| main.child(div().flex_shrink_0().h(px(3.)).bg(color)))
@@ -555,7 +558,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .child(
                 h_resizable("workspace-layout")
-                    .child(resizable_panel().size(px(220.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
+                    .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
                     .child(main.into_any_element()),
             )
     }

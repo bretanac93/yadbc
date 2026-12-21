@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(labels("select * from audit.|", &schemas), ["users"]);
         // The statement's tables' columns come first; others need a prefix.
         assert_eq!(labels("select | from orders", &schemas)[..3], ["id", "total", "user_id"]);
-        assert!(labels("select e| from orders", &schemas).contains(&"email".to_string()));
+        assert!(labels("select e| from orders", &schemas).iter().any(|name| name == "email"));
         // CTEs are tables here.
         assert_eq!(labels("with recent as (select 1) select * from rec|", &schemas)[0], "recent");
         assert_eq!(labels("select * from orders o, users u where u.|  ", &schemas), ["id", "email"]);
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(labels(&format!("{cte}select r.| from recent r"), &schemas), ["id", "count", "email", "amount"]);
         assert_eq!(labels(&format!("{cte}select recent.| from recent"), &schemas)[0], "id");
         assert_eq!(labels("select s.| from (select id, total * 2 as twice from orders) s", &schemas), ["id", "twice"]);
-        assert!(labels("select | from (select user_id as who from orders) s", &schemas).contains(&"who".to_string()));
+        assert!(labels("select | from (select user_id as who from orders) s", &schemas).iter().any(|name| name == "who"));
         let detail = |sql: &str, label: &str| {
             let at = sql.find('|').unwrap();
             complete(&sql.replace('|', ""), at, true, &schemas, Dialect::POSTGRES).items.into_iter().find(|s| s.label == label).map(|s| s.detail)

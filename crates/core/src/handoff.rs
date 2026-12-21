@@ -20,6 +20,22 @@ pub fn inbox() -> PathBuf {
 /// The file the running app touches on each check.
 const ALIVE: &str = ".alive";
 
+/// The file where the running app lists its open connections.
+const OPEN: &str = ".open.json";
+
+/// A connection open in the app, as the MCP server sees it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Open {
+    /// The saved connection's id.
+    pub id: String,
+    /// The database switched to in the app; `None` for the connection's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// The one showing.
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// The app counts as running if it checked the inbox this recently.
 const ALIVE_FOR: Duration = Duration::from_secs(5);
 
@@ -36,12 +52,37 @@ pub fn append_to(existing: &str, text: &str) -> String {
     if existing.is_empty() { text.to_string() } else { format!("{existing}\n\n{text}") }
 }
 
-/// Asks the running app to append `text` to `connection`'s (an id) open scratchpad.
-pub fn send(inbox: &Path, connection: &str, text: &str) -> Result<(), String> {
+/// A closed connection can only open its default database. A switched
+/// database must be open before its scratchpad can receive SQL.
+pub fn matches_database(database: Option<&str>, current: Option<&Open>) -> bool {
+    database == current.and_then(|o| o.database.as_deref())
+}
+
+/// A scratchpad entry waiting for its target database.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Note {
+    /// Saved connection id.
+    pub connection: String,
+    /// Database override at the time the agent chose its target.
+    pub database: Option<String>,
+    /// SQL with its attribution.
+    pub text: String,
+}
+
+/// Queues SQL for the app. A separate extension keeps older apps from
+/// interpreting a database-specific note as an unrestricted one.
+///
+/// # Errors
+/// Returns an error if the note cannot be written or published.
+pub fn send(inbox: &Path, connection: &str, database: Option<&str>, text: &str) -> Result<(), String> {
     std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let note = inbox.join(format!("{nanos}-{}.note", std::process::id()));
-    std::fs::write(&note, format!("{connection}\n{text}")).map_err(|e| e.to_string())
+    let note = inbox.join(format!("{nanos}-{}.sql-note", std::process::id()));
+    let tmp = note.with_extension("tmp");
+    let entry = Note { connection: connection.into(), database: database.map(str::to_owned), text: text.into() };
+    let bytes = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, note).map_err(|e| e.to_string())
 }
 
 /// Appends `text` to the latest script in `dir` (a new one if there's none),
@@ -69,22 +110,53 @@ pub fn mark_alive(inbox: &Path) {
     let _ = std::fs::create_dir_all(inbox).and_then(|()| std::fs::write(inbox.join(ALIVE), ""));
 }
 
-/// What was sent since the last call, oldest first, as (connection id, text);
-/// the notes are removed. Also marks the app as running.
-pub fn take(inbox: &Path) -> Vec<(String, String)> {
+/// Reads pending SQL oldest first. The app claims each file only after
+/// checking the live workspace, since a switch can finish during this read.
+pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
     mark_alive(inbox);
     let Ok(entries) = std::fs::read_dir(inbox) else { return vec![] };
-    let mut notes: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "note")).collect();
+    let mut notes: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("note" | "sql-note")))
+        .collect();
     notes.sort();
-    notes
-        .into_iter()
-        .filter_map(|note| {
-            let text = std::fs::read_to_string(&note).ok()?;
-            std::fs::remove_file(&note).ok()?;
-            let (connection, text) = text.split_once('\n')?;
-            Some((connection.to_string(), text.to_string()))
-        })
-        .collect()
+    notes.into_iter().filter_map(|path| {
+        let contents = std::fs::read_to_string(&path).ok()?;
+        let note = if path.extension()?.to_str()? == "note" {
+            let (id, text) = contents.split_once('\n')?;
+            Note { connection: id.into(), database: None, text: text.into() }
+        } else {
+            serde_json::from_str(&contents).ok()?
+        };
+        Some((path, note))
+    }).collect()
+}
+
+/// Only one app can claim a note, and only while its target matches.
+pub fn claim(path: &Path, note: &Note, open: &[Open]) -> bool {
+    let current = open.iter().find(|o| o.id == note.connection);
+    matches_database(note.database.as_deref(), current) && std::fs::remove_file(path).is_ok()
+}
+
+/// Lists the app's open connections for the MCP server. Written whole, then
+/// renamed, so the server never reads half of it.
+///
+/// # Errors
+/// Returns an error if the list cannot be serialized, written or renamed.
+pub fn publish_open(inbox: &Path, open: &[Open]) -> Result<(), String> {
+    std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(open).map_err(|e| e.to_string())?;
+    let tmp = inbox.join(format!("{OPEN}.{}", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, inbox.join(OPEN)).map_err(|e| e.to_string())
+}
+
+/// The connections open in the app: none when it isn't running, whatever
+/// it last wrote.
+pub fn open_in_app(inbox: &Path) -> Vec<Open> {
+    if !app_running(inbox) {
+        return vec![];
+    }
+    std::fs::read_to_string(inbox.join(OPEN)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
 }
 
 /// Whether the app checked the inbox in the last few seconds.
@@ -129,10 +201,26 @@ mod tests {
         assert!(!app_running(&inbox));
         mark_alive(&inbox);
         assert!(app_running(&inbox), "a server that just started the app sees it running");
-        send(&inbox, "c1", "-- a\nselect 1\n").unwrap();
-        send(&inbox, "c2", "-- b\nselect 2\n").unwrap();
-        assert_eq!(take(&inbox), [("c1".to_string(), "-- a\nselect 1\n".to_string()), ("c2".to_string(), "-- b\nselect 2\n".to_string())]);
-        assert_eq!(take(&inbox), []);
+        std::fs::write(inbox.join("0.note"), "c1\n-- a\nselect 1\n").unwrap();
+        send(&inbox, "c2", Some("archive"), "-- b\nselect 2\n").unwrap();
+        let notes = pending(&inbox);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].1.connection, "c1");
+        assert_eq!(notes[0].1.text, "-- a\nselect 1\n");
+        assert_eq!(notes[0].1.database, None);
+        let note = &notes[1].1;
+        assert_eq!(note.connection, "c2");
+        assert_eq!(note.text, "-- b\nselect 2\n");
+        assert_eq!(note.database.as_deref(), Some("archive"));
+        assert!(claim(&notes[0].0, &notes[0].1, &[]));
+        let path = &notes[1].0;
+        assert!(!claim(path, note, &[]));
+        let mut open = [Open { id: "c2".into(), database: None, active: true }];
+        assert!(!claim(path, note, &open));
+        open[0].database = Some("archive".into());
+        assert!(claim(path, note, &open));
+        assert!(!claim(path, note, &open));
+        assert!(pending(&inbox).is_empty());
         assert!(app_running(&inbox));
         // No scripts yet: a new one; then the same one grows.
         let first = append_to_latest(&dir, "-- a\nselect 1\n").unwrap();
@@ -140,5 +228,32 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "-- a\nselect 1\n\n-- b\nselect 2\n");
         assert_eq!(scripts::open_tabs(&dir), [first]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scratchpad_waits_for_the_pinned_database() {
+        let current = Open { id: "c".into(), database: Some("archive".into()), active: false };
+        assert!(matches_database(Some("archive"), Some(&current)));
+        assert!(!matches_database(Some("other"), Some(&current)));
+        assert!(!matches_database(None, Some(&current)));
+        assert!(!matches_database(Some("archive"), None));
+        assert!(matches_database(None, None));
+    }
+
+    #[test]
+    fn open_connections_show_only_while_the_app_runs() {
+        let inbox = std::env::temp_dir().join(format!("yadbc-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inbox);
+        let open = [
+            Open { id: "billing".into(), database: None, active: false },
+            Open { id: "orders".into(), database: Some("analytics".into()), active: true },
+        ];
+        publish_open(&inbox, &open).unwrap();
+        assert_eq!(open_in_app(&inbox), [], "not running: nothing open");
+        mark_alive(&inbox);
+        assert_eq!(open_in_app(&inbox), open);
+        publish_open(&inbox, &[]).unwrap();
+        assert_eq!(open_in_app(&inbox), []);
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 }
