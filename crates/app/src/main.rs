@@ -88,6 +88,9 @@ pub fn settings_button(id: &'static str) -> impl IntoElement {
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
 }
 
+/// The connection strip's height; on macOS, the title bar's.
+const STRIP_HEIGHT: f32 = 40.;
+
 enum Screen {
     /// Picking a connection to open: at start, after closing the last one, or from +.
     Connections(Entity<ConnectionsView>),
@@ -359,9 +362,9 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .child(self.render_top(window, cx))
             .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
-            .when(self.settings.is_none(), |el| el.child(self.render_strip(window, cx)))
             .child(div().flex_1().min_h_0().child(body))
             .map(|el| on_connection_keys(el, cx))
     }
@@ -387,6 +390,18 @@ fn on_connection_keys(el: Div, cx: &mut Context<Shell>) -> Div {
 impl Shell {
     /// One chip per open connection, then + to open another. Chips that don't
     /// fit shrink to initials, then go to a "more" menu (see `open_connections::fit`).
+    /// The bar across the top: the connection strip, except while Settings
+    /// shows. On macOS it is the window's title bar, beside the traffic lights.
+    fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let strip = self.settings.is_none().then(|| self.render_strip(window, cx).into_any_element());
+        let (bg, border) = (cx.theme().secondary, cx.theme().border);
+        if cfg!(target_os = "macos") {
+            gpui_kit::component::TitleBar::new().h(px(STRIP_HEIGHT)).bg(bg).border_color(border).children(strip).into_any_element()
+        } else {
+            div().flex_shrink_0().when(strip.is_some(), |d| d.h(px(STRIP_HEIGHT)).flex().bg(bg).border_b_1().border_color(border)).children(strip).into_any_element()
+        }
+    }
+
     fn render_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -407,14 +422,16 @@ impl Shell {
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
         // While picking, a "New connection" tab stands where the new one will open.
         let picking = matches!(self.screen, Screen::Connections(_));
-        // Less the + button, the theme and settings buttons, and that tab.
-        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - if picking { 180.0 } else { 0.0 };
+        // Less the + button, the theme and settings buttons, that tab, and on
+        // macOS the traffic lights.
+        let lights = if cfg!(target_os = "macos") { 80.0 } else { 0.0 };
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - lights - if picking { 180.0 } else { 0.0 };
         let chips = open_connections::fit(&labeled, active, sizes, room);
 
         let theme = cx.theme();
         let (muted, border, background) = (theme.muted_foreground, theme.border, theme.background);
         let dot = |color: Option<Hsla>| div().flex_shrink_0().size(px(8.)).rounded_full().when_some(color, |d, c| d.bg(c)).when(color.is_none(), |d| d.border_1().border_color(muted));
-        let mut strip = h_flex().id("connections").flex_shrink_0().h(px(40.)).px_2().gap_1().bg(theme.secondary).border_b_1().border_color(border);
+        let mut strip = h_flex().id("connections").flex_1().h_full().min_w_0().px_2().gap_1();
         let mut more = vec![];
         for (i, (open, chip)) in self.open.iter().zip(&chips).enumerate() {
             let color = open.color.as_deref().and_then(|c| theme::tag(c, cx));
@@ -652,11 +669,21 @@ fn main() {
             KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
         ]);
         let start = parse_args(cx);
+        let base = if cfg!(target_os = "macos") {
+            // The connection strip is the title bar, the traffic lights centred in it.
+            let mut options = gpui_kit::component::TitleBar::window_options();
+            if let Some(titlebar) = &mut options.titlebar {
+                titlebar.traffic_light_position = Some(point(px(12.), px((STRIP_HEIGHT - 16.) / 2.)));
+            }
+            options
+        } else {
+            WindowOptions::default()
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1400.), px(900.)), cx)),
             // Matches the desktop entry, so Linux docks show the right icon.
             app_id: Some("com.cesarbretana.yadbc".into()),
-            ..Default::default()
+            ..base
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("yadbc");
