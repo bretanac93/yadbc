@@ -1,0 +1,40 @@
+name: Bug report
+description: Report something that went wrong in yadbc.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Remove credentials, connection strings and private data from queries, logs and screenshots before posting.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include a small schema and query with synthetic data if helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Include the error message or a screenshot if you have one.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: yadbc version and operating system
+      placeholder: yadbc 1.2.0 on macOS 15.5
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: Database engine and version
+      description: Leave blank if the issue happens without a database.
+      placeholder: PostgreSQL 17.4

@@ -1,0 +1,23 @@
+name: Feature request
+description: Suggest a new feature or an improvement to yadbc.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and what gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: What would make this easier?
+      description: A concrete example helps. Use synthetic data and omit credentials and connection strings.
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: How do you handle this today?
+      description: Share a workaround or an alternative you've tried, if any.
