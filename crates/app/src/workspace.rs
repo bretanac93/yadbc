@@ -61,6 +61,9 @@ enum Side {
     Scripts,
 }
 
+/// The editor's tab header's height.
+const HEADER: f32 = 36.;
+
 pub struct Workspace {
     /// The sidebar's connection; tabs get their own, forked from it.
     session: Session,
@@ -421,7 +424,8 @@ impl Workspace {
 
 impl Workspace {
     /// Schema, History and Scripts, with a switch when there's more than the schema.
-    fn render_side(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// `top`: the editor's tab header's height, so the switch lines up with it.
+    fn render_side(&self, top: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let mut sides = vec![(Side::Schema, "Schema", self.sidebar.clone().into_any_element())];
         if let Some(history) = &self.history {
             sides.push((Side::History, "History", history.clone().into_any_element()));
@@ -451,7 +455,9 @@ impl Workspace {
         let body = sides.into_iter().nth(selected).map(|(.., el)| el);
         v_flex()
             .size_full()
-            .child(div().px_2().pt_2().child(switch))
+            // Level with the editor's tabs, which sit at the bottom of the header;
+            // a sidebar dragged too narrow for the labels clips the switch.
+            .child(h_flex().flex_shrink_0().h(top).px_2().pb(px(3.)).items_end().overflow_hidden().child(switch))
             .child(div().flex_1().min_h_0().children(body))
             .into_any_element()
     }
@@ -481,14 +487,17 @@ impl Render for Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| this.close(i, window, cx))),
                 )
             }));
+        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
+        // The header, under the colour tag when there is one.
+        let top = px(if tag.is_some() { HEADER + 3. } else { HEADER });
         let sidebar = v_flex()
             .size_full()
             .bg(cx.theme().sidebar)
-            .child(div().flex_1().min_h_0().child(self.render_side(cx)));
+            .child(div().flex_1().min_h_0().child(self.render_side(top, cx)));
         let header = h_flex()
             .gap_2()
             .px_3()
-            .h(px(36.))
+            .h(px(HEADER))
             .children(self.databases.as_ref().map(|picker| {
                 div().w(px(180.)).child(
                     gpui_kit::component::select::Select::new(picker).small().accessibility_label("Database"),
@@ -525,7 +534,6 @@ impl Render for Workspace {
                 .child(self.error.clone().unwrap_or_else(|| "Connecting…".into()))
                 .into_any_element(),
         };
-        let tag = self.color.as_deref().and_then(|c| crate::theme::tag(c, cx));
         let main = v_flex()
             .size_full()
             .when_some(tag, |main, color| main.child(div().flex_shrink_0().h(px(3.)).bg(color)))
@@ -543,7 +551,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .child(
                 h_resizable("workspace-layout")
-                    .child(resizable_panel().size(px(220.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
+                    .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
                     .child(main.into_any_element()),
             )
     }
