@@ -103,6 +103,8 @@ struct Open {
     name: SharedString,
     color: Option<String>,
     engine: &'static str,
+    /// The database switched to; `None` for the connection's own.
+    database: Option<SharedString>,
     /// The saved connection it came from; `None` for one from the command line.
     saved: Option<yadbc_core::connections::Connection>,
     _subscriptions: [Subscription; 2],
@@ -142,12 +144,25 @@ fn engine(session: &Session) -> &'static str {
 }
 
 impl Shell {
-    /// Checks every second for SQL agents sent through the MCP server.
+    /// Checks every second for SQL agents sent through the MCP server, and
+    /// tells the server which connections are open.
     fn watch_inbox(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let sent = cx.background_executor().spawn(async { handoff::take(&handoff::inbox()) }).await;
+                let Ok(open) = this.update(cx, |this, _| this.published()) else { break };
+                let sent = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let inbox = handoff::inbox();
+                        // Failing that, the server sees nothing open and asks
+                        // for a connection by name: nothing is lost.
+                        if let Err(e) = handoff::publish_open(&inbox, &open) {
+                            eprintln!("couldn't list the open connections for agents: {e}");
+                        }
+                        handoff::take(&inbox)
+                    })
+                    .await;
                 let alive = this.update_in(cx, |this, window, cx| {
                     for (connection, text) in sent {
                         this.received(connection, text, window, cx);
@@ -159,6 +174,19 @@ impl Shell {
             }
         })
         .detach();
+    }
+
+    /// The open saved connections, for the MCP server; ones from the command line have no id.
+    fn published(&self) -> Vec<handoff::Open> {
+        let showing = matches!(self.screen, Screen::Query).then_some(self.active);
+        self.open
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| {
+                let id = o.saved.as_ref()?.id.clone();
+                Some(handoff::Open { id, database: o.database.as_ref().map(ToString::to_string), active: showing == Some(i) })
+            })
+            .collect()
     }
 
     /// SQL from an agent: after the active tab's of its connection when that's open, else
@@ -225,15 +253,17 @@ impl Shell {
         if let (Some(ix), None) = (already, &sql) {
             return self.activate(ix, window, cx);
         }
-        let open = self.new_open(session, name, sql, saved, window, cx);
+        let open = self.new_open(session, name, None, sql, saved, window, cx);
         self.open.push(open);
         self.activate(self.open.len() - 1, window, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_open(
         &mut self,
         session: Session,
         name: SharedString,
+        database: Option<SharedString>,
         sql: Option<String>,
         saved: Option<yadbc_core::connections::Connection>,
         window: &mut Window,
@@ -253,10 +283,10 @@ impl Shell {
         let reopen = cx.subscribe_in(&workspace, window, |this, workspace, ev: &workspace::Reopen, window, cx| {
             let Some(ix) = this.index_of(workspace) else { return };
             let (name, saved) = (this.open[ix].name.clone(), this.open[ix].saved.clone());
-            this.open[ix] = this.new_open(ev.0.clone(), name, None, saved, window, cx);
+            this.open[ix] = this.new_open(ev.session.clone(), name, Some(ev.database.clone().into()), None, saved, window, cx);
             this.activate(ix, window, cx);
         });
-        Open { workspace, name, color, engine, saved, _subscriptions: [close, reopen] }
+        Open { workspace, name, color, engine, database, saved, _subscriptions: [close, reopen] }
     }
 
     fn index_of(&self, workspace: &Entity<Workspace>) -> Option<usize> {
@@ -369,7 +399,10 @@ impl Shell {
             .open
             .iter()
             .enumerate()
-            .map(|(i, o)| 44.0 + 7.5 * o.name.chars().count() as f32 + 6.5 * o.engine.len() as f32 + if active == Some(i) { 28.0 } else { 0.0 })
+            .map(|(i, o)| {
+                let name = o.name.chars().count() + o.database.as_ref().map_or(0, |d| d.chars().count() + 3);
+                44.0 + 7.5 * name as f32 + 6.5 * o.engine.len() as f32 + if active == Some(i) { 28.0 } else { 0.0 }
+            })
             .collect();
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
         let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap;
@@ -402,6 +435,7 @@ impl Shell {
                         .bg(background)
                         .child(dot(color))
                         .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(open.name.clone()))
+                        .children(open.database.clone().map(|d| div().flex_shrink_0().text_color(muted).child(format!("/ {d}"))))
                         .child(div().text_xs().text_color(muted).child(open.engine))
                         .child(
                             Button::new(("close-connection", i))
@@ -426,7 +460,7 @@ impl Shell {
                         .max_w(px(260.))
                         .tooltip(hint)
                         .on_click(pick)
-                        .child(h_flex().min_w_0().gap_1p5().child(dot(color)).child(div().min_w_0().truncate().child(open.name.clone())).child(div().text_xs().text_color(muted).child(open.engine))),
+                        .child(h_flex().min_w_0().gap_1p5().child(dot(color)).child(div().min_w_0().truncate().child(open.name.clone())).children(open.database.clone().map(|d| div().flex_shrink_0().text_color(muted).child(format!("/ {d}")))).child(div().text_xs().text_color(muted).child(open.engine))),
                 ),
                 Chip::Initials => strip.child(
                     Button::new(("connection", i))

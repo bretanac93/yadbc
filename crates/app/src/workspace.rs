@@ -38,7 +38,10 @@ pub struct Back;
 
 /// Asks the shell to open the workspace again on this session: the same
 /// connection, another database.
-pub struct Reopen(pub Session);
+pub struct Reopen {
+    pub session: Session,
+    pub database: String,
+}
 
 type DatabasePicker = Entity<gpui_kit::component::select::SelectState<Vec<SharedString>>>;
 
@@ -364,7 +367,7 @@ impl Workspace {
         self._switching = Some(cx.spawn(async move |this, cx| {
             let result = session.with_database(&database).await;
             let _ = this.update(cx, |this, cx| match result {
-                Ok(session) => cx.emit(Reopen(session)),
+                Ok(session) => cx.emit(Reopen { session, database: database.clone() }),
                 Err(e) => {
                     this.switch_error = Some(format!("Couldn't open {database}: {e}"));
                     cx.notify();

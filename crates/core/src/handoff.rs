@@ -20,6 +20,22 @@ pub fn inbox() -> PathBuf {
 /// The file the running app touches on each check.
 const ALIVE: &str = ".alive";
 
+/// The file where the running app lists its open connections.
+const OPEN: &str = ".open.json";
+
+/// A connection open in the app, as the MCP server sees it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Open {
+    /// The saved connection's id.
+    pub id: String,
+    /// The database switched to in the app; `None` for the connection's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// The one showing.
+    #[serde(default)]
+    pub active: bool,
+}
+
 /// The app counts as running if it checked the inbox this recently.
 const ALIVE_FOR: Duration = Duration::from_secs(5);
 
@@ -87,6 +103,25 @@ pub fn take(inbox: &Path) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Lists the app's open connections for the MCP server. Written whole, then
+/// renamed, so the server never reads half of it.
+pub fn publish_open(inbox: &Path, open: &[Open]) -> Result<(), String> {
+    std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(open).map_err(|e| e.to_string())?;
+    let tmp = inbox.join(format!("{OPEN}.{}", std::process::id()));
+    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, inbox.join(OPEN)).map_err(|e| e.to_string())
+}
+
+/// The connections open in the app: none when it isn't running, whatever
+/// it last wrote.
+pub fn open_in_app(inbox: &Path) -> Vec<Open> {
+    if !app_running(inbox) {
+        return vec![];
+    }
+    std::fs::read_to_string(inbox.join(OPEN)).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+}
+
 /// Whether the app checked the inbox in the last few seconds.
 pub fn app_running(inbox: &Path) -> bool {
     std::fs::metadata(inbox.join(ALIVE))
@@ -140,5 +175,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "-- a\nselect 1\n\n-- b\nselect 2\n");
         assert_eq!(scripts::open_tabs(&dir), [first]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_connections_show_only_while_the_app_runs() {
+        let inbox = std::env::temp_dir().join(format!("yadbc-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inbox);
+        let open = [
+            Open { id: "billing".into(), database: None, active: false },
+            Open { id: "orders".into(), database: Some("analytics".into()), active: true },
+        ];
+        publish_open(&inbox, &open).unwrap();
+        assert_eq!(open_in_app(&inbox), [], "not running: nothing open");
+        mark_alive(&inbox);
+        assert_eq!(open_in_app(&inbox), open);
+        publish_open(&inbox, &[]).unwrap();
+        assert_eq!(open_in_app(&inbox), []);
+        let _ = std::fs::remove_dir_all(&inbox);
     }
 }

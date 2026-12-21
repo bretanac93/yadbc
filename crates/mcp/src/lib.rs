@@ -22,8 +22,8 @@ const MAX_ROWS: u64 = 5000;
 
 struct Server {
     rt: tokio::runtime::Runtime,
-    /// Open sessions by connection id, reused between calls.
-    sessions: HashMap<String, Session>,
+    /// Open sessions by connection id and database, reused between calls.
+    sessions: HashMap<(String, Option<String>), Session>,
     /// Who's asking, as the client introduced itself: names the activity log's
     /// entries and the scratchpad's comments.
     client: String,
@@ -108,17 +108,22 @@ impl Server {
         }
     }
 
-    /// The open session for the `connection` argument, connecting on first use.
+    /// The open session for the connection the call means (see [`choose`]),
+    /// on the database the app has it on, connecting on first use.
     fn session(&mut self, args: &Value) -> Result<&Session, String> {
-        let conn = connection(args)?;
-        if self.sessions.get(&conn.id).is_none_or(Session::is_closed) {
+        let (conn, database) = connection(args)?;
+        let key = (conn.id.clone(), database.clone());
+        if self.sessions.get(&key).is_none_or(Session::is_closed) {
             // Keyring errors mean no saved secret; the server then says what it wants.
             let password = connections::password(&conn.id).ok().flatten();
             let ssh = connections::password(&connections::ssh_secret_id(&conn.id)).ok().flatten();
-            let session = self.rt.block_on(Session::open(&conn, password, ssh))?;
-            self.sessions.insert(conn.id.clone(), session);
+            let mut session = self.rt.block_on(Session::open(&conn, password, ssh))?;
+            if let Some(database) = &database {
+                session = self.rt.block_on(session.with_database(database))?;
+            }
+            self.sessions.insert(key.clone(), session);
         }
-        Ok(&self.sessions[&conn.id])
+        Ok(&self.sessions[&key])
     }
 
     fn list_tables(&mut self, args: &Value) -> Result<String, String> {
@@ -198,7 +203,7 @@ impl Server {
     /// starts the app if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Give the sql to add.")?;
-        let conn = connection(args)?;
+        let (conn, _) = connection(args)?;
         let text = handoff::entry(&self.client, args["title"].as_str(), sql);
         let inbox = handoff::inbox();
         if handoff::app_running(&inbox) {
@@ -231,12 +236,36 @@ fn guard() -> Guard {
     settings::load(&settings::default_path()).agents
 }
 
-/// The saved connection the `connection` argument names.
-fn connection(args: &Value) -> Result<Connection, String> {
-    let name = args["connection"].as_str().ok_or("Give a connection: one of the names list_connections returns.")?;
-    let conns = connections::load(&connections::default_path())?;
-    let found = conns.iter().find(|c| c.name == name).cloned();
-    found.ok_or_else(|| format!("No connection named {name:?}. Saved: {}", names(&conns)))
+/// The connection a call means, and the database the app has it on.
+fn connection(args: &Value) -> Result<(Connection, Option<String>), String> {
+    let saved = connections::load(&connections::default_path())?;
+    choose(args["connection"].as_str(), &saved, &handoff::open_in_app(&handoff::inbox()))
+}
+
+/// Which saved connection a call means: the one it names; else the one
+/// showing in the app; else the only one open there; else the only one
+/// saved. With it, the database the app has switched it to, if any.
+fn choose(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(Connection, Option<String>), String> {
+    // Open connections since deleted from the saved list don't count.
+    let open: Vec<(&Connection, &handoff::Open)> = open.iter().filter_map(|o| Some((saved.iter().find(|c| c.id == o.id)?, o))).collect();
+    let with_database = |c: &Connection| (c.clone(), open.iter().find(|(s, _)| s.id == c.id).and_then(|(_, o)| o.database.clone()));
+    if let Some(name) = asked {
+        let found = saved.iter().find(|c| c.name == name);
+        return found.map(with_database).ok_or_else(|| format!("No connection named {name:?}. Saved: {}", names(saved)));
+    }
+    if let Some((c, _)) = open.iter().find(|(_, o)| o.active) {
+        return Ok(with_database(c));
+    }
+    match (open.as_slice(), saved) {
+        ([(c, _)], _) => Ok(with_database(c)),
+        ([], [c]) => Ok(with_database(c)),
+        ([], []) => Err("No saved connections. Add them in the yadbc app.".into()),
+        ([], _) => Err(format!("Give a connection: yadbc has none open. Saved: {}", names(saved))),
+        (many, _) => {
+            let open: Vec<String> = many.iter().map(|(c, _)| format!("{:?}", c.name)).collect();
+            Err(format!("Give a connection: several are open in yadbc and none is showing: {}", open.join(", ")))
+        }
+    }
 }
 
 /// A friendlier name for clients that introduce themselves by package name.
@@ -261,13 +290,13 @@ fn start(app: &std::path::Path) -> std::io::Result<()> {
 fn instructions(guard: Guard) -> &'static str {
     match guard {
         Guard::Strict => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections, then list_tables. Queries don't run here: write them with add_to_scratchpad, and the person runs them in yadbc."
+            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables. Queries don't run here: write them with add_to_scratchpad, and the person runs them in yadbc."
         }
         Guard::Reads => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections, then list_tables, then run_query, which can't change anything. For SQL that changes data or schema, use add_to_scratchpad: the person reviews and runs it in yadbc."
+            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables, then run_query, which can't change anything. For SQL that changes data or schema, use add_to_scratchpad: the person reviews and runs it in yadbc."
         }
         Guard::Off => {
-            "Works with the databases saved in the yadbc SQL client. Start with list_connections, then list_tables, then run_query, which runs anything, writes included: be careful. add_to_scratchpad leaves SQL for the person to run instead."
+            "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given. Then list_tables, then run_query, which runs anything, writes included: be careful. add_to_scratchpad leaves SQL for the person to run instead."
         }
     }
 }
@@ -278,29 +307,45 @@ fn names(conns: &[Connection]) -> String {
 
 fn list_connections() -> Result<String, String> {
     let conns = connections::load(&connections::default_path())?;
+    Ok(describe(&conns, &handoff::open_in_app(&handoff::inbox())))
+}
+
+/// One line per saved connection, saying which are open in the app and
+/// which one is showing: the one a call without a connection uses.
+fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
     if conns.is_empty() {
-        return Ok("No saved connections. Add them in the yadbc app.".into());
+        return "No saved connections. Add them in the yadbc app.".into();
     }
-    Ok(conns
+    conns
         .iter()
-        .map(|c| match (&c.kind, c.kind.server()) {
-            (_, Some(s)) => {
-                let via = if s.ssh.is_some() { ", through SSH" } else { "" };
-                format!("{}: {}, {}@{}:{}/{}{via}", c.name, c.kind.label(), s.user, s.host, s.port, s.database)
+        .map(|c| {
+            let line = match (&c.kind, c.kind.server()) {
+                (_, Some(s)) => {
+                    let via = if s.ssh.is_some() { ", through SSH" } else { "" };
+                    format!("{}: {}, {}@{}:{}/{}{via}", c.name, c.kind.label(), s.user, s.host, s.port, s.database)
+                }
+                (Kind::Sqlite { path }, None) => format!("{}: SQLite, {path}", c.name),
+                (_, None) => format!("{}: {}", c.name, c.kind.label()),
+            };
+            match open.iter().find(|o| o.id == c.id) {
+                None => line,
+                Some(o) => {
+                    let on = o.database.as_ref().map_or(String::new(), |d| format!(" on database {d}"));
+                    let showing = if o.active { ", showing (used when no connection is given)" } else { "" };
+                    format!("{line} [open in yadbc{on}{showing}]")
+                }
             }
-            (Kind::Sqlite { path }, None) => format!("{}: SQLite, {path}", c.name),
-            (_, None) => format!("{}: {}", c.name, c.kind.label()),
         })
         .collect::<Vec<_>>()
-        .join("\n"))
+        .join("\n")
 }
 
 fn tools(guard: Guard) -> Value {
-    let connection = json!({"type": "string", "description": "A connection's name, as list_connections gives it."});
+    let connection = json!({"type": "string", "description": "A connection's name, as list_connections gives it. Leave it out to use the one showing in yadbc, unless the person meant another."});
     let mut tools = vec![
         json!({
             "name": "list_connections",
-            "description": "The database connections saved in yadbc: name, kind, and where it points.",
+            "description": "The database connections saved in yadbc: name, kind, where it points, and whether it's open in the yadbc app and showing there.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
         }),
@@ -310,7 +355,7 @@ fn tools(guard: Guard) -> Value {
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
                 "schema": {"type": "string", "description": "Only this schema (a database, on MySQL; SQLite has \"main\")."}
-            }, "required": ["connection"]},
+            }},
             "annotations": {"readOnlyHint": true}
         }),
     ];
@@ -322,7 +367,7 @@ fn tools(guard: Guard) -> Value {
                 "connection": connection,
                 "sql": {"type": "string"},
                 "max_rows": {"type": "integer", "description": format!("Rows to return, {DEFAULT_ROWS} by default, at most {MAX_ROWS}.")}
-            }, "required": ["connection", "sql"]},
+            }, "required": ["sql"]},
             "annotations": {"readOnlyHint": read_only, "destructiveHint": !read_only}
         })
     };
@@ -341,7 +386,7 @@ fn tools(guard: Guard) -> Value {
             "connection": connection,
             "sql": {"type": "string"},
             "title": {"type": "string", "description": "A few words on what the SQL does."}
-        }, "required": ["connection", "sql"]},
+        }, "required": ["sql"]},
         "annotations": {"readOnlyHint": false, "destructiveHint": false}
     }));
     Value::Array(tools)
@@ -364,5 +409,57 @@ mod tests {
         assert_eq!(run["annotations"]["destructiveHint"], true);
         assert_eq!(client_label("claude-code"), "Claude Code");
         assert_eq!(client_label("some-new-client"), "some-new-client");
+    }
+
+    fn saved(id: &str) -> Connection {
+        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, kind: Kind::Sqlite { path: format!("/{id}.db") } }
+    }
+
+    fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {
+        handoff::Open { id: id.into(), database: database.map(Into::into), active }
+    }
+
+    fn chosen(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(String, Option<String>), String> {
+        choose(asked, saved, open).map(|(c, d)| (c.name, d))
+    }
+
+    #[test]
+    fn a_named_connection_wins_on_the_database_the_app_has_it_on() {
+        let all = [saved("billing"), saved("orders")];
+        let app = [open("billing", None, true), open("orders", Some("analytics"), false)];
+        assert_eq!(chosen(Some("orders-prod"), &all, &app), Ok(("orders-prod".into(), Some("analytics".into()))));
+        assert_eq!(chosen(Some("billing-prod"), &all, &[]), Ok(("billing-prod".into(), None)));
+        assert!(chosen(Some("nope"), &all, &app).unwrap_err().contains("\"billing-prod\", \"orders-prod\""));
+    }
+
+    #[test]
+    fn without_a_name_the_one_showing_then_the_only_one() {
+        let all = [saved("billing"), saved("orders"), saved("scratch")];
+        let showing = [open("billing", None, false), open("orders", None, true)];
+        assert_eq!(chosen(None, &all, &showing), Ok(("orders-prod".into(), None)));
+        assert_eq!(chosen(None, &all, &[open("scratch", None, false)]), Ok(("scratch-prod".into(), None)), "the only one open");
+        assert_eq!(chosen(None, &all[..1], &[]), Ok(("billing-prod".into(), None)), "the only one saved");
+    }
+
+    #[test]
+    fn without_a_name_and_no_clear_choice_it_asks() {
+        let all = [saved("billing"), saved("orders")];
+        let picking = [open("billing", None, false), open("orders", None, false)];
+        let e = chosen(None, &all, &picking).unwrap_err();
+        assert!(e.contains("several are open") && e.contains("\"orders-prod\""), "{e}");
+        assert!(chosen(None, &all, &[]).unwrap_err().contains("none open"));
+        assert!(chosen(None, &[], &[]).unwrap_err().contains("No saved connections"));
+        // Open but deleted since: not a choice.
+        assert!(chosen(None, &all, &[open("gone", None, true), open("billing", None, false)]).is_ok_and(|(n, _)| n == "billing-prod"));
+    }
+
+    #[test]
+    fn the_list_marks_what_is_open_and_showing() {
+        let all = [saved("billing"), saved("orders")];
+        let text = describe(&all, &[open("billing", Some("archive"), false), open("orders", None, true)]);
+        assert_eq!(
+            text,
+            "billing-prod: SQLite, /billing.db [open in yadbc on database archive]\norders-prod: SQLite, /orders.db [open in yadbc, showing (used when no connection is given)]"
+        );
     }
 }
