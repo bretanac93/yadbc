@@ -1,6 +1,6 @@
 [package]
 name = "yadbc"
-version = "1.1.0"
+version = "1.1.1"
 edition.workspace = true
 
 [dependencies]
@@ -8,7 +8,7 @@ dirs = "7"
 yadbc-core = { path = "../core" }
 yadbc-sql = { path = "../sql" }
 yadbc-mcp = { path = "../mcp" }
-gpui-kit = { version = "1", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "1.1", features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
 gpui-fps = "1"
 async-channel = "2"
