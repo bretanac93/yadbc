@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod changes;
 mod completions;
 mod connection_form;
+mod connection_url;
 mod connections_view;
 mod fonts;
 mod history_panel;

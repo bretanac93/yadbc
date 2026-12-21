@@ -174,6 +174,23 @@ impl ConnectionsView {
         self.fill(&defaults, window, cx);
     }
 
+    fn paste_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text()).unwrap_or_default();
+        let imported = match crate::connection_url::parse(&text) {
+            Ok(imported) => imported,
+            Err(message) => return self.set_status(Err(message.into()), cx),
+        };
+        // A pasted URL always starts a new draft, even when a saved entry was selected.
+        self.selected = None;
+        self.untrusted = None;
+        self.fill(&imported.connection, window, cx);
+        self.password.update(cx, |input, cx| {
+            input.set_masked(true, window, cx);
+            input.set_value(imported.password, window, cx);
+        });
+        self.set_status(Ok("Review the imported connection before saving or connecting.".into()), cx);
+    }
+
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved.iter().find(|c| c.id == id).cloned() else { return };
         self.selected = Some(id.clone());
@@ -413,13 +430,21 @@ impl ConnectionsView {
                     .children(items),
             )
             .child(
-                h_flex().gap_1().p_2().border_t_1().border_color(cx.theme().border).child(
-                    Button::new("new-connection")
-                        .flex_1()
-                        .icon(IconName::Plus)
-                        .label("Add connection")
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
-                ),
+                h_flex().gap_1().p_2().border_t_1().border_color(cx.theme().border)
+                    .child(
+                        Button::new("new-connection")
+                            .flex_1()
+                            .icon(IconName::Plus)
+                            .label("Add connection")
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
+                    )
+                    .child(
+                        Button::new("paste-url")
+                            .label("Paste URL")
+                            .tooltip("New connection from a PostgreSQL, MySQL or SQLite URL")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, window, cx| this.paste_url(window, cx))),
+                    ),
             )
     }
 }
