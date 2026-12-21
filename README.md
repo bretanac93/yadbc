@@ -118,7 +118,7 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort and the column widths you set are remembered per table for saved connections.
 
-**Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. Alt+Enter on a cell of a foreign key opens the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
+**Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
 
 **Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
 

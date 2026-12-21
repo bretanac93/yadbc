@@ -56,6 +56,8 @@ actions!(
 );
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
+/// Follows the foreign key of a cell: (row, column).
+type OnFollow = Rc<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
 pub enum TabEvent {
     /// A finished query went into the history.
@@ -205,12 +207,18 @@ impl QueryView {
         let on_sort: OnSort = Rc::new(move |col, sort, window, cx| {
             let _ = weak.update(cx, |this, cx| this.sort_by(col, sort, window, cx));
         });
+        let weak = cx.entity().downgrade();
+        let on_follow: OnFollow = Rc::new(move |row, col, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.follow_cell(row, col, window, cx));
+        });
         let grid = Grid {
             rs: Arc::default(),
             widths: vec![],
             sortable: false,
             sort: None,
             on_sort: Some(on_sort),
+            key_columns: vec![],
+            on_follow: Some(on_follow),
             changes: Changes::default(),
             editing: None,
             extending: false,
@@ -587,6 +595,7 @@ impl QueryView {
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
+        let key_columns = browse.as_ref().map(|b| self.key_columns(&b.schema, &b.table, cx)).unwrap_or_default();
         let pk = browse.filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         if let Some(b) = &mut self.browsing {
             b.pk = pk;
@@ -594,7 +603,7 @@ impl QueryView {
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            (grid.rs, grid.sortable, grid.sort) = (Arc::default(), sortable, sort);
+            (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
             t.refresh(cx);
         });

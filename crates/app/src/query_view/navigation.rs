@@ -45,9 +45,21 @@ impl QueryView {
         self.go(Place { browse, view: 0, top: 0, selection: TableSelection::None }, window, cx);
     }
 
+    /// The columns of `schema.table` that are part of a foreign key.
+    pub(super) fn key_columns(&self, schema: &str, table: &str, cx: &App) -> Vec<String> {
+        let Some(Ok(schemas)) = &self.sidebar.read(cx).schemas else { return vec![] };
+        let keys = yadbc_core::schema::find(schemas, schema, table).map(|t| &t.references[..]).unwrap_or_default();
+        keys.iter().flat_map(|fk| fk.columns.iter().cloned()).collect()
+    }
+
     /// Alt+Enter: opens the row the selected cell's foreign key references.
     pub(super) fn follow_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((row, col)) = self.table.read(cx).selected_cell() else { return };
+        self.follow_cell(row, col, window, cx);
+    }
+
+    /// Opens the row that the foreign key in cell (`row`, `col`) references.
+    pub(super) fn follow_cell(&mut self, row: usize, col: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(name) = self.table.read(cx).delegate().rs.columns.get(col).cloned() else { return };
         let (outgoing, _) = self.row_links(row, cx);
         match outgoing.into_iter().find(|l| l.columns.contains(&name)) {
