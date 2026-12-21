@@ -63,6 +63,10 @@ Dependencies point one way: `app` → `mcp` → `sql` → `core`.
   bounds the driver reports, not by eye. Don't open windows on the
   maintainer's screen: use a headless compositor
   (`WLR_BACKENDS=headless sway`) and its `WAYLAND_DISPLAY`.
+- macOS: build inside `nix develop`. There's no headless compositor, so a
+  window opens on screen: ask first. The app ignores `XDG_*` there and reads
+  `~/Library/Application Support`, so give it a scratch `HOME` instead (the
+  keyring then reports no keychain; SQLite connections still work).
 - Secrets live only in the OS keyring, never in config files or tests.
 
 ## Code quality bar

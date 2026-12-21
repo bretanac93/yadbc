@@ -137,17 +137,36 @@
 
       formatter = forAllSystems (system: (pkgsFor system).nixfmt);
 
-      devShells = forAllSystems (
-        system:
-        let
-          pkgs = pkgsFor system;
-        in
-        {
-          default = pkgs.mkShell {
-            inputsFrom = [ self.packages.${system}.yadbc ];
-            packages = [ (toolchainFor pkgs) ];
-          };
-        }
-      );
+      devShells =
+        forAllSystems (
+          system:
+          let
+            pkgs = pkgsFor system;
+          in
+          {
+            default = pkgs.mkShell {
+              inputsFrom = [ self.packages.${system}.yadbc ];
+              packages = [ (toolchainFor pkgs) ];
+            };
+          }
+        )
+        # macOS has no package (it's built by release.yml), only a shell to
+        # build and run from source: Nix's clang brings the SDK and libiconv,
+        # which a clang outside Xcode can't find.
+        // nixpkgs.lib.genAttrs [ "aarch64-darwin" "x86_64-darwin" ] (
+          system:
+          let
+            pkgs = pkgsFor system;
+          in
+          {
+            default = pkgs.mkShell {
+              packages = [
+                (toolchainFor pkgs)
+                pkgs.pkg-config
+                pkgs.libiconv
+              ];
+            };
+          }
+        );
     };
 }
