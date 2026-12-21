@@ -414,9 +414,7 @@ impl ConnectionsView {
                         .icon(IconName::Plus)
                         .label("New connection")
                         .on_click(cx.listener(|this, _, window, cx| this.edit_new(window, cx))),
-                )
-                .child(crate::theme::picker("theme-connections"))
-                .child(crate::settings_button("settings-connections")),
+                ),
             )
     }
 }

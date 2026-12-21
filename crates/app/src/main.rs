@@ -75,7 +75,7 @@ pub fn report(message: impl AsRef<str>) {
     let _ = yadbc_core::log::append(&yadbc_core::log::path("app"), yadbc_core::history::now(), message);
 }
 
-/// A button that opens Settings, for the screens' headers.
+/// A button that opens Settings, at the end of the connection strip.
 pub fn settings_button(id: &'static str) -> impl IntoElement {
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
@@ -361,7 +361,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
-            .when(self.settings.is_none() && !self.open.is_empty(), |el| el.child(self.render_strip(window, cx)))
+            .when(self.settings.is_none(), |el| el.child(self.render_strip(window, cx)))
             .child(div().flex_1().min_h_0().child(body))
             .map(|el| on_connection_keys(el, cx))
     }
@@ -405,9 +405,8 @@ impl Shell {
             })
             .collect();
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
-        // The connections screen has its own theme and settings buttons.
-        let tools = active.is_some();
-        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - if tools { 68.0 } else { 0.0 };
+        // Less the + button and the theme and settings buttons.
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0;
         let chips = open_connections::fit(&labeled, active, sizes, room);
 
         let theme = cx.theme();
@@ -513,12 +512,9 @@ impl Shell {
                 .tooltip("Open another connection")
                 .on_click(cx.listener(|this, _, window, cx| this.show_connections(window, cx))),
         )
-        .when(tools, |strip| {
-            strip
-                .child(div().flex_1())
-                .child(crate::theme::picker("theme-strip"))
-                .child(settings_button("settings-strip"))
-        })
+        .child(div().flex_1())
+        .child(crate::theme::picker("theme-strip"))
+        .child(settings_button("settings-strip"))
     }
 }
 
