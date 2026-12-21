@@ -230,6 +230,88 @@ impl ConnectionForm {
     }
 }
 
+/// The form's folded parts, below the fields every connection needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    /// TLS, the server's certificate, a client certificate, where the password comes from.
+    Security,
+    Ssh,
+    /// Group and read-only.
+    Organize,
+}
+
+impl Section {
+    /// The sections a driver shows, in order: a database file has no TLS or SSH.
+    pub fn for_driver(driver: &str) -> &'static [Section] {
+        if driver == SQLITE { &[Section::Organize] } else { &[Section::Security, Section::Ssh, Section::Organize] }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Security => "Security",
+            Section::Ssh => "SSH tunnel",
+            Section::Organize => "Organize",
+        }
+    }
+}
+
+impl ConnectionForm {
+    /// One line on what a folded section holds, so nothing in it hides
+    /// silently. `group` is the chosen group's name.
+    pub fn summary(&self, section: Section, group: Option<&str>) -> String {
+        let mut parts: Vec<String> = vec![];
+        match section {
+            Section::Security => {
+                let tls = self.ssl_mode != "Disable";
+                parts.push(match self.ssl_mode {
+                    "Require" => "TLS required",
+                    "Disable" => "No TLS",
+                    _ => "TLS if offered",
+                }.into());
+                if tls {
+                    parts.push(match self.trust {
+                        TRUST_FILE => "certificate file",
+                        TRUST_NONE => "not verified",
+                        _ => "trusted CAs",
+                    }.into());
+                    if !self.client_cert.trim().is_empty() {
+                        parts.push("client certificate".into());
+                    }
+                }
+                if self.password_from == PW_COMMAND {
+                    parts.push("password from a command".into());
+                }
+            }
+            Section::Ssh => parts.push(match (self.route, self.ssh_host.trim()) {
+                (THROUGH_SSH, "") => "On".into(),
+                (THROUGH_SSH, host) => format!("Via {host}"),
+                _ => "Off".into(),
+            }),
+            Section::Organize => {
+                parts.push(group.unwrap_or("No group").into());
+                if self.read_only {
+                    parts.push("read-only".into());
+                }
+            }
+        }
+        parts.join(" · ")
+    }
+
+    /// Whether a section holds anything but its defaults, so it starts open:
+    /// what someone set on purpose stays in view, and so does what Save
+    /// complains about, since only a changed setting can fail its check.
+    pub fn customized(&self, section: Section) -> bool {
+        match section {
+            Section::Security => {
+                self.ssl_mode != "Prefer" || self.trust != TRUST_SYSTEM || !self.client_cert.trim().is_empty() || self.password_from == PW_COMMAND
+            }
+            Section::Ssh => self.route == THROUGH_SSH,
+            // Its summary says all it holds.
+            Section::Organize => false,
+        }
+    }
+}
+
 /// The saved list after adding or updating the exact connection opened by the form.
 pub(super) fn with_connection(mut saved: Vec<Connection>, connection: &Connection) -> Vec<Connection> {
     match saved.iter_mut().find(|c| c.id == connection.id) {
@@ -294,6 +376,45 @@ mod tests {
         // Client cert fields are ignored with TLS off.
         let off = ConnectionForm { ssl_mode: "Disable", client_cert: "/c.pem".into(), ..blank_pg() };
         assert!(off.to_connection(None, "").is_ok());
+    }
+
+    #[test]
+    fn summaries_say_what_a_folded_section_holds() {
+        let pg = blank_pg();
+        assert_eq!(pg.summary(Section::Security, None), "TLS if offered · trusted CAs");
+        assert_eq!(pg.summary(Section::Ssh, None), "Off");
+        assert_eq!(pg.summary(Section::Organize, None), "No group");
+        let set = ConnectionForm {
+            ssl_mode: "Require",
+            trust: TRUST_NONE,
+            client_cert: "/c.pem".into(),
+            password_from: PW_COMMAND,
+            route: THROUGH_SSH,
+            ssh_host: " bastion ".into(),
+            read_only: true,
+            ..blank_pg()
+        };
+        assert_eq!(set.summary(Section::Security, None), "TLS required · not verified · client certificate · password from a command");
+        assert_eq!(set.summary(Section::Ssh, None), "Via bastion");
+        assert_eq!(set.summary(Section::Organize, Some("Shop")), "Shop · read-only");
+        let off = ConnectionForm { ssl_mode: "Disable", client_cert: "/c.pem".into(), ..blank_pg() };
+        assert_eq!(off.summary(Section::Security, None), "No TLS", "certificates don't apply without TLS");
+    }
+
+    #[test]
+    fn sections_with_settings_start_open() {
+        let pg = blank_pg();
+        assert!(Section::for_driver(POSTGRES).iter().all(|s| !pg.customized(*s)));
+        // Each way Save can fail in a section needs a setting that opens it.
+        for form in [
+            ConnectionForm { trust: TRUST_FILE, ..blank_pg() },
+            ConnectionForm { client_key: String::new(), client_cert: "/c.pem".into(), ..blank_pg() },
+            ConnectionForm { password_from: PW_COMMAND, ..blank_pg() },
+        ] {
+            assert!(form.customized(Section::Security), "{form:?}");
+        }
+        assert!(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }.customized(Section::Ssh));
+        assert_eq!(Section::for_driver(SQLITE), [Section::Organize]);
     }
 
     #[test]
