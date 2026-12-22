@@ -691,7 +691,7 @@ mod tests {
         let cut = json!([{"columns": ["id"], "rows": [["1"]], "more_rows": true, "later_results": "Left out: this result reached max_rows."}]);
         assert_eq!(run("", "select id from u; select email from u", 1), Ok(cut));
         assert!(run("", "select nope from u", 9).is_err());
-        std::fs::remove_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     fn with(id: &str, agents: Option<Access>) -> Connection {

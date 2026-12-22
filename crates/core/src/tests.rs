@@ -485,6 +485,8 @@ fn masks_columns(plain: &Session, schema: &str) {
     clean();
 }
 
+/// A new, empty database file. Drop its sessions before removing it: Windows keeps
+/// a file that's open, and a query's thread may close it a moment later.
 fn sqlite_file(name: &str) -> (std::path::PathBuf, Session) {
     let path = std::env::temp_dir().join(format!("yadbc-{name}-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
@@ -530,8 +532,8 @@ fn sqlite_masks_what_outlives_a_script() {
     assert_eq!(masked_in(&tab, "select id, email from people"), [[false, true]]);
     assert!(all_results(&session.query_read_only("select email from people".into())).0[0].is_masked(0));
     drop((session, tab, plain));
-    std::fs::remove_file(&path).unwrap();
-    std::fs::remove_file(&other).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&other);
 }
 
 /// Masking looks things up before each statement: that must leave the session's
@@ -562,7 +564,7 @@ fn sqlite_masks_inside_transactions() {
     let (path, plain) = sqlite_file("masks-tx");
     masks_inside_transactions(&plain);
     drop(plain);
-    std::fs::remove_file(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -581,7 +583,8 @@ fn pg_masks_inside_transactions() {
 fn sqlite_masks_columns() {
     let (path, plain) = sqlite_file("masks");
     masks_columns(&plain, "main");
-    std::fs::remove_file(&path).unwrap();
+    drop(plain);
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -596,7 +599,8 @@ fn sqlite_masks_quoted_names_and_unions_in_views() {
         assert_eq!(masked_in(&session, sql), [[true]], "{sql}");
     }
     assert_eq!(masked_in(&session, "select name, rowid from u"), [[false, false]]);
-    std::fs::remove_file(&path).unwrap();
+    drop((session, plain));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -617,7 +621,8 @@ fn sqlite_masks_what_reads_a_table_under_a_masked_view() {
     let session = with_masks(&plain, "shops.email");
     let script = "begin; alter table shops rename column id to email; select email as x from shops; rollback; select id as y from shops";
     assert_eq!(masked_in(&session, script), [[true], [false]]);
-    std::fs::remove_file(&path).unwrap();
+    drop((session, plain));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
@@ -635,7 +640,8 @@ fn sqlite_masks_views_made_and_remade_by_a_script() {
     let script = "create view main.v as select e as c from t; create temp table t (e text); create temp view v as select e as c from t; select c as x from temp.v; select c as x from main.v";
     RT.block_on(plain.apply(vec!["create table t (e text)".into()])).unwrap();
     assert_eq!(masked_in(&with_masks(&plain, "temp.t.e"), script), [[true], [false]]);
-    std::fs::remove_file(&path).unwrap();
+    drop((session, plain));
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

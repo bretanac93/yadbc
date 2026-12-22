@@ -211,7 +211,9 @@ mod tests {
         let saved = last(session.query("select email, name, phone from t order by email".into()));
         let rows: Vec<Vec<_>> = (0..saved.rows()).map(|r| (0..3).map(|c| saved.get(r, c)).collect()).collect();
         assert_eq!(rows, [[Some("ana@old.com"), Some("Anna"), Some("555-9")], [Some("cy@new.com"), Some("Cy"), None]]);
-        std::fs::remove_file(&path).unwrap();
+        // Windows keeps a file that's still open.
+        drop(session);
+        let _ = std::fs::remove_file(&path);
 
         // Nothing masked: shown as it runs, and can be copied.
         let plain = ResultSet::new(rs.columns.clone(), vec![]);
