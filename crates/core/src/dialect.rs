@@ -18,13 +18,15 @@ pub struct Dialect {
     pub hash_comments: bool,
     /// Whether `$tag$ … $tag$` quotes text, as in Postgres. Elsewhere `$` can be in names.
     pub dollar_quotes: bool,
+    /// What follows `insert into t` for a row with every column's default.
+    pub default_row: &'static str,
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, dollar_quotes: true };
-    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, dollar_quotes: false };
+    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, dollar_quotes: true, default_row: "default values" };
+    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, dollar_quotes: false, default_row: "default values" };
     /// A MySQL "database" is what the others call a schema.
-    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, dollar_quotes: false };
+    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, dollar_quotes: false, default_row: "() values ()" };
 
     /// `text` as a string literal.
     pub fn literal(&self, text: &str) -> String {
