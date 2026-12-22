@@ -60,6 +60,8 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             // `$` starts a dollar quote in Postgres, except inside a name.
             let end = b[i + 1..].iter().position(|&c| !in_word(c) || (postgres && c == b'$')).map_or(b.len(), |n| i + 1 + n);
             clear &= !(postgres && b.get(end) == Some(&b'$'));
+            // SQLite takes an invisible U+FEFF for a space, so what follows it is a word of its own.
+            clear &= sql[i..end].chars().all(|c| c.is_ascii() || c.is_alphanumeric());
             out.push(Token::Word(sql[i..end].to_ascii_lowercase()));
             last_end = end;
             end
@@ -81,7 +83,7 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
                 b'/' => !(mysql && (text.starts_with("/*!") || text.starts_with("/*M!"))) && !(postgres && text[2..].contains("/*")),
                 // MySQL wants a space after `--`. Postgres ends the line at a lone `\r` too.
                 b'-' | b'#' => {
-                    let bare = mysql && text.starts_with("--") && text[2..].starts_with(|c: char| !c.is_whitespace() && !c.is_control());
+                    let bare = mysql && text.starts_with("--") && text[2..].starts_with(|c: char| !c.is_ascii_whitespace() && !c.is_ascii_control());
                     !bare && !text.trim_end_matches(['\r', '\n']).contains('\r')
                 }
                 b'\'' => !escapes(text, '\''),
@@ -194,7 +196,8 @@ fn known_calls(tokens: &[Token], dialect: Dialect) -> bool {
                     || match word {
                         "over" | "filter" => before(2) == Some(&Token::Other(b')')),
                         "by" => is_word(before(2), &["group", "order", "partition"]),
-                        "cube" | "rollup" => is_word(before(2), &["by"]),
+                        // Anywhere else, such as after `order by`, it's a call.
+                        "cube" | "rollup" => is_word(before(2), &["by"]) && is_word(before(3), &["group"]),
                         "sets" => is_word(before(2), &["grouping"]),
                         "varying" => is_word(before(2), &["character", "char", "bit"]),
                         "materialized" => is_word(before(2), &["as"]) || (is_word(before(2), &["not"]) && is_word(before(3), &["as"])),
@@ -333,6 +336,8 @@ mod tests {
             "select a, sum(b) from t group by grouping sets ((a), ()) order by (a)",
             "select a::character varying(9), x::numeric(9, 2) from t",
             "explain (analyze, format json) select 1",
+            "select a, sum(b) from t group by rollup (a)",
+            "select größe, 名前 from t where a = '\u{feff}\u{200b}' -- \u{a0}",
             "explain verbose (select 1)",
         ] {
             assert!(!asks(sql, PG), "{sql}");
@@ -388,6 +393,8 @@ mod tests {
             // As is a word that's only sometimes SQL's.
             "select filter(1)",
             "select cube(1), rollup(2)",
+            "select 1 order by rollup(1)",
+            "select sum(a) over (partition by cube(1)) from t",
             "select not materialized(1)",
             "select join(1)",
             "select varying(1)",
@@ -416,6 +423,12 @@ mod tests {
             ("select 1 --1; delete from t", MY),
             ("select 1 /* /* */ ' */; delete from t; --'", PG),
             (r"select E'\'' ; delete from t; select ''", PG),
+            // Invisible, and a space to some.
+            ("with c as (select 1)\u{feff}delete from t", LITE),
+            ("select 1\u{a0}, 2", PG),
+            ("select 1\u{200b}", MY),
+            // MySQL sees no comment without a plain space.
+            ("select 1 --\u{a0}1; delete from t", MY),
             // With standard_conforming_strings off.
             (r"select '\' ; select '; delete from t; --'", PG),
             // With NO_BACKSLASH_ESCAPES, and with it in double quotes.
