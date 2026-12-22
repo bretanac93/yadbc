@@ -234,6 +234,19 @@ impl ConnectionsView {
     }
 
     fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.load(id, false, window, cx);
+    }
+
+    /// Selects a saved connection and connects to it, unless one is already connecting.
+    pub fn connect(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy {
+            self.load(id, true, window, cx);
+        }
+    }
+
+    /// Puts a saved connection in the form, then its secrets; with
+    /// `then_connect`, connects once they're there.
+    fn load(&mut self, id: String, then_connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved.connections.iter().find(|c| c.id == id).cloned() else { return };
         self.selected = Some(id.clone());
         (self.status, self.untrusted) = (None, None);
@@ -255,7 +268,15 @@ impl ConnectionsView {
                         this.password.update(cx, |s, cx| s.set_value(pw.unwrap_or_default(), window, cx));
                         this.ssh_secret.update(cx, |s, cx| s.set_value(ssh.unwrap_or_default(), window, cx));
                     }
-                    Err(e) => this.status = Some(Err(e)),
+                    // A database file has no password to miss.
+                    Err(_) if then_connect && conn.kind.server().is_none() => {}
+                    Err(e) => {
+                        this.status = Some(Err(e));
+                        return cx.notify();
+                    }
+                }
+                if then_connect && !this.busy {
+                    this.open(true, cx);
                 }
                 cx.notify();
             });

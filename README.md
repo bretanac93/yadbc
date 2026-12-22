@@ -87,6 +87,8 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 
 | Keys | Does |
 |---|---|
+| Ctrl+P | Go to a connection, database, schema, table, view, function, script or past statement |
+| Ctrl+Shift+P | Run a command by name |
 | Ctrl+Enter | Run the selection, or the statement under the cursor |
 | Ctrl+Shift+Enter | Run everything; each statement that returns rows gets its own "Result N" tab |
 | Esc | Cancel the running query |
@@ -96,6 +98,8 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+C in the grid | Copy the selected cell, row or column |
 
 On macOS, use Cmd for these, except Ctrl+Space.
+
+**Going to things.** Ctrl+P searches every open connection at once, and the saved ones by name; each match shows its connection and database. Letters in order are enough (`oi` finds `order_items`), `audit.events` names a schema, and a second word narrows by place (`orders production`). Functions and the 200 newest statements of each connection's history open in a new tab to review; nothing runs. Ctrl+Shift+P lists the commands that work where you are, with their shortcuts. Esc goes back to where you were typing.
 
 **Running.** A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. When the database reports where an error is, the spot is underlined and "Go to error" jumps to it.
 
@@ -197,7 +201,7 @@ In **Settings → Fonts**, choose a family and size for the interface, SQL edito
 
 **Text rendering** applies to the whole app. Choose **System default**, **Grayscale** or **Subpixel**. If subpixel rendering is unavailable, GPUI uses grayscale.
 
-The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. The choice is kept in `~/.config/yadbc/settings.toml`.
+The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. Change theme, in the commands (Ctrl+Shift+P), shows each theme as you move through the list: Enter keeps it, Esc goes back to the one before. The choice is kept in `~/.config/yadbc/settings.toml`.
 
 Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are added to the list and reload when they change.
 

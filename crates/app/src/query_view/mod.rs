@@ -52,7 +52,10 @@ const ROW_CAP: usize = 50_000;
 
 actions!(
     yadbc,
-    [CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward]
+    [
+        CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
+        RunStatement, RunAll
+    ]
 );
 
 type OnSort = Rc<dyn Fn(String, ColumnSort, &mut Window, &mut App)>;
