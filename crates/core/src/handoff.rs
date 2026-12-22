@@ -1,11 +1,9 @@
-//! SQL an AI agent hands to the person through the MCP server: appended to
-//! the connection's scratchpad for them to read and run. Nothing here runs it.
+//! SQL an AI agent hands to the person through the MCP server, to review and
+//! run. Nothing here runs it.
 //!
-//! The MCP server and the app are separate processes. While the app runs, the
-//! server drops a note in an inbox folder, and the app (checking every second)
-//! appends the SQL to the open tab, which holds the latest text. Otherwise the
-//! server appends to the connection's latest script itself, and it opens when
-//! the person connects.
+//! The MCP server and the app are separate processes. The server drops a note
+//! in an inbox folder; the app, checking every second, makes it a proposal
+//! ([`crate::proposals`]). A note sent while the app is closed waits there.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -65,21 +63,39 @@ pub fn append_to(existing: &str, text: &str) -> String {
     if existing.is_empty() { text.to_string() } else { format!("{existing}\n\n{text}") }
 }
 
-/// A closed connection can only open its default database. A switched
-/// database must be open before its scratchpad can receive SQL.
+/// Whether SQL meant for `database` can go to a connection as it's open now.
+/// A closed connection can only open its default database.
 pub fn matches_database(database: Option<&str>, current: Option<&Open>) -> bool {
     database == current.and_then(|o| o.database.as_deref())
 }
 
-/// A scratchpad entry waiting for its target database.
-#[derive(serde::Serialize, serde::Deserialize)]
+/// SQL waiting for the app.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Note {
     /// Saved connection id.
     pub connection: String,
     /// Database override at the time the agent chose its target.
     pub database: Option<String>,
-    /// SQL with its attribution.
+    /// SQL with its attribution: all an app from before proposals reads.
     pub text: String,
+    /// `None` from a server that predates proposals.
+    #[serde(default)]
+    pub proposal: Option<Proposed>,
+}
+
+/// What the person is asked to approve.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Proposed {
+    /// Who sent it, as the client named itself.
+    pub client: String,
+    pub title: Option<String>,
+    /// The SQL alone, exactly as it would run.
+    pub sql: String,
+    /// The connection as it was, to notice if it's since been edited to point
+    /// elsewhere: its id stays the same. Passwords aren't part of it.
+    pub target: Connection,
+    /// Seconds since the Unix epoch.
+    pub at: u64,
 }
 
 /// Queues SQL for the app. A separate extension keeps older apps from
@@ -87,15 +103,14 @@ pub struct Note {
 ///
 /// # Errors
 /// Returns an error if the note cannot be written or published.
-pub fn send(inbox: &Path, connection: &str, database: Option<&str>, text: &str) -> Result<(), String> {
+pub fn send(inbox: &Path, note: &Note) -> Result<(), String> {
     std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
     let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let note = inbox.join(format!("{nanos}-{}.sql-note", std::process::id()));
-    let tmp = note.with_extension("tmp");
-    let entry = Note { connection: connection.into(), database: database.map(str::to_owned), text: text.into() };
-    let bytes = serde_json::to_vec(&entry).map_err(|e| e.to_string())?;
+    let path = inbox.join(format!("{nanos}-{}.sql-note", std::process::id()));
+    let tmp = path.with_extension("tmp");
+    let bytes = serde_json::to_vec(note).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, note).map_err(|e| e.to_string())
+    std::fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
 /// Appends `text` to the latest script in `dir` (a new one if there's none),
@@ -117,14 +132,14 @@ pub fn append_to_latest(dir: &Path, text: &str) -> Result<PathBuf, String> {
 }
 
 /// Marks the app as running for the next few seconds: the app on each check,
-/// and the server right after starting it, so a call that follows sends its
-/// SQL to the inbox instead of starting a second app.
+/// and the server right after starting it, so a call that follows doesn't
+/// start a second app.
 pub fn mark_alive(inbox: &Path) {
     let _ = std::fs::create_dir_all(inbox).and_then(|()| std::fs::write(inbox.join(ALIVE), ""));
 }
 
-/// Reads pending SQL oldest first. The app claims each file only after
-/// checking the live workspace, since a switch can finish during this read.
+/// Reads pending SQL oldest first. The app deletes each file once it has kept
+/// the proposal.
 pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
     mark_alive(inbox);
     let Ok(entries) = std::fs::read_dir(inbox) else { return vec![] };
@@ -136,7 +151,7 @@ pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
         let contents = std::fs::read_to_string(&path).ok()?;
         let note = if path.extension()?.to_str()? == "note" {
             let (id, text) = contents.split_once('\n')?;
-            Note { connection: id.into(), database: None, text: text.into() }
+            Note { connection: id.into(), database: None, text: text.into(), proposal: None }
         } else {
             serde_json::from_str(&contents).ok()?
         };
@@ -147,7 +162,7 @@ pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
 /// What the app does with a note, by what the files say now.
 #[derive(Debug, PartialEq)]
 pub enum Delivery<'a> {
-    /// Add it to this connection's scratchpad.
+    /// Make it a proposal for this connection.
     Deliver(&'a Connection),
     /// Agents lost the connection since they sent it: this one, or `None` if
     /// it was deleted.
@@ -169,12 +184,6 @@ pub fn delivery<'a>(connection: &str, saved: &'a Result<Vec<(Connection, Access)
         },
         found => Delivery::Discard(found.map(|(c, _)| c)),
     }
-}
-
-/// Only one app can claim a note, and only while its target matches.
-pub fn claim(path: &Path, note: &Note, open: &[Open]) -> bool {
-    let current = open.iter().find(|o| o.id == note.connection);
-    matches_database(note.database.as_deref(), current) && std::fs::remove_file(path).is_ok()
 }
 
 /// Lists the app's open connections for the MCP server. Written whole, then
@@ -234,7 +243,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_sql_reaches_the_app_once_or_the_latest_script() {
+    fn notes_from_any_version_arrive_and_scripts_grow() {
         let root = std::env::temp_dir().join(format!("yadbc-handoff-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (inbox, dir) = (root.join("inbox"), root.join("scripts"));
@@ -242,25 +251,14 @@ mod tests {
         mark_alive(&inbox);
         assert!(app_running(&inbox), "a server that just started the app sees it running");
         std::fs::write(inbox.join("0.note"), "c1\n-- a\nselect 1\n").unwrap();
-        send(&inbox, "c2", Some("archive"), "-- b\nselect 2\n").unwrap();
-        let notes = pending(&inbox);
-        assert_eq!(notes.len(), 2);
-        assert_eq!(notes[0].1.connection, "c1");
-        assert_eq!(notes[0].1.text, "-- a\nselect 1\n");
-        assert_eq!(notes[0].1.database, None);
-        let note = &notes[1].1;
-        assert_eq!(note.connection, "c2");
-        assert_eq!(note.text, "-- b\nselect 2\n");
-        assert_eq!(note.database.as_deref(), Some("archive"));
-        assert!(claim(&notes[0].0, &notes[0].1, &[]));
-        let path = &notes[1].0;
-        assert!(!claim(path, note, &[]));
-        let mut open = [Open { id: "c2".into(), database: None, active: true, target: None }];
-        assert!(!claim(path, note, &open));
-        open[0].database = Some("archive".into());
-        assert!(claim(path, note, &open));
-        assert!(!claim(path, note, &open));
-        assert!(pending(&inbox).is_empty());
+        std::fs::write(inbox.join("1.sql-note"), r#"{"connection":"c2","database":null,"text":"select 2"}"#).unwrap();
+        let target = Connection::new("shop".into(), crate::connections::Kind::Sqlite { path: "/shop.db".into() });
+        let proposal = Proposed { client: "Codex".into(), title: None, sql: "select 3".into(), target, at: 1 };
+        let sent = Note { connection: "c3".into(), database: Some("archive".into()), text: "-- b\nselect 3\n".into(), proposal: Some(proposal) };
+        send(&inbox, &sent).unwrap();
+        let notes: Vec<Note> = pending(&inbox).into_iter().map(|(_, note)| note).collect();
+        let older = |id: &str, text: &str| Note { connection: id.into(), database: None, text: text.into(), proposal: None };
+        assert_eq!(notes, [older("c1", "-- a\nselect 1\n"), older("c2", "select 2"), sent]);
         assert!(app_running(&inbox));
         // No scripts yet: a new one; then the same one grows.
         let first = append_to_latest(&dir, "-- a\nselect 1\n").unwrap();

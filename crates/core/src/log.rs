@@ -22,7 +22,8 @@ pub fn append(path: &Path, time: u64, text: &str) -> io::Result<()> {
     }
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(file, "{time}\t{text}")
+    // One write: the app and each client's server append to the same file.
+    file.write_all(format!("{time}\t{text}\n").as_bytes())
 }
 
 /// The last `n` entries, newest first: (time, text). A missing log has none.

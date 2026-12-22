@@ -127,6 +127,8 @@ pub struct QueryView {
     /// Waiting for "Run anyway": the run, its SQL, and the starts of the
     /// statements that would change every row of a table.
     confirm: Option<(Run, String, Vec<String>)>,
+    /// The agent's proposal this tab is running or about to.
+    approved: Option<crate::proposals::Approved>,
     /// SQL the user chose to run anyway; it runs without asking again.
     confirmed: Option<String>,
     /// The last Explain's plan, shown instead of the results until something runs.
@@ -283,6 +285,7 @@ impl QueryView {
             run_after: None,
             confirm: None,
             confirmed: None,
+            approved: None,
             plan: Load::Idle,
             checker: None,
             _check: None,
@@ -348,6 +351,19 @@ impl QueryView {
         self.run(Run::Editor { current: false }, window, cx);
     }
 
+    /// Runs a proposal the person approved, as [`Self::run_sql`] would, and
+    /// notes how it ended.
+    pub fn run_approved(&mut self, approved: crate::proposals::Approved, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = approved.sql().to_string();
+        self.set_sql(sql.clone(), window, cx);
+        if self.sql(cx) != sql {
+            self.notice = Some(Err("Not run: the editor can't hold this SQL as it was shown.".into()));
+            return;
+        }
+        self.approved = Some(approved);
+        self.run(Run::Editor { current: false }, window, cx);
+    }
+
     /// Formats the selection, or all of the editor's SQL; Undo takes it back.
     fn format_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = self.session.dialect();
@@ -381,24 +397,6 @@ impl QueryView {
     pub fn detach_script(&mut self) -> Option<PathBuf> {
         self._autosave = None;
         self.script.take().map(|(p, _)| p)
-    }
-
-    /// Adds `text` after this tab's SQL, saves the script, and puts the cursor
-    /// at the end. False for a tab with no script, such as a browsed table.
-    pub fn append_sql(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.script.is_none() {
-            return false;
-        }
-        let sql = yadbc_core::handoff::append_to(&self.sql(cx), text);
-        self.editor.update(cx, |e, cx| {
-            e.set_value(sql, window, cx);
-            let end = e.text().offset_to_position(e.text().len());
-            e.set_cursor_position(end, window, cx);
-        });
-        if self.save_script(cx) {
-            cx.emit(TabEvent::Saved);
-        }
-        true
     }
 
     pub fn script(&self) -> Option<&Path> {
@@ -454,6 +452,9 @@ impl QueryView {
 
     /// Writes the query that just ended to the history.
     fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(approved) = self.approved.take() {
+            approved.end(rows, error.as_deref());
+        }
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
         let elapsed = self.exec.elapsed();
         let ran_at = history::now().saturating_sub(elapsed.as_secs());
@@ -593,6 +594,10 @@ impl QueryView {
         }
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
+        if self.approved.as_mut().is_some_and(|a| browse.is_some() || !a.starts(&sql)) {
+            // Something else is running: the approval went unused.
+            self.approved = None;
+        }
         self.changes_schema = changes_schema(&sql);
         self.exec = Execution::start(self.session.query(sql));
         self.error_at = None;

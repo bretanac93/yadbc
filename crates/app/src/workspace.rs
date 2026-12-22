@@ -15,6 +15,7 @@ use std::path::PathBuf;
 
 use yadbc_core::scripts;
 
+use crate::proposals::Approved;
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::query_view::{ParamStore, QueryView, TabEvent};
 use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
@@ -53,6 +54,8 @@ enum Opening {
     /// An existing script, not run.
     Script(PathBuf),
     Table { schema: String, table: String },
+    /// An agent's proposal, to run.
+    Approved(Box<Approved>),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -200,10 +203,8 @@ impl Workspace {
                     return cx.notify();
                 }
             },
-            Opening::Query { sql, .. } => self.scripts.as_ref().and_then(|(dir, _)| {
-                let path = scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|_| p));
-                path.map_err(|e| self.error = Some(format!("Couldn't create a script: {e}"))).ok().map(|p| (p, sql.clone()))
-            }),
+            Opening::Query { sql, .. } => self.new_script(sql),
+            Opening::Approved(approved) => self.new_script(approved.sql()),
             Opening::Table { .. } => None,
         };
         let title = match &what {
@@ -222,6 +223,7 @@ impl Workspace {
             match what {
                 Opening::Query { sql, run: true } => view.run_sql(sql, window, cx),
                 Opening::Table { schema, table } => view.open_table(&schema, &table, window, cx),
+                Opening::Approved(approved) => view.run_approved(*approved, window, cx),
                 _ => {}
             }
             if let Some((path, text)) = script {
@@ -246,6 +248,13 @@ impl Workspace {
         self.activate(self.tabs.len() - 1, window, cx);
     }
 
+    /// A new script holding `sql`, when there's a scripts folder.
+    fn new_script(&mut self, sql: &str) -> Option<(PathBuf, String)> {
+        let (dir, _) = self.scripts.as_ref()?;
+        let path = scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|_| p));
+        path.map_err(|e| self.error = Some(format!("Couldn't create a script: {e}"))).ok().map(|p| (p, sql.to_string()))
+    }
+
     /// Notes which scripts have tabs, to reopen them next time.
     fn remember_tabs(&mut self, cx: &mut Context<Self>) {
         let Some((dir, _)) = &self.scripts else { return };
@@ -262,13 +271,14 @@ impl Workspace {
         }
     }
 
-    /// Adds SQL an agent sent after the active tab's; a browsed table's tab has
-    /// no script, so it goes to a new tab then.
-    pub fn append_sql(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        let appended = self.tabs.get(self.active).is_some_and(|tab| tab.update(cx, |t, cx| t.append_sql(&text, window, cx)));
-        if !appended {
-            self.open(vec![Opening::Query { sql: text, run: false }], window, cx);
-        }
+    /// The sidebar's connection, to fork a tab's from.
+    pub fn session(&self) -> Session {
+        self.session.clone()
+    }
+
+    /// Runs an approved proposal in a new tab, on `session`.
+    pub fn run_approved(&mut self, session: Session, approved: Approved, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(session, Opening::Approved(Box::new(approved)), window, cx);
     }
 
     /// Shows the table's tab, or opens one.

@@ -225,7 +225,7 @@ impl QueryView {
                         .ghost()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm = None;
+                            (this.confirm, this.approved) = (None, None);
                             cx.notify();
                         })),
                 )

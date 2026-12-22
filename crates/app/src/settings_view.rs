@@ -19,6 +19,7 @@ use gpui_kit::*;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
 use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs, TextRendering};
+use yadbc_core::activity::{self, Filter, Line, Outcome, REVIEW};
 use yadbc_core::{connections, handoff, log};
 
 use crate::history_panel::ago;
@@ -70,7 +71,9 @@ pub struct SettingsView {
     names: HashMap<String, String>,
     app_log: Vec<(u64, String)>,
     /// What agents did through the MCP server.
-    mcp_log: Vec<(u64, String)>,
+    mcp_log: Vec<(u64, Line)>,
+    /// Which of it shows.
+    filter: Filter,
     activity_scroll: ScrollHandle,
     _activity_watch: Task<()>,
     /// What clients start as the MCP server (with `mcp`); `None` if it can't be found.
@@ -132,6 +135,7 @@ impl SettingsView {
             names,
             app_log: vec![],
             mcp_log: vec![],
+            filter: Filter::default(),
             activity_scroll: ScrollHandle::new(),
             _activity_watch: Self::watch_activity(cx),
             program: handoff::app_program(),
@@ -149,7 +153,7 @@ impl SettingsView {
         this
     }
 
-    // The MCP server writes from another process. Only read the tail when the file changes.
+    // The MCP server writes from another process. Only read the log when it changes.
     fn watch_activity(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             let path = log::path("mcp");
@@ -163,7 +167,7 @@ impl SettingsView {
                 let path = path.clone();
                 let (stamp, entries) = cx.background_executor().spawn(async move {
                     let stamp = path.metadata().ok().map(|m| (m.len(), m.modified().ok()));
-                    (stamp, (stamp != last).then(|| log::tail(&path, SHOWN)))
+                    (stamp, (stamp != last).then(|| activity::read(&path)))
                 }).await;
                 let Some(entries) = entries else { continue };
                 let Ok(()) = this.update(cx, |v, cx| {
@@ -184,7 +188,7 @@ impl SettingsView {
         self.activity_scroll.max_offset().y + self.activity_scroll.offset().y <= px(1.)
     }
 
-    fn set_activity(&mut self, entries: Vec<(u64, String)>) {
+    fn set_activity(&mut self, entries: Vec<(u64, Line)>) {
         self.activity_scroll.scroll_to_bottom();
         self.mcp_log = entries;
     }
@@ -197,7 +201,7 @@ impl SettingsView {
             None => Err("The history file couldn't be opened.".into()),
         };
         self.app_log = log::tail(&log::path("app"), SHOWN);
-        self.set_activity(log::tail(&log::path("mcp"), SHOWN));
+        self.set_activity(activity::read(&log::path("mcp")));
         let at = Places::here();
         let program = self.program.clone().unwrap_or_default();
         self.clients = Client::ALL.iter().map(|&c| (c, c.status(&at, &program))).collect();
@@ -496,11 +500,83 @@ impl SettingsView {
             })))
             .group(SettingGroup::new().title("Clients").item(SettingItem::render(move |_, _, cx| render_clients(&clients, cx))))
             .group(SettingGroup::new().title("Activity").item(SettingItem::render(move |_, _, cx| {
-                view.read(cx).render_activity(cx)
+                let v = view.read(cx);
+                v_flex()
+                    .w_full()
+                    .gap_2()
+                    .child(v.render_filters(&view, cx))
+                    .child(v.render_activity(cx))
+                    .child(div().text_xs().text_color(cx.theme().foreground.opacity(0.75)).child(
+                        "Clients name themselves; yadbc doesn't verify it. Text values, comments, passwords and anything a database error quotes are left out.",
+                    ))
+                    .into_any_element()
             })))
     }
 
+    /// A menu for each thing the activity can be narrowed by.
+    fn render_filters(&self, view: &Entity<Self>, cx: &App) -> impl IntoElement {
+        fn menu<T: Clone + PartialEq + 'static>(
+            (id, any): (&'static str, &'static str),
+            options: Vec<(SharedString, T)>,
+            chosen: &Option<T>,
+            pick: fn(&mut Filter) -> &mut Option<T>,
+            view: &Entity<SettingsView>,
+        ) -> AnyElement {
+            let label = options.iter().find(|(_, v)| Some(v) == chosen.as_ref()).map_or(any.into(), |(l, _)| l.clone());
+            let (view, chosen) = (view.clone(), chosen.clone());
+            Button::new(id)
+                .small()
+                .outline()
+                .dropdown_caret(true)
+                .accessibility_label(format!("{id}: {label}"))
+                .child(div().max_w(px(150.)).truncate().child(label))
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu.scrollable(true).max_h(px(320.));
+                    let all = std::iter::once((SharedString::from(any), None)).chain(options.iter().map(|(l, v)| (l.clone(), Some(v.clone()))));
+                    for (label, value) in all {
+                        let view = view.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(value == chosen).on_click(move |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                *pick(&mut v.filter) = value.clone();
+                                v.activity_scroll.scroll_to_bottom();
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                })
+                .into_any_element()
+        }
+        let texts = |get: fn(&Line) -> Option<&str>, chosen: &Option<String>| -> Vec<(SharedString, String)> {
+            // One chosen stays listed when the log rolls over.
+            let all: std::collections::BTreeSet<&str> = self.mcp_log.iter().filter_map(|(_, l)| get(l)).chain(chosen.as_deref()).collect();
+            all.into_iter().map(|s| (s.to_string().into(), s.to_string())).collect()
+        };
+        let f = &self.filter;
+        let outcomes = Outcome::ALL.into_iter().map(|o| (o.label().into(), o)).collect();
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(menu(("Client", "Any client"), texts(Line::client, &f.client), &f.client, |f| &mut f.client, view))
+            .child(menu(("Connection", "Any connection"), texts(Line::connection, &f.connection), &f.connection, |f| &mut f.connection, view))
+            .child(menu(("Tool", "Any tool"), texts(Line::tool, &f.tool), &f.tool, |f| &mut f.tool, view))
+            .child(menu(("Outcome", "Any outcome"), outcomes, &f.outcome, |f| &mut f.outcome, view))
+            .when(*f != Filter::default(), |row| {
+                let view = view.clone();
+                row.child(Button::new("clear-filters").small().ghost().label("Clear").on_click(move |_, _, cx| {
+                    view.update(cx, |v, cx| {
+                        v.filter = Filter::default();
+                        v.activity_scroll.scroll_to_bottom();
+                        cx.notify();
+                    });
+                }))
+            })
+            .text_color(cx.theme().foreground)
+    }
+
     fn render_activity(&self, cx: &App) -> AnyElement {
+        let mut shown: Vec<_> = self.mcp_log.iter().filter(|(_, line)| self.filter.matches(line)).take(SHOWN).collect();
+        shown.reverse();
         let theme = cx.theme();
         let dim = theme.foreground.mix(theme.muted, 0.30);
         v_flex()
@@ -516,9 +592,11 @@ impl SettingsView {
             .font_family(theme.mono_font_family.clone())
             .text_xs()
             .line_height(px(18.))
-            .when(self.mcp_log.is_empty(), |d| d.text_color(dim).child("No activity yet."))
-            .children(self.mcp_log.iter().rev().map(|(time, text)| {
-                let (line, client) = activity_line(*time, text);
+            .when(shown.is_empty(), |d| {
+                d.text_color(dim).child(if self.mcp_log.is_empty() { "No activity yet." } else { "Nothing matches these filters." })
+            })
+            .children(shown.into_iter().map(|(time, line)| {
+                let (line, client) = activity_line(*time, line);
                 div().flex_shrink_0().child(StyledText::new(line).with_highlights([
                     (0..client.start, HighlightStyle { color: Some(dim), ..Default::default() }),
                     (client, HighlightStyle { color: Some(theme.link), ..Default::default() }),
@@ -620,22 +698,33 @@ fn render_log(entries: &[(u64, String)], empty: &'static str, cx: &App) -> AnyEl
         .into_any_element()
 }
 
-/// Keep SQL and errors verbatim, including any separators inside them.
-fn activity_line(time: u64, text: &str) -> (String, std::ops::Range<usize>) {
-    let stamp = i64::try_from(time).ok()
-        .and_then(|s| jiff::Timestamp::from_second(s).ok())
-        .map_or_else(|| time.to_string(), |t| t.to_string());
+/// A time in full, in UTC as the log files have it.
+pub fn stamp(time: u64) -> String {
+    i64::try_from(time).ok().and_then(|s| jiff::Timestamp::from_second(s).ok()).map_or_else(|| time.to_string(), |t| t.to_string())
+}
+
+/// An entry as text, and where its client is in it.
+fn activity_line(time: u64, line: &Line) -> (String, std::ops::Range<usize>) {
+    let stamp = stamp(time);
     let start = stamp.len() + 1;
-    match text.split_once(" · ") {
-        Some((client, call)) => (format!("{stamp} [{client}] {call}"), start..start + client.len() + 2),
-        None => (format!("{stamp} {text}"), start..start),
-    }
+    let (client, rest) = match line {
+        Line::Entry(e) => {
+            let place = e.connection.as_ref().map(|c| e.database.as_ref().map_or(c.clone(), |d| format!("{c} / {d}")));
+            let parts = [Some(e.tool.clone()), place, Some(e.outcome.label().to_string()), e.sql.clone(), e.error.clone()];
+            (e.client.as_str(), parts.into_iter().flatten().collect::<Vec<_>>().join(" · "))
+        }
+        // As written, including any separators in its SQL.
+        Line::Text(text) => match text.split_once(" · ") {
+            Some((client, call)) => (client, call.to_string()),
+            None => return (format!("{stamp} {text}"), start..start),
+        },
+    };
+    (format!("{stamp} [{client}] {rest}"), start..start + client.len() + 2)
 }
 
 /// When `client` last called a tool, from the activity log (newest first).
-fn last_used(client: Client, log: &[(u64, String)]) -> Option<u64> {
-    let prefix = format!("{} · ", client.label());
-    log.iter().find(|(_, text)| text.starts_with(&prefix)).map(|(time, _)| *time)
+fn last_used(client: Client, log: &[(u64, Line)]) -> Option<u64> {
+    log.iter().find(|(_, l)| l.client() == Some(client.label()) && l.tool() != Some(REVIEW)).map(|(time, _)| *time)
 }
 
 /// Each client: whether yadbc is set up in it, and the button to change that.
@@ -766,16 +855,39 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use super::activity_line;
+    // Not `*`: that brings in GPUI's own `test`.
+    use super::{Client, activity_line, last_used};
+    use yadbc_core::activity::{Entry, Line, Outcome, REVIEW};
+
+    fn entry(tool: &str) -> Line {
+        Line::Entry(Entry {
+            client: "Codex".into(),
+            tool: tool.into(),
+            connection: Some("shop".into()),
+            database: Some("archive".into()),
+            outcome: Outcome::Failed,
+            sql: Some("select '…'".into()),
+            error: Some("no".into()),
+        })
+    }
 
     #[test]
-    fn activity_preserves_sql_and_unknown_entries() {
+    fn activity_reads_the_same_from_entries_and_older_text() {
+        assert_eq!(activity_line(0, &entry("run_query")).0, "1970-01-01T00:00:00Z [Codex] run_query · shop / archive · Failed · select '…' · no");
+        let old = |text: &str| Line::Text(text.into());
         assert_eq!(
-            activity_line(0, "Codex · run_query · shop · select 'a · b'").0,
+            activity_line(0, &old("Codex · run_query · shop · select 'a · b'")).0,
             "1970-01-01T00:00:00Z [Codex] run_query · shop · select 'a · b'"
         );
-        let (line, client) = activity_line(1, "Tést · list_tables");
+        let (line, client) = activity_line(1, &old("Tést · list_tables"));
         assert_eq!(&line[client], "[Tést]");
-        assert!(activity_line(u64::MAX, "older entry").0.ends_with(" older entry"));
+        assert!(activity_line(u64::MAX, &old("older entry")).0.ends_with(" older entry"));
+    }
+
+    #[test]
+    fn deciding_on_a_proposal_is_not_the_client_using_yadbc() {
+        let log = [(9, entry(REVIEW)), (5, entry("run_query")), (2, entry("list_tables"))];
+        assert_eq!(last_used(Client::Codex, &log), Some(5));
+        assert_eq!(last_used(Client::Cursor, &log), None);
     }
 }
