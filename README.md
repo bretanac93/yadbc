@@ -116,6 +116,8 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 **Parameters.** Write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already quoted, or an expression in parentheses (`(now() - interval '1 day')`). `::casts`, strings and comments are left alone. History records the SQL with the values filled in.
 
+**Transactions.** Each tab has its own. It starts in auto-commit; Begin, beside the editor's buttons and in the command palette, keeps changes uncommitted until Commit or Roll back, and so does `begin` typed by hand. The tab shows the database's own state (open, failed or lost) and the time since it began. Closing the tab, disconnecting, switching database or closing the window asks first while one is open. If the connection drops, the tab says what became of the transaction and offers Reconnect.
+
 **Vim keys.** The Vim button above the editor turns them on (and is remembered). Normal, insert, visual and visual line modes; counts; `h j k l w b e 0 ^ $ gg G f t`; `d c y` with motions and the `iw aw i" i' i(` text objects; `dd cc yy x D C s S p P J r o O u Ctrl+R`; `.` to repeat; `/ ? n N` search (case-insensitive unless the pattern has a capital). Ctrl shortcuts work in every mode, and Ctrl+Enter in visual mode runs the selection. Not there: named registers, marks, macros, `:` commands.
 
 ## Browsing and editing tables
@@ -126,7 +128,7 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 **Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
 
-**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard; closing the tab or leaving the connection waits until then.
+**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
@@ -215,7 +217,9 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 - **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
 - **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
-Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
+Save applies SQL access to all clients. Client setup and removal take effect immediately.
+
+A connection can have its own access, under **Safety** in its settings: one of the three above, or **Disabled**, which hides it from agents entirely. That way agents can write to a local database, read staging and never reach production, with all three open. A connection's own access replaces the global setting, whether it allows more or less; **Same as Settings** follows it. Either way, agents can't write on a read-only connection. Changes apply from the agent's next call.
 
 By hand, with Claude Code:
 

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::Access;
 use crate::ssh::SshSettings;
 use crate::{ClientCert, Trust};
 
@@ -21,6 +22,9 @@ pub struct Connection {
     /// The [`Group`] it is filed under, by id; `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// What AI agents may do here; `None` follows the global setting.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "Access::read")]
+    pub agents: Option<Access>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -51,6 +55,15 @@ impl Kind {
         match self {
             Kind::Postgres(s) | Kind::Mysql(s) => Some(s),
             Kind::Sqlite { .. } => None,
+        }
+    }
+
+    /// The SQL it speaks, known before connecting.
+    pub fn dialect(&self) -> crate::Dialect {
+        match self {
+            Kind::Postgres(_) => crate::Dialect::POSTGRES,
+            Kind::Mysql(_) => crate::Dialect::MYSQL,
+            Kind::Sqlite { .. } => crate::Dialect::SQLITE,
         }
     }
 
@@ -124,7 +137,27 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, agents: None, kind }
+    }
+}
+
+impl Connection {
+    /// What it points to, apart from what it's called, how it's filed and what
+    /// agents may do.
+    fn target(&self) -> Connection {
+        Connection { name: String::new(), color: None, group: None, agents: None, ..self.clone() }
+    }
+
+    /// Whether a session opened from `self` is still one to `saved`.
+    pub fn same_target(&self, saved: &Connection) -> bool {
+        self.target() == saved.target()
+    }
+
+    /// Tells targets apart across processes, without giving their settings away.
+    pub fn fingerprint(&self) -> String {
+        use sha2::Digest;
+        let text = toml::to_string(&self.target()).expect("a connection is written as TOML");
+        sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -187,34 +220,85 @@ pub fn default_path() -> PathBuf {
 /// A missing file is an empty list. A connection filed under a group that
 /// isn't there, as after editing the file by hand, loads ungrouped.
 pub fn load(path: &Path) -> Result<Saved, String> {
+    Ok(load_existing(path)?.unwrap_or_default())
+}
+
+/// As [`load`], but `None` when there's no file.
+pub(crate) fn load_existing(path: &Path) -> Result<Option<Saved>, String> {
     let mut saved = match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str::<Saved>(&text).map_err(|e| format!("{}: {e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let groups: Vec<String> = saved.groups.iter().map(|g| g.id.clone()).collect();
     for conn in &mut saved.connections {
         conn.group = conn.group.take().filter(|id| groups.contains(id));
     }
-    Ok(saved)
+    Ok(Some(saved))
 }
 
-/// Writes to a temporary file and renames it over the old one, so a crash
-/// mid-write never leaves a truncated file behind.
+/// Writes to a temporary file and renames it over the old one, so neither a
+/// crash nor another process reading ever meets a truncated file. Keeps the
+/// old one's permissions, and a link, as dotfile managers make, stays one.
+///
+/// # Errors
+/// When the file can't be written, or is marked read-only.
+pub(crate) fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let target = link_target(path).map_err(err)?;
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let existing = match std::fs::metadata(&target) {
+        Ok(meta) if meta.permissions().readonly() => return Err(format!("{}: the file is read-only", path.display())),
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".yadbc-");
+    // A new file gets what the umask allows, not tempfile's owner-only.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut tmp = builder.tempfile_in(dir).map_err(err)?;
+    if let Some(permissions) = existing {
+        tmp.as_file().set_permissions(permissions).map_err(err)?;
+    }
+    tmp.write_all(text.as_bytes()).map_err(err)?;
+    // Not tempfile's own rename: on Windows it fails while someone reads the old file.
+    let (_, tmp) = tmp.keep().map_err(|e| err(e.error))?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err(e)
+    })
+}
+
+/// Where `path` ends up after following links, even if nothing is there yet.
+fn link_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    // As many as Linux follows; more is a loop.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_symlink() => {
+                let link = std::fs::read_link(&target)?;
+                target = target.parent().unwrap_or(Path::new("")).join(link);
+            }
+            Ok(_) => return Ok(target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(target),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many links"))
+}
+
+/// Replaces the file whole.
 ///
 /// # Errors
 /// When the file can't be written, or when the one already there can't be
 /// read: replacing it would lose the connections in it.
 pub fn save(path: &Path, saved: &Saved) -> Result<(), String> {
     load(path)?;
-    let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let text = toml::to_string(saved).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    replace_file(path, &toml::to_string(saved).map_err(|e| e.to_string())?)
 }
 
 const KEYRING_SERVICE: &str = "yadbc";
@@ -318,6 +402,47 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let path = tmp("link");
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        // Relative and nested, with nothing at the end yet.
+        symlink("middle.toml", &path).unwrap();
+        symlink("dotfiles/real.toml", dir.join("middle.toml")).unwrap();
+        let real = dir.join("dotfiles/real.toml");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        replace_file(&path, "one").unwrap();
+        assert!(path.is_symlink() && dir.join("middle.toml").is_symlink());
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o600)).unwrap();
+        replace_file(&path, "two").unwrap();
+        assert_eq!((std::fs::read_to_string(&real).unwrap().as_str(), mode(&real)), ("two", 0o600));
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o400)).unwrap();
+        assert!(replace_file(&path, "three").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "two");
+        // A new file is as readable as any other the person makes.
+        let (new, plain) = (dir.join("new.toml"), dir.join("plain"));
+        replace_file(&new, "").unwrap();
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(mode(&new), mode(&plain));
+        symlink("loop.toml", dir.join("loop.toml")).unwrap();
+        assert!(replace_file(&dir.join("loop.toml"), "").is_err());
+        assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1, "no temporary files left");
+    }
+
+    #[test]
+    fn a_fingerprint_changes_only_with_the_target() {
+        let conn = Connection { id: "1".into(), ..Connection::new("prod".into(), Kind::Postgres(ServerSettings::default())) };
+        let relabeled = Connection { name: "x".into(), color: Some("red".into()), group: Some("g".into()), agents: Some(Access::Disabled), ..conn.clone() };
+        assert_eq!(conn.fingerprint(), relabeled.fingerprint());
+        let moved = Kind::Postgres(ServerSettings { host: "elsewhere".into(), ..ServerSettings::default() });
+        for other in [Connection { kind: moved, ..conn.clone() }, Connection { read_only: true, ..conn.clone() }] {
+            assert_ne!(conn.fingerprint(), other.fingerprint());
+        }
+    }
+
     #[test]
     fn a_missing_group_loads_ungrouped() {
         let path = tmp("missing-group");
@@ -325,6 +450,28 @@ mod tests {
         let text = "[[connection]]\nid = \"1\"\nname = \"x\"\ngroup = \"gone\"\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
         std::fs::write(&path, text).unwrap();
         assert_eq!(load(&path).unwrap().connections[0].group, None);
+    }
+
+    #[test]
+    fn an_unknown_agent_access_shuts_agents_out_and_spares_the_rest() {
+        let path = tmp("agent-access");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entry = |id: &str, agents: &str| format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\n{agents}driver = \"sqlite\"\npath = \"/a.db\"\n");
+        let known = [("disabled", Access::Disabled), ("scratchpad", Access::Scratchpad), ("read-only", Access::ReadOnly), ("read-write", Access::ReadWrite)];
+        for (text, access) in known {
+            let file = entry("1", &format!("agents = \"{text}\"\n"));
+            std::fs::write(&path, &file).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(saved.connections[0].agents, Some(access));
+            save(&path, &saved).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap().replace("\n\n", "\n"), file);
+        }
+        for bad in ["\"readwrite\"", "\"Read-Write\"", "\"\"", "true", "3", "[\"read-write\"]", "{ read-write = 1 }"] {
+            std::fs::write(&path, entry("1", &format!("agents = {bad}\n")) + &entry("2", "")).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(saved.connections[0].agents, Some(Access::Disabled), "{bad}");
+            assert_eq!(saved.connections[1].agents, None);
+        }
     }
 
     fn with_two_groups() -> (Saved, String, String) {
