@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::query::RT;
-use crate::drivers::sqlite::sqlite_query;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -195,7 +194,7 @@ fn sqlite_read_only_query_cannot_write() {
     let path = std::env::temp_dir().join(format!("yadbc-ro-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
-    let ro = |sql: &str| collect(&sqlite_query(path.to_string_lossy().into(), sql.into(), true));
+    let ro = |sql: &str| collect(&Sqlite::new(path.to_string_lossy()).query_read_only(sql.into()));
     assert!(ro("insert into t values (1)").is_err());
     assert!(ro("pragma query_only = off; insert into t values (1)").is_err());
     assert_eq!(ro("select count(*) from t").unwrap().get(0, 0), Some("0"));

@@ -44,6 +44,7 @@ impl Render for QueryView {
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
             )
             .child(div().flex_1())
+            .children(self.render_transaction(cx))
             .child(
                 Button::new("vim")
                     .xsmall()
@@ -65,7 +66,7 @@ impl Render for QueryView {
         let error = self.exec.error().is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
         let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
-        v_flex()
+        self.on_transaction_actions(v_flex(), cx)
             .size_full()
             .text_sm()
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(Run::Editor { current: true }, window, cx)))
@@ -85,6 +86,7 @@ impl Render for QueryView {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.render_transaction_notice(cx))
             .child({
                 let editor = v_flex()
                     .size_full()
@@ -95,7 +97,8 @@ impl Render for QueryView {
                 if !self.has_results() {
                     div().flex_1().min_h_0().child(editor).into_any_element()
                 } else {
-                    v_resizable("editor-results")
+                    // Beside the notice above, it takes what's left, not the whole height.
+                    div().flex_1().min_h_0().child(v_resizable("editor-results")
                     .child(resizable_panel().size(px(200.)).size_range(px(90.)..px(2000.)).child(editor))
                     .child(
                         v_flex()
@@ -130,7 +133,7 @@ impl Render for QueryView {
                                     .into_any_element()),
                             })
                             .into_any_element(),
-                    )
+                    ))
                     .into_any_element()
                 }
             })

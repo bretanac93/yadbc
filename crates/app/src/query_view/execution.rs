@@ -116,6 +116,13 @@ impl Execution {
         }
     }
 
+    /// Ends the run without the rows still to come; see [`Query::skip_rest`].
+    pub(super) fn skip_rest(&self) {
+        if let Some(q) = &self.query {
+            q.skip_rest();
+        }
+    }
+
     /// Reading again after a pause.
     pub(super) fn resume(&mut self) {
         if self.phase == Phase::Paused {

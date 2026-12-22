@@ -1,12 +1,15 @@
 //! A running query: its event stream, cancel, and the sink drivers fill it from.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokio::sync::{Notify, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+
 use crate::result::{Chunk, Event};
-use crate::tls::Tls;
 use crate::{Receiver, Sender};
 
 const CHUNK_ROWS: usize = 4096;
@@ -27,57 +30,203 @@ pub(crate) static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// A running query: its events, and the means to stop it.
 pub struct Query {
     pub events: Receiver<Event>,
-    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) stopper: Stopper,
+    /// Keeps the session open while its rows are wanted.
+    pub(crate) _owner: Option<Arc<Owner>>,
+}
+
+/// Stops one operation on a session, and nothing else there.
+pub struct Stopper {
+    pub(crate) turn: Arc<Turn>,
     pub(crate) interrupt: Interrupt,
+}
+
+impl Stopper {
+    pub(crate) fn new(interrupt: Interrupt) -> Self {
+        Self { turn: Arc::default(), interrupt }
+    }
+
+    /// Interrupts it, or gives up its place if it's still waiting for its turn.
+    pub fn cancel(&self) {
+        self.turn.stop();
+        self.turn.interrupt(&self.interrupt);
+    }
+}
+
+/// What a session's clones and its unread queries share. Once the last is gone,
+/// as when its tab closes, nothing more is sent, and what's still running is
+/// interrupted and its connection closed, which rolls back an open transaction.
+/// The threads doing the work must not hold one.
+pub(crate) struct Owner {
+    gone: Arc<AtomicBool>,
+    abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Owner {
+    /// `abandon` ends whatever the connection is running, if anything.
+    pub(crate) fn new(gone: Arc<AtomicBool>, abandon: impl FnOnce() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { gone, abandon: Some(Box::new(abandon)) })
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // First, so that work starting now either sees this or gets interrupted.
+        self.gone.store(true, Ordering::SeqCst);
+        if let Some(abandon) = self.abandon.take() {
+            abandon();
+        }
+    }
 }
 
 pub(crate) enum Interrupt {
     None,
-    Pg(tokio_postgres::CancelToken, Tls),
-    Sqlite(rusqlite::InterruptHandle),
+    Pg(Box<crate::drivers::pg::Canceler>),
+    Sqlite(Arc<OnceLock<rusqlite::InterruptHandle>>),
     Mysql(mysql_async::Opts, u32),
+}
+
+impl Interrupt {
+    /// Stops what the connection is running. The task, if any, ends once the
+    /// server has been told.
+    fn send(&self) -> Option<JoinHandle<()>> {
+        match self {
+            Interrupt::None => None,
+            Interrupt::Pg(canceler) => Some(canceler.cancel()),
+            Interrupt::Sqlite(handle) => {
+                if let Some(handle) = handle.get() {
+                    handle.interrupt();
+                }
+                None
+            }
+            Interrupt::Mysql(opts, id) => Some(crate::drivers::mysql::cancel(opts.clone(), *id)),
+        }
+    }
+}
+
+/// A query's turn on its connection, which does one thing at a time. An
+/// interrupt stops whatever the connection is running, so it's only sent
+/// during the turn, and the turn lasts until it has arrived.
+#[derive(Default)]
+pub(crate) struct Turn {
+    stop: AtomicBool,
+    stage: Mutex<Stage>,
+    /// Told when a query gives up its place in the queue.
+    left: Notify,
+}
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Waiting,
+    /// With the interrupt sent, if one was.
+    Running(Option<JoinHandle<()>>),
+    Over,
+}
+
+/// How long a turn waits for its interrupt to arrive, on a network that hangs.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Turn {
+    /// Waits for `connection`; None if stopped before that. Then call [`Turn::start`].
+    pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>) -> Option<OwnedMutexGuard<T>> {
+        use futures_util::future::{Either, select};
+        match select(pin!(self.left.notified()), pin!(connection.clone().lock_owned())).await {
+            Either::Left(_) => None,
+            Either::Right((held, _)) => Some(held),
+        }
+    }
+
+    /// From here on a cancel interrupts the connection. False if stopped already.
+    pub(crate) fn start(&self) -> bool {
+        let mut stage = self.stage();
+        if !self.stopped() {
+            *stage = Stage::Running(None);
+        }
+        !self.stopped()
+    }
+
+    /// Call before letting go of the connection: from here on a cancel does nothing.
+    pub(crate) async fn end(&self) {
+        self.end_within(INTERRUPT_TIMEOUT).await;
+    }
+
+    async fn end_within(&self, timeout: Duration) {
+        let stage = std::mem::replace(&mut *self.stage(), Stage::Over);
+        if let Stage::Running(Some(mut sent)) = stage
+            && tokio::time::timeout(timeout, &mut sent).await.is_err()
+        {
+            // Left alone it could still arrive, and stop whatever runs next.
+            sent.abort();
+            let _ = sent.await;
+        }
+    }
+
+    /// Stops reading rows, or waiting for the turn.
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if matches!(*self.stage(), Stage::Waiting) {
+            self.left.notify_one();
+        }
+    }
+
+    fn interrupt(&self, interrupt: &Interrupt) {
+        if let Stage::Running(sent) = &mut *self.stage()
+            && sent.as_ref().is_none_or(|s| s.is_finished())
+        {
+            *sent = interrupt.send();
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 impl Query {
     /// Stops the query: on the server too, not just the stream we read.
     pub fn cancel(&self) {
-        // Producer gone: the query already finished. Sending a Postgres cancel
-        // now could hit the next query on the same connection.
-        if self.events.sender_count() == 0 {
-            return;
-        }
-        self.stop.store(true, Ordering::Relaxed);
-        match &self.interrupt {
-            Interrupt::None => {}
-            Interrupt::Pg(token, tls) => {
-                let (token, tls) = (token.clone(), tls.clone());
-                RT.spawn(async move {
-                    let _ = token.cancel_query(tls).await;
-                });
-            }
-            Interrupt::Sqlite(handle) => handle.interrupt(),
-            Interrupt::Mysql(opts, id) => crate::drivers::mysql::cancel(opts.clone(), *id),
-        }
+        self.stopper.cancel();
+    }
+
+    /// Drops the rows still to come, letting the database finish: it ends as
+    /// canceled. Interrupting a query fails the transaction around it in
+    /// Postgres; this keeps it. [`Query::cancel`] still works after it, for a
+    /// database that takes too long.
+    pub fn skip_rest(&self) {
+        self.stopper.turn.stop();
     }
 }
 
 /// Batches rows into chunks and ships them to the UI.
 pub(crate) struct Sink {
     tx: Sender<Event>,
-    stop: Arc<AtomicBool>,
+    turn: Arc<Turn>,
     pub(crate) chunk: Chunk,
     last_flush: Instant,
     started: Instant,
 }
 
 impl Sink {
-    pub(crate) fn new() -> (Self, Receiver<Event>, Arc<AtomicBool>) {
+    pub(crate) fn new() -> (Self, Receiver<Event>, Arc<Turn>) {
         // Bounded so a fast producer can't outrun the UI by more than a few chunks.
         let (tx, rx) = async_channel::bounded(8);
-        let stop = Arc::new(AtomicBool::new(false));
+        let turn = Arc::<Turn>::default();
         let now = Instant::now();
-        let sink = Self { tx, stop: stop.clone(), chunk: Chunk::default(), last_flush: now, started: now };
-        (sink, rx, stop)
+        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now };
+        (sink, rx, turn)
+    }
+
+    /// Waits for the query's turn on `connection`. None if by then it was
+    /// stopped, or nobody is left to read it: it must not be sent.
+    pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>, gone: &AtomicBool) -> Option<OwnedMutexGuard<T>> {
+        let held = self.turn.wait(connection).await?;
+        let wanted = !self.tx.is_closed() && !gone.load(Ordering::SeqCst);
+        (wanted && self.turn.start()).then_some(held)
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
@@ -96,8 +245,13 @@ impl Sink {
         true
     }
 
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+    pub(crate) fn stopped(&self) -> bool {
+        self.turn.stopped()
+    }
+
+    /// Nobody wants the rows still to come.
+    pub(crate) fn unwanted(&self) -> bool {
+        self.stopped() || self.tx.is_closed()
     }
 
     fn flush(&mut self) -> bool {
@@ -121,7 +275,7 @@ impl Sink {
 
 /// Generated data, for measuring the grid without a database.
 pub fn synthetic(rows: usize, cols: usize) -> Query {
-    let (mut sink, events, stop) = Sink::new();
+    let (mut sink, events, turn) = Sink::new();
     thread::spawn(move || {
         if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
             return sink.finish(Ok(0), None);
@@ -142,6 +296,28 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
         }
         sink.finish(Ok(rows as u64), None);
     });
-    Query { events, stop, interrupt: Interrupt::None }
+    Query { events, stopper: Stopper { turn, interrupt: Interrupt::None }, _owner: None }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_interrupt_is_never_sent() {
+        let turn = Turn::default();
+        let sent = Arc::new(AtomicBool::new(false));
+        let late = sent.clone();
+        RT.block_on(async {
+            assert!(turn.start());
+            // Its own connection takes longer than the turn waits.
+            *turn.stage() = Stage::Running(Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                late.store(true, Ordering::Relaxed);
+            })));
+            turn.end_within(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        assert!(!sent.load(Ordering::Relaxed), "it would stop the next query");
+    }
+}

@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 async-channel = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 tokio-postgres = "0.7"
 mysql_async = { version = "0.37", default-features = false, features = ["default-rustls"] }
 tokio-postgres-rustls = "0.14"
