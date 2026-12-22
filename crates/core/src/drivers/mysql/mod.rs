@@ -306,9 +306,13 @@ impl Mysql {
                 }
                 result
             });
+            let code = match &result {
+                Err(mysql_async::Error::Server(s)) => Some(s.code.to_string()),
+                _ => None,
+            };
             let result = result.map_err(|e| this.note(e));
             let at = result.as_ref().err().and_then(|m| position(m, &text));
-            sink.finish(result, at);
+            sink.finish(result, at, code);
         });
         Query { events, stop, interrupt: Interrupt::Mysql(self.opts.clone(), self.id) }
     }

@@ -19,7 +19,7 @@ use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
 use yadbc_core::activity::{self, Entry, Outcome};
-use yadbc_core::{handoff, history, log};
+use yadbc_core::{handoff, history, log, proposals};
 use yadbc_sql::redact;
 
 const DEFAULT_ROWS: u64 = 100;
@@ -63,6 +63,31 @@ impl Target {
             Some(d) => format!("{}, database {d}", self.connection.name),
             None => self.connection.name.clone(),
         }
+    }
+}
+
+/// Why a call failed: what the agent is told, and what the log says, which
+/// leaves out anything a database wrote.
+#[derive(Debug, PartialEq)]
+struct Failure {
+    message: String,
+    logged: String,
+}
+
+impl Failure {
+    /// In yadbc's own words.
+    fn ours(message: String) -> Self {
+        Self { logged: message.clone(), message }
+    }
+
+    fn database(message: String, code: Option<&str>) -> Self {
+        Self { message, logged: activity::database_error(code) }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::ours(message.into())
     }
 }
 
@@ -116,16 +141,16 @@ impl Server {
                 let tool = params["name"].as_str().unwrap_or("");
                 self.used = None;
                 let text = match tool {
-                    "list_connections" => list_connections(),
+                    "list_connections" => list_connections().map_err(Failure::ours),
                     "list_tables" => self.list_tables(args),
                     "run_query" => self.run_query(args),
                     "add_to_scratchpad" => self.add_to_scratchpad(args),
-                    name => Err(format!("No tool named {name}.")),
+                    name => Err(Failure::ours(format!("No tool named {name}."))),
                 };
                 self.note(tool, args, &text);
                 let (text, is_error) = match text {
                     Ok(t) => (t, false),
-                    Err(e) => (e, true),
+                    Err(e) => (e.message, true),
                 };
                 let mut content = vec![json!({"type": "text", "text": text})];
                 // Says where it ran, so neither agent nor person has to guess.
@@ -139,7 +164,7 @@ impl Server {
     }
 
     /// Writes the call to the activity log, which Settings shows.
-    fn note(&self, tool: &str, args: &Value, result: &Result<String, String>) {
+    fn note(&self, tool: &str, args: &Value, result: &Result<String, Failure>) {
         let entry = logged(&self.client, tool, args, self.used.as_ref(), result);
         if let Err(e) = activity::append(&log::path("mcp"), history::now(), &entry) {
             eprintln!("couldn't write the activity log: {e}");
@@ -149,7 +174,7 @@ impl Server {
     /// A session on `target` to use right away, connecting on first use. What
     /// agents may do is checked again once it's open, which can take a while;
     /// `target.access` is lowered if it went down.
-    fn session(&mut self, target: &mut Target) -> Result<Session, String> {
+    fn session(&mut self, target: &mut Target) -> Result<Session, Failure> {
         let key = (target.connection.id.clone(), target.database.clone());
         // Each turn lowers the access, so this ends.
         loop {
@@ -159,19 +184,20 @@ impl Server {
                 return Ok(session);
             }
             self.sessions.remove(&key);
-            target.access = now?;
+            target.access = now.map_err(Failure::ours)?;
         }
     }
 
-    fn open(&mut self, key: &(String, Option<String>), target: &Target) -> Result<Session, String> {
+    fn open(&mut self, key: &(String, Option<String>), target: &Target) -> Result<Session, Failure> {
         let Target { connection: conn, database, access } = target;
         if self.sessions.get(key).is_none_or(|(saved, _, session)| saved != conn || session.is_closed()) {
+            let failed = |message| Failure { message, logged: "Couldn't connect.".into() };
             // Keyring errors mean no saved secret; the server then says what it wants.
             let password = connections::password(&conn.id).ok().flatten();
             let ssh = connections::password(&connections::ssh_secret_id(&conn.id)).ok().flatten();
-            let mut session = self.rt.block_on(Session::open(conn, password, ssh))?;
+            let mut session = self.rt.block_on(Session::open(conn, password, ssh)).map_err(failed)?;
             if let Some(database) = database {
-                session = self.rt.block_on(session.with_database(database))?;
+                session = self.rt.block_on(session.with_database(database)).map_err(failed)?;
             }
             self.sessions.insert(key.clone(), (conn.clone(), *access, session));
         }
@@ -180,12 +206,12 @@ impl Server {
         Ok(session.clone())
     }
 
-    fn list_tables(&mut self, args: &Value) -> Result<String, String> {
+    fn list_tables(&mut self, args: &Value) -> Result<String, Failure> {
         let only = args["schema"].as_str();
-        let mut target = self.target(args)?;
+        let mut target = self.target(args).map_err(Failure::ours)?;
         let session = self.session(&mut target)?;
         let mut out = String::new();
-        for schema in self.rt.block_on(session.schema())? {
+        for schema in self.rt.block_on(session.schema()).map_err(|e| Failure::database(e, None))? {
             if only.is_some_and(|s| s != schema.name) {
                 continue;
             }
@@ -207,13 +233,13 @@ impl Server {
         Ok(if out.is_empty() { "No tables.".into() } else { out })
     }
 
-    fn run_query(&mut self, args: &Value) -> Result<String, String> {
+    fn run_query(&mut self, args: &Value) -> Result<String, Failure> {
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
-        let mut target = self.target(args)?;
+        let mut target = self.target(args).map_err(Failure::ours)?;
         let runs = |target: &Target| match target.access {
             Access::ReadOnly | Access::ReadWrite => Ok(target.access),
-            _ => Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person decides whether to run it.", target.connection.name)),
+            _ => Err(Failure::ours(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person decides whether to run it.", target.connection.name))),
         };
         runs(&target)?;
         if yadbc_sql::statements(&sql, target.connection.kind.dialect()).len() > 1 {
@@ -248,21 +274,23 @@ impl Server {
                 // Our own stop at max_rows: the rows so far are the answer.
                 Event::Canceled | Event::Error { .. } if stopped => break,
                 Event::Canceled => return Err("Canceled.".into()),
-                Event::Error { message, .. } if access < Access::ReadWrite => {
-                    return Err(format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)"));
+                Event::Error { message, code, .. } if access < Access::ReadWrite => {
+                    let message = format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)");
+                    return Err(Failure::database(message, code.as_deref()));
                 }
-                Event::Error { message, .. } => return Err(message),
+                Event::Error { message, code, .. } => return Err(Failure::database(message, code.as_deref())),
             }
         }
-        serde_json::to_string(&results).map_err(|e| e.to_string())
+        serde_json::to_string(&results).map_err(|e| Failure::ours(e.to_string()))
     }
 
     /// Leaves SQL for the person to review in the app, starting it if it's closed.
-    fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
+    fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, Failure> {
         let sql = args["sql"].as_str().map(tidy).filter(|s| !s.is_empty()).ok_or("Give the sql to add.")?;
-        let target = self.target(args)?;
+        let target = self.target(args).map_err(Failure::ours)?;
         let inbox = handoff::inbox();
-        handoff::send(&inbox, &proposal(&self.client, args["title"].as_str(), sql, &target))?;
+        proposals::room(&inbox, &proposals::default_path(), &sql).map_err(Failure::ours)?;
+        handoff::send(&inbox, &proposal(&self.client, args["title"].as_str(), sql, &target)).map_err(Failure::ours)?;
         let state = if handoff::app_running(&inbox) {
             "It's waiting for review in yadbc"
         } else {
@@ -305,14 +333,10 @@ fn proposal(client: &str, title: Option<&str>, sql: String, target: &Target) -> 
 
 /// The activity log's entry for a call. SQL is only logged for a connection
 /// that was found: how to tell its values apart depends on the database.
-fn logged(client: &str, tool: &str, args: &Value, used: Option<&Target>, result: &Result<String, String>) -> Entry {
-    let raw = args["sql"].as_str();
-    let sql = used.zip(raw).map(|(t, sql)| redact::sql(sql, t.connection.kind.dialect()));
-    let error = |e: &String| match used {
-        Some(t) => redact::error(e, raw.unwrap_or(""), t.connection.kind.dialect()),
-        // Errors before that are yadbc's own, but can list the other connections.
-        None => "No such connection, or none given.".into(),
-    };
+fn logged(client: &str, tool: &str, args: &Value, used: Option<&Target>, result: &Result<String, Failure>) -> Entry {
+    let sql = used.zip(args["sql"].as_str()).map(|(t, sql)| redact::sql(sql, t.connection.kind.dialect()));
+    // Until a connection is found, errors can list the others.
+    let error = |e: &Failure| if used.is_some() { e.logged.clone() } else { "No such connection, or none given.".into() };
     let outcome = match (result, tool) {
         (Err(_), _) => Outcome::Failed,
         (Ok(_), "add_to_scratchpad") => Outcome::Proposed,
@@ -323,7 +347,7 @@ fn logged(client: &str, tool: &str, args: &Value, used: Option<&Target>, result:
         tool: one_line(tool, 64),
         // Not found: what the agent asked for, whether or not it exists.
         connection: used.map(|t| t.connection.name.clone()).or_else(|| args["connection"].as_str().map(|name| one_line(name, 200))),
-        database: used.and_then(|t| t.database.clone()),
+        database: used.and_then(|t| t.connection.database(t.database.as_deref())),
         outcome,
         sql: sql.map(|sql| one_line(&sql, 300)),
         error: result.as_ref().err().map(|e| one_line(&error(e), 300)),
@@ -705,18 +729,20 @@ mod tests {
         let pg = Connection { kind: Kind::Postgres(Default::default()), ..saved("shop") };
         let target = Target { connection: pg, database: Some("archive".into()), access: Access::ReadOnly };
         let args = json!({"sql": "alter role app password 'hunter2'"});
-        let failed = Err("ERROR: role \"app\" does not exist\nDETAIL: hunter2\n(Queries here can't change anything.)".to_string());
+        let failed = Err(Failure::database("ERROR: token=hunter2".into(), Some("P0001")));
         let entry = logged("Codex", "run_query", &args, Some(&target), &failed);
         assert!(!format!("{entry:?}").contains("hunter2"), "{entry:?}");
         assert_eq!((entry.connection.as_deref(), entry.database.as_deref(), entry.outcome), (Some("shop-prod"), Some("archive"), Outcome::Failed));
-        assert_eq!(entry.sql.as_deref(), Some("alter role …"));
+        assert_eq!((entry.sql.as_deref(), entry.error.as_deref()), (Some("alter role …"), Some("Database error P0001.")));
+        let own = Target { connection: saved("shop"), database: None, access: Access::ReadOnly };
+        assert_eq!(logged("Codex", "run_query", &args, Some(&own), &Ok("".into())).database.as_deref(), Some("shop.db"));
         assert_eq!(logged("Codex", "add_to_scratchpad", &args, Some(&target), &Ok("".into())).outcome, Outcome::Proposed);
 
         // Closed to agents reads the same as never saved, and neither lists the others.
         let all = [with("secret", Some(Access::Disabled)), saved("billing"), saved("orders")];
         let args = json!({"connection": "secret-prod", "sql": "select 'hunter2'"});
         let log = |saved: &[Connection]| {
-            let result = choose(Some("secret-prod"), None, Guard::Reads, saved, &[]).map(|_| String::new());
+            let result = choose(Some("secret-prod"), None, Guard::Reads, saved, &[]).map(|_| String::new()).map_err(Failure::ours);
             logged("Codex", "run_query", &args, None, &result)
         };
         assert_eq!(log(&all), log(&all[1..]));

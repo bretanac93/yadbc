@@ -55,7 +55,14 @@ impl Outcome {
     }
 }
 
-/// One call or decision. `sql` and `error` must already be redacted.
+/// What an entry says of an error the database gave: never its message, which
+/// can hold values from the SQL or from rows. A `raise` can say anything.
+pub fn database_error(code: Option<&str>) -> String {
+    code.map_or("Database error.".into(), |code| format!("Database error {code}."))
+}
+
+/// One call or decision. `sql` must already be redacted, and `error` be
+/// yadbc's own words or a [`database_error`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// As the client named itself: not verified.

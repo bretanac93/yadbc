@@ -113,7 +113,11 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool) -> Query 
             }
             _ => None,
         };
-        sink.finish(result.map_err(|e| e.to_string()), at);
+        let code = match &result {
+            Err(rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. }) => Some(error.extended_code.to_string()),
+            _ => None,
+        };
+        sink.finish(result.map_err(|e| e.to_string()), at, code);
     });
     Query { events, stop, interrupt }
 }

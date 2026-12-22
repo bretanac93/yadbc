@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::access::Access;
 use crate::connections::Connection;
+use crate::private;
 use crate::scripts;
 
 /// `~/.local/share/yadbc/inbox` on Linux.
@@ -109,7 +110,7 @@ pub fn send(inbox: &Path, note: &Note) -> Result<(), String> {
     let path = inbox.join(format!("{nanos}-{}.sql-note", std::process::id()));
     let tmp = path.with_extension("tmp");
     let bytes = serde_json::to_vec(note).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    private::write(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(tmp, path).map_err(|e| e.to_string())
 }
 
@@ -143,11 +144,13 @@ pub fn mark_alive(inbox: &Path) {
 pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
     mark_alive(inbox);
     let Ok(entries) = std::fs::read_dir(inbox) else { return vec![] };
-    let mut notes: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path())
-        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("note" | "sql-note")))
-        .collect();
+    let mut notes: Vec<_> = entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| is_note(p)).collect();
     notes.sort();
     notes.into_iter().filter_map(|path| {
+        // From a server that let everyone read them.
+        if let Err(e) = private::restrict(&path) {
+            eprintln!("couldn't make SQL an agent sent private: {e}");
+        }
         let contents = std::fs::read_to_string(&path).ok()?;
         let note = if path.extension()?.to_str()? == "note" {
             let (id, text) = contents.split_once('\n')?;
@@ -159,6 +162,15 @@ pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
     }).collect()
 }
 
+fn is_note(path: &Path) -> bool {
+    matches!(path.extension().and_then(|x| x.to_str()), Some("note" | "sql-note"))
+}
+
+/// How many notes wait for the app, readable or not.
+pub(crate) fn queued(inbox: &Path) -> usize {
+    std::fs::read_dir(inbox).map_or(0, |entries| entries.filter_map(Result::ok).filter(|e| is_note(&e.path())).count())
+}
+
 /// What the app does with a note, by what the files say now.
 #[derive(Debug, PartialEq)]
 pub enum Delivery<'a> {
@@ -167,21 +179,17 @@ pub enum Delivery<'a> {
     /// Agents lost the connection since they sent it: this one, or `None` if
     /// it was deleted.
     Discard(Option<&'a Connection>),
-    /// Leave it for the next check: nobody can tell whether it's allowed, or
-    /// this connection is still open on what it pointed to before. Its scripts
-    /// are that workspace's too, so the SQL could end up run there.
-    Keep(Option<&'a Connection>),
+    /// Nobody can tell whether it's allowed: leave it for the next check.
+    Keep,
 }
 
 /// Decides on a note for `connection`, given what [`crate::access::saved`]
-/// says and, if it's open, the connection its workspace was opened from.
-pub fn delivery<'a>(connection: &str, saved: &'a Result<Vec<(Connection, Access)>, String>, opened: Option<&Connection>) -> Delivery<'a> {
-    let Ok(saved) = saved else { return Delivery::Keep(None) };
+/// says. Whether its workspace is still open on what it pointed to before
+/// matters later: when the person approves the proposal or opens it.
+pub fn delivery<'a>(connection: &str, saved: &'a Result<Vec<(Connection, Access)>, String>) -> Delivery<'a> {
+    let Ok(saved) = saved else { return Delivery::Keep };
     match saved.iter().find(|(c, _)| c.id == connection) {
-        Some((c, access)) if *access > Access::Disabled => match opened {
-            Some(opened) if !opened.same_target(c) => Delivery::Keep(Some(c)),
-            _ => Delivery::Deliver(c),
-        },
+        Some((c, access)) if *access > Access::Disabled => Delivery::Deliver(c),
         found => Delivery::Discard(found.map(|(c, _)| c)),
     }
 }
@@ -195,7 +203,7 @@ pub fn publish_open(inbox: &Path, open: &[Open]) -> Result<(), String> {
     std::fs::create_dir_all(inbox).map_err(|e| e.to_string())?;
     let json = serde_json::to_string(open).map_err(|e| e.to_string())?;
     let tmp = inbox.join(format!("{OPEN}.{}", std::process::id()));
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    private::write(&tmp, json.as_bytes()).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, inbox.join(OPEN)).map_err(|e| e.to_string())
 }
 
@@ -268,20 +276,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_reads_the_inbox_old_notes_too() {
+        let inbox = std::env::temp_dir().join(format!("yadbc-inbox-private-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&inbox);
+        let note = Note { connection: "c".into(), database: None, text: "select 1".into(), proposal: None };
+        send(&inbox, &note).unwrap();
+        publish_open(&inbox, &[]).unwrap();
+        private::assert_private(&inbox.join(OPEN));
+        let sent = pending(&inbox).remove(0).0;
+        private::assert_private(&sent);
+        private::expose(&sent);
+        assert_eq!(pending(&inbox).len(), 1);
+        private::assert_private(&sent);
+        let _ = std::fs::remove_dir_all(&inbox);
+    }
+
     #[test]
     fn notes_reach_only_connections_agents_still_have() {
         let conn = |id: &str| Connection { id: id.into(), ..Connection::new(id.into(), crate::connections::Kind::Sqlite { path: "/x.db".into() }) };
         let saved = Ok(vec![(conn("open"), Access::Scratchpad), (conn("closed"), Access::Disabled)]);
-        assert_eq!(delivery("open", &saved, None), Delivery::Deliver(&conn("open")));
-        assert_eq!(delivery("closed", &saved, None), Delivery::Discard(Some(&conn("closed"))));
-        assert_eq!(delivery("deleted", &saved, None), Delivery::Discard(None));
-        assert_eq!(delivery("open", &Err("no such file".into()), None), Delivery::Keep(None));
-        // Open: delivered there, unless the saved one points elsewhere since.
-        let renamed = Connection { name: "x".into(), ..conn("open") };
-        assert_eq!(delivery("open", &saved, Some(&renamed)), Delivery::Deliver(&conn("open")));
-        let before = |id| Connection { kind: crate::connections::Kind::Sqlite { path: "/prod.db".into() }, ..conn(id) };
-        assert_eq!(delivery("open", &saved, Some(&before("open"))), Delivery::Keep(Some(&conn("open"))));
-        assert_eq!(delivery("closed", &saved, Some(&before("closed"))), Delivery::Discard(Some(&conn("closed"))));
+        assert_eq!(delivery("open", &saved), Delivery::Deliver(&conn("open")));
+        assert_eq!(delivery("closed", &saved), Delivery::Discard(Some(&conn("closed"))));
+        assert_eq!(delivery("deleted", &saved), Delivery::Discard(None));
+        assert_eq!(delivery("open", &Err("no such file".into())), Delivery::Keep);
     }
 
     #[test]

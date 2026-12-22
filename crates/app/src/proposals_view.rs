@@ -1,6 +1,8 @@
 //! Agent proposals: each one's SQL, where it would run, and the choice to
 //! approve, edit or decline it. Shown over the screen, as Settings is.
 
+use std::sync::Arc;
+
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::EditorState;
@@ -15,6 +17,7 @@ use crate::history_panel::ago;
 pub enum ProposalEvent {
     /// Back to whatever was showing.
     Close,
+    /// With the SQL that was on screen.
     Approve(Proposal),
     /// Put the SQL in its connection's editor, not run.
     Open(Proposal),
@@ -23,7 +26,7 @@ pub enum ProposalEvent {
 
 pub struct ProposalsView {
     focus: FocusHandle,
-    items: Vec<Proposal>,
+    items: Arc<[Proposal]>,
     selected: Option<i64>,
     /// The selected proposal's SQL, read-only.
     sql: Entity<EditorState>,
@@ -42,17 +45,23 @@ impl Focusable for ProposalsView {
 }
 
 impl ProposalsView {
-    pub fn new(items: Vec<Proposal>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(items: Arc<[Proposal]>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sql = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true));
         let mut this = Self { focus: cx.focus_handle(), items, selected: None, sql, busy: false, error: None };
         this.select(this.items.first().map(|p| p.id), window, cx);
         this
     }
 
-    pub fn set_items(&mut self, items: Vec<Proposal>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn set_items(&mut self, items: Arc<[Proposal]>, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.current().map(|p| p.sql.clone());
         self.items = items;
-        if self.current().is_none() {
-            self.select(self.items.first().map(|p| p.id), window, cx);
+        match self.current().map(|p| (p.id, Some(&p.sql) == shown.as_ref())) {
+            Some((_, true)) => {}
+            Some((id, false)) => {
+                self.select(Some(id), window, cx);
+                self.error = Some("Its SQL just changed. This is what it says now.".into());
+            }
+            None => self.select(self.items.first().map(|p| p.id), window, cx),
         }
         cx.notify();
     }
@@ -126,12 +135,13 @@ impl ProposalsView {
             Some(detail) => format!("{}. {detail}", p.state.label()),
             None => p.state.label().into(),
         };
-        let action = |event: fn(Proposal) -> ProposalEvent| {
+        let action = |event: fn(Proposal, String) -> ProposalEvent| {
             let p = p.clone();
             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 if !std::mem::replace(&mut this.busy, true) {
                     this.error = None;
-                    cx.emit(event(p.clone()));
+                    let shown = this.sql.read(cx).value().to_string();
+                    cx.emit(event(p.clone(), shown));
                     cx.notify();
                 }
             })
@@ -166,7 +176,7 @@ impl ProposalsView {
                     .gap_2()
                     .p_2()
                     .when(pending, |bar| {
-                        bar.child(Button::new("decline").small().ghost().label("Decline").disabled(self.busy).on_click(action(ProposalEvent::Decline)))
+                        bar.child(Button::new("decline").small().ghost().label("Decline").disabled(self.busy).on_click(action(|p, _| ProposalEvent::Decline(p))))
                     })
                     .child(
                         Button::new("open-in-editor")
@@ -174,10 +184,10 @@ impl ProposalsView {
                             .label("Open in editor")
                             .tooltip(if pending { "Edit it and run it yourself; it can't be approved here after that" } else { "Open a copy, not run" })
                             .disabled(self.busy)
-                            .on_click(action(ProposalEvent::Open)),
+                            .on_click(action(|p, _| ProposalEvent::Open(p))),
                     )
                     .when(pending, |bar| {
-                        bar.child(Button::new("approve").small().primary().label("Approve and run").loading(self.busy).on_click(action(ProposalEvent::Approve)))
+                        bar.child(Button::new("approve").small().primary().label("Approve and run").loading(self.busy).on_click(action(|p, shown| ProposalEvent::Approve(Proposal { sql: shown, ..p }))))
                     }),
             )
     }
@@ -191,7 +201,7 @@ fn heading(p: &Proposal) -> SharedString {
 
 fn place(p: &Proposal) -> String {
     let name = p.target.as_ref().map_or_else(|| p.name(), |c| c.name.clone());
-    match &p.database {
+    match p.database_name() {
         Some(d) => format!("{name} / {d}"),
         None => name,
     }

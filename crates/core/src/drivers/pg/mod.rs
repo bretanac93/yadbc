@@ -287,7 +287,8 @@ impl Pg {
                 result
             });
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
-            sink.finish(result.map_err(pg_err), at);
+            let code = result.as_ref().err().and_then(|e| e.code()).map(|c| c.code().to_string());
+            sink.finish(result.map_err(pg_err), at, code);
         });
         Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token(), self.tls.clone()) }
     }

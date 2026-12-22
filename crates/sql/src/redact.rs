@@ -1,10 +1,8 @@
-//! What's left out of SQL and database errors before they go in a log.
+//! What's left out of SQL before it goes in a log.
 //!
 //! Text values and comments always; a statement that sets a password goes down
 //! to its first two words, since a mistyped one can hold the password outside
 //! quotes. Numbers and names stay, so an entry still says what ran.
-
-use std::ops::Range;
 
 use crate::{Dialect, skip, statements, words};
 
@@ -17,17 +15,6 @@ pub fn sql(sql: &str, dialect: Dialect) -> String {
     }
     let parts: Vec<String> = statements(sql, dialect).into_iter().map(|r| statement(&sql[r], dialect)).collect();
     parts.join("; ")
-}
-
-/// The first line of a database's `error` about `sql`, without anything it
-/// quotes: that can be the SQL, or a value from a row. Postgres puts whole rows
-/// on the lines after the first; SQLite ends with the statement, unquoted.
-pub fn error(error: &str, sql: &str, dialect: Dialect) -> String {
-    let line = error.lines().next().unwrap_or("").trim();
-    let starts = statements(sql, dialect).into_iter().filter_map(|r| line.find(sql[r].lines().next()?.trim()));
-    let line = starts.min().map_or(line, |at| line[..at].trim_end_matches(" in ").trim_end());
-    let Range { start, end } = quoted(line);
-    if start == end { line.to_string() } else { format!("{}{HIDDEN}{}", &line[..start], &line[end..]) }
 }
 
 fn statement(sql: &str, dialect: Dialect) -> String {
@@ -72,21 +59,6 @@ fn head(sql: &str) -> String {
     format!("{} …", words.join(" ")).trim_start().to_string()
 }
 
-/// From the first quote to the last: a value can have quotes of its own. An
-/// apostrophe, as in "doesn't", isn't one. With no closing quote, to the end.
-fn quoted(line: &str) -> Range<usize> {
-    let alphanumeric = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
-    let mut quotes = line
-        .char_indices()
-        .filter(|&(i, c)| ['\'', '"', '`'].contains(&c) && !(alphanumeric(line[..i].chars().next_back()) && alphanumeric(line[i + 1..].chars().next())))
-        .map(|(i, _)| i);
-    match (quotes.next(), quotes.next_back()) {
-        (Some(first), Some(last)) => first..last + 1,
-        (Some(first), None) => first..line.len(),
-        (None, _) => 0..0,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +85,7 @@ mod tests {
             (PG, "do $$ begin execute 'alter role app password ''hunter2'''; end $$"),
             (PG, "select 1 -- the password is hunter2"),
             (PG, "/* hunter2 */ select 1"),
+            (PG, "select 1 /* outer /* inner */ password=hunter2 */"),
             (PG, r"select 'a\', 'hunter2'"),
             (MY, "create user 'app'@'%' identified by 'hunter2'"),
             (MY, "CREATE USER app IDENTIFIED WITH caching_sha2_password BY \"hunter2\""),
@@ -139,23 +112,5 @@ mod tests {
         assert_eq!(sql("select `a` from t where b = \"x\";\n delete from é", MY), "select `a` from t where b = '…'; delete from é");
         assert_eq!(sql("select 'a''b' || 'c'", PG), "select '…' || '…'");
         assert_eq!(sql("  ", PG), "");
-    }
-
-    #[test]
-    fn errors_lose_what_they_quote() {
-        for (raw, logged) in [
-            ("ERROR: duplicate key value violates unique constraint \"users_email_key\"\nDETAIL: Key (email)=(ada@example.com) already exists.", "ERROR: duplicate key value violates unique constraint '…'"),
-            ("ERROR: relation \"userz\" does not exist", "ERROR: relation '…' does not exist"),
-            ("Duplicate entry 'ada@example.com' for key 'users.email'", "Duplicate entry '…'"),
-            ("Table 'shop.userz' doesn't exist", "Table '…' doesn't exist"),
-            ("error near ''hunter2' and x' at line 1", "error near '…' at line 1"),
-            ("near \"hunter2: syntax error", "near '…'"),
-            ("Canceled.", "Canceled."),
-            ("", ""),
-        ] {
-            assert_eq!(error(raw, "select 1", PG), logged);
-        }
-        let sql = "select 1;\nselect nope -- hunter2\nfrom t";
-        assert_eq!(error("no such column: nope in select nope -- hunter2\nfrom t at offset 7", sql, LITE), "no such column: nope");
     }
 }

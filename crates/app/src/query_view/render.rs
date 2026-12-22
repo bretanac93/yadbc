@@ -14,7 +14,10 @@ impl Render for QueryView {
             .flex_shrink_0()
             .map(|bar| {
                 if running {
-                    bar.child(Button::new("cancel").xsmall().label("Cancel").on_click(cx.listener(|this, _, _, _| this.cancel())))
+                    bar.child(Button::new("cancel").xsmall().label("Cancel").on_click(cx.listener(|this, _, _, cx| {
+                        this.cancel();
+                        cx.notify();
+                    })))
                 } else {
                     bar.child(
                         Button::new("run")

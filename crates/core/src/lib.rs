@@ -16,6 +16,7 @@ pub mod history;
 pub mod layout;
 pub mod log;
 pub mod params;
+mod private;
 pub mod proposals;
 pub mod schema;
 pub mod scripts;

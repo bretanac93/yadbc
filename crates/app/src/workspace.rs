@@ -276,6 +276,16 @@ impl Workspace {
         self.session.clone()
     }
 
+    /// Opens `sql` in a new tab, not run; ready once the tab holds it.
+    pub fn open_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let session = self.session.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let session = session.fork().await.map_err(|e| format!("couldn't connect: {e}"))?;
+            let opened = this.update_in(cx, |this, window, cx| this.add_tab(session, Opening::Query { sql, run: false }, window, cx));
+            opened.map_err(|_| "the connection was closed.".into())
+        })
+    }
+
     /// Runs an approved proposal in a new tab, on `session`.
     pub fn run_approved(&mut self, session: Session, approved: Approved, window: &mut Window, cx: &mut Context<Self>) {
         self.add_tab(session, Opening::Approved(Box::new(approved)), window, cx);

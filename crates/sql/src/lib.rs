@@ -107,7 +107,7 @@ fn skip(sql: &str, dialect: Dialect, i: usize) -> Option<usize> {
         b'`' => skip_quoted(b, i + 1, b'`', false),
         b'-' if b.get(i + 1) == Some(&b'-') => line_end(),
         b'#' if dialect.hash_comments => line_end(),
-        b'/' if b.get(i + 1) == Some(&b'*') => sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2),
+        b'/' if b.get(i + 1) == Some(&b'*') => skip_comment(b, i + 2, dialect.nested_comments),
         b'$' if dialect.dollar_quotes => skip_dollar_quote(sql, i),
         _ => return None,
     })
@@ -228,6 +228,24 @@ fn skip_quoted(b: &[u8], mut i: usize, q: u8, backslash: bool) -> usize {
     b.len()
 }
 
+/// Index after the `*/` that closes the comment whose text starts at `i`.
+fn skip_comment(b: &[u8], mut i: usize, nested: bool) -> usize {
+    let mut depth = 1;
+    while i < b.len() {
+        match &b[i..] {
+            [b'*', b'/', ..] => {
+                (depth, i) = (depth - 1, i + 2);
+                if depth == 0 {
+                    return i;
+                }
+            }
+            [b'/', b'*', ..] if nested => (depth, i) = (depth + 1, i + 2),
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
 /// `$tag$ … $tag$` (tag may be empty). Anything else, such as `$1`, is one byte.
 fn skip_dollar_quote(sql: &str, i: usize) -> usize {
     let rest = &sql[i + 1..];
@@ -252,6 +270,20 @@ mod tests {
                    delete from x where id = 1; update y set b = 2 where c; select 1 where true";
         assert_eq!(unfiltered_writes(sql, PG), ["UPDATE users", "update t", "delete from orders"]);
         assert!(unfiltered_writes("insert into t values (1); select * from t", PG).is_empty());
+    }
+
+    #[test]
+    fn only_postgres_comments_nest() {
+        let sql = "delete from t /* a /* b */ where; */";
+        assert_eq!(unfiltered_writes(sql, PG), ["delete from t"]);
+        assert_eq!(statements(sql, PG).len(), 1);
+        for flat in [Dialect::MYSQL, Dialect::SQLITE] {
+            assert!(unfiltered_writes(sql, flat).is_empty(), "the comment ends at the first */");
+            assert_eq!(statements(sql, flat).len(), 2);
+        }
+        for open in ["select 1 /* a /* b */ ; x", "select 1 /*/ ; x", "select 1 /* ; *"] {
+            assert_eq!(statements(open, PG).len(), 1, "{open}");
+        }
     }
 
     #[test]

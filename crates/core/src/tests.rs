@@ -60,7 +60,7 @@ fn all_results(q: &Query) -> (Vec<ResultSet>, Option<(String, Option<usize>)>) {
         match ev {
             Event::Columns(c) => out.push(ResultSet::new(c)),
             Event::Rows(chunk) => out.last_mut().unwrap().append(chunk),
-            Event::Error { message, at } => return (out, Some((message, at))),
+            Event::Error { message, at, .. } => return (out, Some((message, at))),
             _ => {}
         }
     }
@@ -159,6 +159,28 @@ fn errors_point_into_the_sql() {
         assert_eq!(results.len(), 1);
         let (_, at) = error.expect("syntax error");
         assert_eq!(&sql[at.unwrap()..], "frm t", "points into the second statement");
+    }
+}
+
+#[test]
+fn errors_carry_the_databases_code() {
+    let code = |q: Query| loop {
+        match q.events.recv_blocking().expect("an error") {
+            Event::Error { code, message, .. } => return (code, message),
+            Event::Done { .. } => panic!("no error"),
+            _ => {}
+        }
+    };
+    assert_eq!(code(sqlite(":memory:".into(), "select * from nope".into())).0.as_deref(), Some("1"));
+    if let Some(pg) = pg() {
+        assert_eq!(code(pg.query("select * from nope".into())).0.as_deref(), Some("42P01"));
+        // The message is whatever the SQL says: only the code is safe to log.
+        let (code, message) = code(pg.query("do $$ begin raise exception 'token=hunter2'; end $$".into()));
+        assert_eq!(code.as_deref(), Some("P0001"));
+        assert!(message.contains("hunter2"), "{message}");
+    }
+    if let Some(my) = mysql() {
+        assert_eq!(code(my.query("select * from nope_at_all".into())).0.as_deref(), Some("1146"));
     }
 }
 

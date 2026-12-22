@@ -8,14 +8,16 @@
 //! was proposed before.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use yadbc_core::access::{self, Access};
 use yadbc_core::activity::{self, Entry, Outcome, REVIEW};
 use yadbc_core::connections::Connection;
 use yadbc_core::handoff::{self, Note};
-use yadbc_core::proposals::{Proposal, Proposals, State};
-use yadbc_core::{Dialect, Session, history};
+use yadbc_core::proposals::{Proposal, Proposals, State, Version};
+use yadbc_core::{Dialect, Query, Session, history};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory as _};
 use yadbc_sql::redact;
 
 /// Where a proposal would run: a workspace's own connection, which an edit to
@@ -27,7 +29,7 @@ pub struct Place {
 }
 
 /// A saved connection and what agents may do there, as [`access::current`] reads them.
-pub type Saved = Result<Option<(Connection, Access)>, String>;
+type Saved = Result<Option<(Connection, Access)>, String>;
 
 /// Why SQL can't be taken from `p`, to run or to edit; None if it can.
 fn closed(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
@@ -45,7 +47,7 @@ fn closed(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> 
 
 /// Why approving `p` can't run it; None if it can. `place` is its connection's
 /// open workspace.
-pub fn refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
+fn refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
     if let Some(why) = closed(p, saved, place) {
         return Some(why);
     }
@@ -62,7 +64,7 @@ pub fn refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<Str
 
 /// Why opening `p` in the editor can't work; None if it can. With no place, it
 /// goes to the connection's script, which opens on its own database.
-pub fn open_refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
+fn open_refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
     closed(p, saved, place).or_else(|| wrong_database(p, place))
 }
 
@@ -81,34 +83,66 @@ fn unclear(sql: &str, dialect: Dialect) -> Option<String> {
     if !yadbc_sql::parameters(sql, dialect).is_empty() {
         return Some("This has :name parameters. Open it in the editor to give them values.".into());
     }
-    // Right-to-left overrides reorder what's shown; other controls don't show at all.
-    let hides = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') || (c.is_control() && !matches!(c, '\n' | '\t'));
+    // Some reorder what's shown, some don't show at all, and some look like a
+    // line break that ends a comment, but aren't one to the database.
+    let hides = |c: char| {
+        use GeneralCategory::{Control, Format, LineSeparator, ParagraphSeparator};
+        !matches!(c, '\n' | '\t') && matches!(c.general_category(), Control | Format | LineSeparator | ParagraphSeparator)
+    };
     sql.contains(hides).then(|| "This has invisible characters that can hide what it does. Ask for it again without them.".into())
 }
 
-fn redacted(p: &Proposal, error: &str) -> String {
-    redact::error(error, &p.sql, p.target.as_ref().map_or(Dialect::POSTGRES, |c| c.kind.dialect()))
-}
+/// How long to wait before writing an outcome again.
+const RETRY: Duration = Duration::from_millis(500);
 
 /// The proposals, and the activity log that says what happened to each.
+///
+/// Everything here blocks on files, so call it off the UI thread; what became
+/// of an [`Approved`] is written on a thread of its own.
 pub struct Desk {
-    store: Proposals,
+    store: Arc<Proposals>,
     log: PathBuf,
+    connections: PathBuf,
+    settings: PathBuf,
+    outcomes: mpsc::Sender<Settled>,
+}
+
+/// What became of an approval, to write down.
+struct Settled {
+    proposal: Proposal,
+    state: State,
+    /// For the person: can hold what the database said.
+    detail: Option<String>,
+    /// For the log: can't.
+    logged: Option<String>,
+}
+
+/// Why a proposal can't run, and whether agents may still use its connection:
+/// the log doesn't name one they can't.
+struct Refused {
+    why: String,
+    named: bool,
 }
 
 impl Desk {
-    pub fn open(store: &Path, log: PathBuf) -> Result<Desk, String> {
-        let store = Proposals::open(store).map_err(|e| e.to_string())?;
+    pub fn open(store: &Path, log: PathBuf, connections: PathBuf, settings: PathBuf) -> Result<Desk, String> {
+        let store = Arc::new(Proposals::open(store)?);
         store.interrupt_unfinished().map_err(|e| e.to_string())?;
-        Ok(Desk { store, log })
+        let (outcomes, settled) = mpsc::channel::<Settled>();
+        std::thread::spawn({
+            let (store, log) = (store.clone(), log.clone());
+            move || settled.into_iter().for_each(|s| settle(&store, &log, &s))
+        });
+        Ok(Desk { store, log, connections, settings, outcomes })
     }
 
-    pub fn list(&self) -> Result<Vec<Proposal>, String> {
-        self.store.list().map_err(|e| e.to_string())
+    /// The proposals and their version, unless it's still the version `seen`.
+    pub fn changed(&self, seen: Option<Version>) -> Result<Option<(Version, Vec<Proposal>)>, String> {
+        self.store.changed(seen).map_err(|e| e.to_string())
     }
 
-    /// Keeps the proposal in `note` and deletes the file; true if it's new. On
-    /// an error the file stays, to try again.
+    /// Keeps the proposal in `note`, then deletes the file; true if it's new.
+    /// On an error the file stays, to try again.
     pub fn receive(&self, file: &Path, note: &Note) -> Result<bool, String> {
         let key = file.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         let new = self.store.add(&key, note).map_err(|e| e.to_string())?;
@@ -118,7 +152,7 @@ impl Desk {
 
     /// Notes SQL that was never shown, without naming its connection.
     pub fn discarded(&self, note: &Note) {
-        self.write(Entry {
+        let entry = Entry {
             client: note.proposal.as_ref().map_or("Unknown client", |p| &p.client).into(),
             tool: REVIEW.into(),
             connection: None,
@@ -126,90 +160,125 @@ impl Desk {
             outcome: Outcome::Refused,
             sql: None,
             error: Some("Agents can't use the connection any more; the SQL was discarded.".into()),
-        });
-    }
-
-    /// Declines `p`, or notes that it was taken to the editor; false if it was
-    /// already decided. Taking an old one to the editor again changes nothing.
-    pub fn decide(&self, p: &Proposal, state: State) -> Result<bool, String> {
-        let decided = self.store.advance(p.id, state, None).map_err(|e| e.to_string())?;
-        if decided {
-            self.note(p, state, None);
-        }
-        Ok(decided)
-    }
-
-    fn settle(&self, p: &Proposal, state: State, detail: Option<&str>) {
-        match self.store.advance(p.id, state, detail) {
-            Ok(true) => self.note(p, state, detail),
-            Ok(false) => {}
-            Err(e) => crate::report(format!("couldn't note what became of a proposal: {e}")),
-        }
-    }
-
-    fn note(&self, p: &Proposal, state: State, detail: Option<&str>) {
-        let outcome = match state {
-            State::Pending => Outcome::Proposed,
-            State::Approved => Outcome::Approved,
-            State::Succeeded => Outcome::Succeeded,
-            State::Failed => Outcome::Failed,
-            State::Canceled => Outcome::Canceled,
-            State::Interrupted => Outcome::Interrupted,
-            State::Declined => Outcome::Declined,
-            State::Opened => Outcome::Opened,
         };
-        self.log(p, outcome, detail);
+        write(&self.log, &entry);
     }
 
-    /// Not its title: that's the agent's own words, so there's no telling what to
-    /// leave out of it.
-    fn log(&self, p: &Proposal, outcome: Outcome, detail: Option<&str>) {
-        self.write(Entry {
-            client: p.client.clone(),
-            tool: REVIEW.into(),
-            connection: p.target.as_ref().map(|c| c.name.clone()),
-            database: p.database.clone(),
-            outcome,
-            sql: p.target.as_ref().map(|c| redact::sql(&p.sql, c.kind.dialect()).chars().take(300).collect()),
-            error: detail.map(Into::into),
-        });
-    }
-
-    fn write(&self, entry: Entry) {
-        if let Err(e) = activity::append(&self.log, history::now(), &entry) {
-            eprintln!("couldn't write the activity log: {e}");
+    pub fn decline(&self, p: &Proposal) -> Result<(), String> {
+        match self.store.advance(p, State::Declined, None) {
+            Ok(true) => {
+                note(&self.log, p, Outcome::Declined, None);
+                Ok(())
+            }
+            Ok(false) => Err(CHANGED.into()),
+            Err(e) => Err(format!("That couldn't be saved: {e}")),
         }
+    }
+
+    /// Why `p` can't go to the editor now; None if it can.
+    pub fn open_refusal(&self, p: &Proposal, place: Option<&Place>) -> Option<String> {
+        open_refusal(p, &access::current(&self.connections, &self.settings, &p.connection), place)
+    }
+
+    /// Notes that `p` is in the editor, if `put`ting it there worked: else it
+    /// still waits. One decided before was a copy, which changes nothing.
+    pub fn opened(&self, p: &Proposal, put: Result<(), String>) -> Result<(), String> {
+        put.map_err(|e| format!("It wasn't opened: {e}"))?;
+        match self.store.advance(p, State::Opened, None) {
+            Ok(true) => note(&self.log, p, Outcome::Opened, None),
+            Ok(false) => {}
+            Err(e) => return Err(format!("The SQL is in the editor, but that couldn't be noted, so it still waits here too: {e}")),
+        }
+        Ok(())
+    }
+
+    /// Reads the connections and settings again to say whether `p` may run at `place`.
+    fn check(&self, p: &Proposal, place: Option<&Place>) -> Result<(), Refused> {
+        let saved = access::current(&self.connections, &self.settings, &p.connection);
+        let Some(why) = refusal(p, &saved, place) else { return Ok(()) };
+        Err(Refused { why, named: matches!(&saved, Ok(Some((_, access))) if *access > Access::Disabled) })
     }
 }
 
-/// Approves `p` if it still may run where the person saw it would, reading the
-/// connections and settings again. `session` is the tab's own connection, made
-/// first: nothing is approved when that fails, and access can't change while it
-/// connects. Blocking: call off the UI thread.
-///
-/// On `Ok`, the caller must run it: this is the only time it can.
-pub fn approve(desk: &Arc<Desk>, p: &Proposal, connections: &Path, settings: &Path, place: Option<&Place>, session: Result<Session, String>) -> Result<(Session, Approved), String> {
-    let saved = access::current(connections, settings, &p.connection);
-    let refused = refusal(p, &saved, place);
-    let checked = match (refused, session) {
-        (Some(why), _) => Err(why),
-        (None, Err(e)) => Err(format!("Couldn't connect, so nothing ran: {e}")),
-        (None, Ok(session)) => Ok(session),
+const CHANGED: &str = "This was already decided, or its SQL changed since it was shown.";
+
+/// Writes down what became of an approval, however long the file stays locked:
+/// otherwise it would read as having no result.
+fn settle(store: &Proposals, log: &Path, s: &Settled) {
+    let mut told = false;
+    let settled = loop {
+        match store.advance(&s.proposal, s.state, s.detail.as_deref()) {
+            Ok(settled) => break settled,
+            Err(e) => {
+                if !std::mem::replace(&mut told, true) {
+                    eprintln!("couldn't note what became of a proposal, trying again: {e}");
+                }
+                std::thread::sleep(RETRY);
+            }
+        }
     };
-    let session = checked.inspect_err(|why| {
-        // The log doesn't name a connection that agents can't use.
-        let hidden = !matches!(&saved, Ok(Some((_, access))) if *access > Access::Disabled);
-        match hidden {
-            true => desk.log(&Proposal { target: None, database: None, ..p.clone() }, Outcome::Refused, Some("Agents can't use the connection any more.")),
-            false => desk.log(p, Outcome::Refused, Some(&redacted(p, why))),
-        }
+    if settled {
+        let outcome = match s.state {
+            State::Succeeded => Outcome::Succeeded,
+            State::Failed => Outcome::Failed,
+            State::Interrupted => Outcome::Interrupted,
+            _ => Outcome::Canceled,
+        };
+        note(log, &s.proposal, outcome, s.logged.as_deref());
+    }
+}
+
+/// Logs a decision. Not the title: that's the agent's own words, so there's no
+/// telling what to leave out of it.
+fn note(log: &Path, p: &Proposal, outcome: Outcome, error: Option<&str>) {
+    let entry = Entry {
+        client: p.client.clone(),
+        tool: REVIEW.into(),
+        connection: p.target.as_ref().map(|c| c.name.clone()),
+        database: p.database_name(),
+        outcome,
+        sql: p.target.as_ref().map(|c| redact::sql(&p.sql, c.kind.dialect()).chars().take(300).collect()),
+        error: error.map(Into::into),
+    };
+    write(log, &entry);
+}
+
+fn note_refusal(log: &Path, p: &Proposal, refused: &Refused) {
+    match refused.named {
+        true => note(log, p, Outcome::Refused, Some(&refused.why)),
+        false => note(log, &unnamed(p), Outcome::Refused, Some("Agents can't use the connection any more.")),
+    }
+}
+
+/// `p` without what says which connection it was for.
+fn unnamed(p: &Proposal) -> Proposal {
+    Proposal { target: None, database: None, ..p.clone() }
+}
+
+fn write(log: &Path, entry: &Entry) {
+    if let Err(e) = activity::append(log, history::now(), entry) {
+        eprintln!("couldn't write the activity log: {e}");
+    }
+}
+
+/// Approves `p` if it still may run where the person saw it would. `session`
+/// is the tab's own connection, made first: when that fails, nothing is
+/// approved. Blocking: call off the UI thread.
+pub fn approve(desk: &Arc<Desk>, p: &Proposal, place: Option<&Place>, session: Result<Session, String>) -> Result<(Session, Approved), String> {
+    if let Err(refused) = desk.check(p, place) {
+        note_refusal(&desk.log, p, &refused);
+        return Err(refused.why);
+    }
+    let session = session.map_err(|e| {
+        note(&desk.log, p, Outcome::Refused, Some("Couldn't connect."));
+        format!("Couldn't connect, so nothing ran: {e}")
     })?;
-    match desk.store.advance(p.id, State::Approved, None) {
+    match desk.store.advance(p, State::Approved, None) {
         Ok(true) => {
-            desk.note(p, State::Approved, None);
-            Ok((session, Approved { desk: desk.clone(), proposal: p.clone(), started: false, ended: false }))
+            note(&desk.log, p, Outcome::Approved, None);
+            Ok((session, Approved { desk: desk.clone(), proposal: p.clone(), place: place.cloned(), ending: Ending::Unsent }))
         }
-        Ok(false) => Err("This was already decided, so nothing ran.".into()),
+        Ok(false) => Err(format!("{CHANGED} Nothing ran.")),
         Err(e) => Err(format!("The approval couldn't be saved, so nothing ran: {e}")),
     }
 }
@@ -219,8 +288,17 @@ pub fn approve(desk: &Arc<Desk>, p: &Proposal, connections: &Path, settings: &Pa
 pub struct Approved {
     desk: Arc<Desk>,
     proposal: Proposal,
-    started: bool,
-    ended: bool,
+    place: Option<Place>,
+    ending: Ending,
+}
+
+/// What dropping an [`Approved`] means.
+enum Ending {
+    Unsent,
+    Refused(Refused),
+    Sent,
+    /// Its outcome is noted.
+    Over,
 }
 
 impl Approved {
@@ -228,46 +306,62 @@ impl Approved {
         &self.proposal.sql
     }
 
-    /// Whether a run about to start is the approved one: the same SQL, the
-    /// first time. Edited SQL is the person's own.
-    pub fn starts(&mut self, sql: &str) -> bool {
-        let first = !std::mem::replace(&mut self.started, true);
-        if first && sql != self.proposal.sql {
-            self.started = false;
+    /// Runs the approved SQL on `session`, the one [`approve`] gave: exactly
+    /// what the person saw, whatever an editor holds by now, and only if the
+    /// connection and access still allow it. The person may have taken their
+    /// time over a confirmation, so this checks right before sending; every
+    /// run of an approval goes through here. Blocking: call off the UI thread.
+    ///
+    /// On an error nothing ran, and the approval is used up.
+    pub fn send(mut self, session: &Session) -> Result<(Approved, Query), String> {
+        if let Err(refused) = self.desk.check(&self.proposal, self.place.as_ref()) {
+            note_refusal(&self.desk.log, &self.proposal, &refused);
+            let why = format!("Not run: {}", refused.why);
+            self.ending = Ending::Refused(refused);
+            return Err(why);
         }
-        first && self.started
+        self.ending = Ending::Sent;
+        let query = session.query(self.proposal.sql.clone());
+        Ok((self, query))
     }
 
-    /// The run ended: with an error, canceled (no rows), or done.
-    pub fn end(mut self, rows: Option<u64>, error: Option<&str>) {
-        self.ended = true;
-        let error = error.map(|e| redacted(&self.proposal, e));
+    /// The run ended: with an error and the database's code for it, canceled
+    /// (no rows), or done.
+    pub fn end(mut self, rows: Option<u64>, error: Option<(&str, Option<&str>)>) {
+        self.ending = Ending::Over;
         let state = match (&error, rows) {
             (Some(_), _) => State::Failed,
             (None, None) => State::Canceled,
             (None, Some(_)) => State::Succeeded,
         };
-        self.desk.settle(&self.proposal, state, error.as_deref());
+        self.settle(state, error.map(|(message, _)| message.into()), error.map(|(_, code)| activity::database_error(code)), true);
+    }
+
+    fn settle(&self, state: State, detail: Option<String>, logged: Option<String>, named: bool) {
+        let proposal = if named { self.proposal.clone() } else { unnamed(&self.proposal) };
+        // The desk's thread lasts as long as the desk.
+        let _ = self.desk.outcomes.send(Settled { proposal, state, detail, logged });
     }
 }
 
 impl Drop for Approved {
     fn drop(&mut self) {
-        if self.ended {
-            return;
+        match std::mem::replace(&mut self.ending, Ending::Over) {
+            Ending::Over => {}
+            Ending::Unsent => self.settle(State::Canceled, Some(UNSENT.into()), Some(UNSENT.into()), true),
+            Ending::Refused(r) => self.settle(State::Canceled, Some(r.why), Some(UNSENT.into()), r.named),
+            Ending::Sent => self.settle(State::Interrupted, Some(LOST.into()), Some(LOST.into()), true),
         }
-        let (state, why) = match self.started {
-            true => (State::Interrupted, "Its tab closed before the result came. It may have run."),
-            false => (State::Canceled, "It didn't run."),
-        };
-        self.desk.settle(&self.proposal, state, Some(why));
     }
 }
+
+const UNSENT: &str = "It didn't run.";
+const LOST: &str = "Its tab closed before the result came. It may have run.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yadbc_core::Sqlite;
+    use yadbc_core::{Event, Sqlite};
     use yadbc_core::connections::Kind;
 
     fn shop() -> Connection {
@@ -291,7 +385,7 @@ mod tests {
     }
 
     fn place(connection: Connection, database: Option<&str>) -> Place {
-        let open = handoff::Open { id: connection.id.clone(), database: database.map(Into::into), active: true };
+        let open = handoff::Open { id: connection.id.clone(), database: database.map(Into::into), active: true, target: None };
         Place { connection, open }
     }
 
@@ -336,8 +430,9 @@ mod tests {
         let run = |sql: &str| refusal(&proposal(sql), &Ok(Some((shop(), Access::ReadOnly))), Some(&place(shop(), None)));
         assert_eq!(run("select 'é ✓ :no', x\n\tfrom t"), None);
         assert!(run("delete from t where id = :id").unwrap().contains(":name"));
-        for sql in ["select 1 \u{202e}--", "select 1\u{0} ", "select 1\r--x", "select '\u{2066}'"] {
-            assert!(run(sql).unwrap().contains("invisible"), "{sql:?}");
+        let hidden = [0..=8, 0x0b..=0x1f, 0x7f..=0x9f, 0xad..=0xad, 0x61c..=0x61c, 0x200b..=0x200f, 0x2028..=0x202e, 0x2060..=0x2064, 0x2066..=0x2069, 0xfeff..=0xfeff];
+        for c in hidden.into_iter().flatten().filter_map(char::from_u32) {
+            assert!(run(&format!("select 1 -- x{c} y")).unwrap().contains("invisible"), "{c:?}");
         }
     }
 
@@ -358,7 +453,6 @@ mod tests {
     struct Files {
         dir: PathBuf,
         connections: PathBuf,
-        settings: PathBuf,
         desk: Arc<Desk>,
     }
 
@@ -367,8 +461,10 @@ mod tests {
             let dir = std::env::temp_dir().join(format!("yadbc-desk-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            let desk = Arc::new(Desk::open(&dir.join("proposals.db"), dir.join("mcp.log")).unwrap());
-            let files = Files { connections: dir.join("connections.toml"), settings: dir.join("settings.toml"), dir, desk };
+            let (connections, settings) = (dir.join("connections.toml"), dir.join("settings.toml"));
+            rusqlite::Connection::open(dir.join("shop.db")).unwrap().execute_batch("create table t (a int); insert into t values (1), (2), (3)").unwrap();
+            let desk = Arc::new(Desk::open(&dir.join("proposals.db"), dir.join("mcp.log"), connections.clone(), settings).unwrap());
+            let files = Files { connections, dir, desk };
             files.access("scratchpad");
             files
         }
@@ -385,19 +481,52 @@ mod tests {
             let file = self.dir.join(key);
             std::fs::write(&file, "").unwrap();
             assert!(self.desk.receive(&file, &note).unwrap() && !file.exists());
-            self.desk.list().unwrap().remove(0)
+            self.list().remove(0)
+        }
+
+        fn list(&self) -> Vec<Proposal> {
+            self.desk.changed(None).unwrap().unwrap().1
         }
 
         fn approve(&self, p: &Proposal, session: Result<Session, String>) -> Result<Approved, String> {
-            approve(&self.desk, p, &self.connections, &self.settings, Some(&place(shop(), None)), session).map(|(_, approved)| approved)
+            approve(&self.desk, p, Some(&place(shop(), None)), session).map(|(_, approved)| approved)
         }
 
+        /// The state once what became of an approval is written, which its own thread does.
         fn state(&self, p: &Proposal) -> (State, Option<String>) {
-            self.desk.list().unwrap().into_iter().find(|q| q.id == p.id).map(|q| (q.state, q.detail)).unwrap()
+            for _ in 0..500 {
+                let now = self.list().into_iter().find(|q| q.id == p.id).unwrap();
+                if now.state != State::Approved {
+                    return (now.state, now.detail);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("no outcome was written");
         }
 
-        fn outcomes(&self) -> Vec<Outcome> {
-            activity::read(&self.dir.join("mcp.log")).iter().rev().filter_map(|(_, l)| l.outcome()).collect()
+        /// A tab's connection, to a table `t` with three rows.
+        fn session(&self) -> Session {
+            Session::Sqlite(Sqlite::new(self.dir.join("shop.db").to_string_lossy().into_owned()))
+        }
+
+        fn rows(&self) -> i64 {
+            rusqlite::Connection::open(self.dir.join("shop.db")).unwrap().query_row("select count(*) from t", [], |r| r.get(0)).unwrap()
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.dir.join("mcp.log")).unwrap_or_default()
+        }
+
+        /// The log's outcomes, once there are `n`: written right after the state.
+        fn outcomes(&self, n: usize) -> Vec<Outcome> {
+            let read = || activity::read(&self.dir.join("mcp.log")).iter().rev().filter_map(|(_, l)| l.outcome()).collect::<Vec<_>>();
+            for _ in 0..500 {
+                if read().len() >= n {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            read()
         }
     }
 
@@ -407,23 +536,70 @@ mod tests {
         }
     }
 
-    fn session() -> Result<Session, String> {
-        Ok(Session::Sqlite(Sqlite::new(String::new())))
+    /// Reads a run to its end, as a tab does, and says how it went.
+    fn finish((approved, query): (Approved, Query)) {
+        loop {
+            match query.events.recv_blocking().expect("an end") {
+                Event::Done { rows, .. } => return approved.end(Some(rows), None),
+                Event::Error { message, code, .. } => return approved.end(None, Some((&message, code.as_deref()))),
+                Event::Canceled => return approved.end(None, None),
+                _ => {}
+            }
+        }
     }
 
     #[test]
-    fn an_approval_is_good_for_one_run() {
+    fn an_approval_is_good_for_one_run_of_its_own_sql() {
         let files = Files::new("once");
+        let p = files.propose("1", "delete from t where a = 1");
+        let approved = files.approve(&p, Ok(files.session())).unwrap();
+        assert!(files.approve(&p, Ok(files.session())).err().unwrap().contains("already decided"), "a second click");
+        // Nothing the tab holds by now gets a say: `send` takes no SQL.
+        finish(approved.send(&files.session()).unwrap());
+        assert_eq!((files.state(&p).0, files.rows()), (State::Succeeded, 2));
+        assert!(files.approve(&p, Ok(files.session())).is_err());
+        assert!(files.desk.decline(&p).is_err());
+        assert_eq!(files.outcomes(2), [Outcome::Approved, Outcome::Succeeded]);
+    }
+
+    #[test]
+    fn only_the_sql_on_screen_is_approved() {
+        let files = Files::new("shown");
         let p = files.propose("1", "delete from t");
-        let mut approved = files.approve(&p, session()).unwrap();
-        assert!(files.approve(&p, session()).err().unwrap().contains("already decided"), "a second click");
-        assert!(approved.starts("delete from t"));
-        assert!(!approved.starts("delete from t"), "run again by hand");
-        approved.end(Some(3), None);
-        assert_eq!(files.state(&p).0, State::Succeeded);
-        assert!(files.approve(&p, session()).is_err());
-        assert!(!files.desk.decide(&p, State::Declined).unwrap());
-        assert_eq!(files.outcomes(), [Outcome::Approved, Outcome::Succeeded]);
+        let shown = Proposal { sql: "select 1".into(), ..p.clone() };
+        assert!(files.approve(&shown, Ok(files.session())).err().unwrap().contains("changed since it was shown"));
+        assert_eq!((files.state(&p).0, files.rows()), (State::Pending, 3));
+    }
+
+    #[test]
+    fn access_is_checked_again_after_a_confirmation() {
+        let moved = |files: &Files| {
+            let text = std::fs::read_to_string(&files.connections).unwrap();
+            std::fs::write(&files.connections, text.replace("/shop.db", "/prod.db")).unwrap();
+        };
+        type Change<'a> = (&'a str, &'a dyn Fn(&Files), &'a str);
+        let changes: [Change; 3] = [
+            ("disabled", &|f| f.access("disabled"), "disabled"),
+            ("moved", &moved, "earlier settings"),
+            ("deleted", &|f| std::fs::write(&f.connections, "").unwrap(), "deleted"),
+        ];
+        for (name, change, why) in changes {
+            let files = Files::new(&format!("recheck-{name}"));
+            let p = files.propose("1", "delete from t");
+            let approved = files.approve(&p, Ok(files.session())).unwrap();
+            // The tab asks about the missing `where`; meanwhile:
+            change(&files);
+            let e = approved.send(&files.session()).err().expect("refused");
+            assert!(e.contains(why), "{name}: {e}");
+            let (state, detail) = files.state(&p);
+            assert_eq!((state, files.rows()), (State::Canceled, 3), "{name}");
+            assert!(detail.unwrap().contains(why), "{name}");
+            assert_eq!(files.outcomes(3), [Outcome::Approved, Outcome::Refused, Outcome::Canceled]);
+            if name != "moved" {
+                let after = files.log().lines().skip(1).collect::<String>();
+                assert!(!after.contains("shop"), "{name}: {after}");
+            }
+        }
     }
 
     #[test]
@@ -431,31 +607,75 @@ mod tests {
         let files = Files::new("disconnect");
         let p = files.propose("1", "update users set token = 'hunter2'");
         // Before it could run: still waiting, so it can be approved once the server is back.
-        assert!(files.approve(&p, Err("connection refused".into())).err().unwrap().contains("connection refused"));
+        assert!(files.approve(&p, Err("no user hunter2".into())).err().unwrap().contains("no user hunter2"));
         assert_eq!(files.state(&p).0, State::Pending);
-        // During the run.
-        let mut approved = files.approve(&p, session()).unwrap();
-        assert!(approved.starts(&p.sql));
-        approved.end(None, Some("server closed the connection near 'hunter2'"));
-        assert_eq!(files.state(&p), (State::Failed, Some("server closed the connection near '…'".into())));
-        assert!(files.approve(&p, session()).is_err());
-        assert_eq!(files.outcomes(), [Outcome::Refused, Outcome::Approved, Outcome::Failed]);
-        assert!(!std::fs::read_to_string(files.dir.join("mcp.log")).unwrap().contains("hunter2"));
+        // During the run. The person sees what the database said; the log doesn't.
+        let (approved, _query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session()).unwrap();
+        approved.end(None, Some(("token=hunter2", Some("P0001"))));
+        assert_eq!(files.state(&p), (State::Failed, Some("token=hunter2".into())));
+        assert!(files.approve(&p, Ok(files.session())).is_err());
+        assert_eq!(files.outcomes(3), [Outcome::Refused, Outcome::Approved, Outcome::Failed]);
+        let log = files.log();
+        assert!(!log.contains("hunter2") && log.contains("P0001") && log.contains("shop.db"), "{log}");
     }
 
     #[test]
     fn a_tab_closed_early_leaves_the_right_state() {
         let files = Files::new("dropped");
         let (one, two) = (files.propose("1", "select 1"), files.propose("2", "select 2"));
-        let mut approved = files.approve(&one, session()).unwrap();
-        assert!(!approved.starts("select 1, 2"), "edited: not the proposal");
-        drop(approved);
+        drop(files.approve(&one, Ok(files.session())).unwrap());
         assert_eq!(files.state(&one).0, State::Canceled);
-        let mut approved = files.approve(&two, session()).unwrap();
-        approved.starts("select 2");
-        drop(approved);
+        drop(files.approve(&two, Ok(files.session())).unwrap().send(&files.session()).unwrap());
         assert_eq!(files.state(&two).0, State::Interrupted);
-        assert!(files.approve(&two, session()).is_err());
+        assert!(files.approve(&two, Ok(files.session())).is_err());
+    }
+
+    /// Makes every write to the store fail until it's called with `false`.
+    fn broken(files: &Files, broken: bool) {
+        let (from, to) = if broken { ("proposals", "away") } else { ("away", "proposals") };
+        rusqlite::Connection::open(files.dir.join("proposals.db")).unwrap().execute_batch(&format!("alter table {from} rename to {to}")).unwrap();
+    }
+
+    #[test]
+    fn an_outcome_that_could_not_be_written_is_tried_again() {
+        let files = Files::new("retry");
+        let p = files.propose("1", "select 1");
+        let sent = files.approve(&p, Ok(files.session())).unwrap().send(&files.session()).unwrap();
+        broken(&files, true);
+        let started = std::time::Instant::now();
+        finish(sent);
+        assert!(started.elapsed() < Duration::from_secs(2), "the tab doesn't wait for the store");
+        std::thread::sleep(Duration::from_millis(100));
+        broken(&files, false);
+        assert_eq!(files.state(&p).0, State::Succeeded);
+    }
+
+    #[test]
+    fn a_note_that_could_not_be_kept_stays() {
+        let files = Files::new("note");
+        let note = Note { connection: "c1".into(), database: None, text: "select 1".into(), proposal: None };
+        let file = files.dir.join("1.sql-note");
+        std::fs::write(&file, "").unwrap();
+        broken(&files, true);
+        assert!(files.desk.receive(&file, &note).is_err());
+        assert!(file.exists());
+        broken(&files, false);
+        assert_eq!(files.desk.receive(&file, &note), Ok(true));
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn sql_that_did_not_reach_the_editor_still_waits() {
+        let files = Files::new("open");
+        let p = files.propose("1", "select 1");
+        assert!(files.desk.opened(&p, Err("too many connections".into())).unwrap_err().contains("too many connections"));
+        assert_eq!(files.state(&p).0, State::Pending);
+        assert_eq!(files.log(), "");
+        files.desk.opened(&p, Ok(())).unwrap();
+        assert_eq!(files.state(&p).0, State::Opened);
+        // A copy of a decided one changes nothing.
+        files.desk.opened(&p, Ok(())).unwrap();
+        assert_eq!(files.outcomes(1), [Outcome::Opened]);
     }
 
     #[test]
@@ -463,11 +683,11 @@ mod tests {
         let files = Files::new("disabled");
         let p = files.propose("1", "select 1");
         files.access("disabled");
-        assert!(files.approve(&p, session()).err().unwrap().contains("disabled"));
+        assert!(files.approve(&p, Ok(files.session())).err().unwrap().contains("disabled"));
         assert_eq!(files.state(&p).0, State::Pending);
-        let log = std::fs::read_to_string(files.dir.join("mcp.log")).unwrap();
+        let log = files.log();
         assert!(log.contains("refused") && !log.contains("shop"), "{log}");
         files.access("read-only");
-        assert!(files.approve(&p, session()).is_ok());
+        assert!(files.approve(&p, Ok(files.session())).is_ok());
     }
 }

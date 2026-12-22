@@ -108,12 +108,12 @@ impl Sink {
         self.tx.send_blocking(Event::Rows(self.chunk.take())).is_ok()
     }
 
-    pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>) {
+    pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>, code: Option<String>) {
         self.flush();
         let ev = match result {
             _ if self.stopped() => Event::Canceled,
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
-            Err(message) => Event::Error { message, at },
+            Err(message) => Event::Error { message, at, code },
         };
         let _ = self.tx.send_blocking(ev);
     }
@@ -124,7 +124,7 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, stop) = Sink::new();
     thread::spawn(move || {
         if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
-            return sink.finish(Ok(0), None);
+            return sink.finish(Ok(0), None, None);
         }
         for r in 0..rows {
             for c in 0..cols {
@@ -137,10 +137,10 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
                 }
             }
             if !sink.row_done() {
-                return sink.finish(Ok(r as u64 + 1), None);
+                return sink.finish(Ok(r as u64 + 1), None, None);
             }
         }
-        sink.finish(Ok(rows as u64), None);
+        sink.finish(Ok(rows as u64), None, None);
     });
     Query { events, stop, interrupt: Interrupt::None }
 }
