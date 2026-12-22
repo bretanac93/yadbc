@@ -106,6 +106,7 @@ impl Render for QueryView {
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
                                 _ if self.browsing.as_ref().is_some_and(|b| b.view > 0) => fill(self.render_structure(cx)),
+                                _ if let Some(review) = self.reviewing() => fill(self.render_review(review, cx)),
                                 (Load::Ready(plan), _) => fill(self.render_plan(plan, cx).into_any_element()),
                                 (Load::Loading(_), _) => div()
                                     .p_3()
@@ -199,7 +200,10 @@ impl QueryView {
                     .segmented()
                     .small()
                     .selected_index(self.exec.shown())
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_result(*ix, cx)))
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.keep_open_edit(window, cx);
+                        this.show_result(*ix, cx)
+                    }))
                     .children(tabs),
             ),
         )
@@ -242,6 +246,9 @@ impl QueryView {
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let b = self.browsing.as_ref()?;
         let browse = &b.browse;
+        if let Some(review) = &b.review {
+            return Some(self.render_review_bar(review, cx));
+        }
         let view = TabBar::new("data-structure")
             .segmented()
             .small()
@@ -305,24 +312,25 @@ impl QueryView {
                     )),
                     None => bar,
                     Some(_) => {
-                        let changes = self.table.read(cx).delegate().changes.count();
-                        bar.child(Button::new("add-row").small().ghost().label("Add row").on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
-                            .child(Button::new("delete-row").small().ghost().label("Delete row").on_click(cx.listener(|this, _, _, cx| {
+                        let grid = self.table.read(cx).delegate();
+                        let (saving, can_add) = (grid.changes.is_saving(), grid.changes.can_add_row(grid.rs.columns.len()));
+                        bar.child(Button::new("add-row").small().ghost().label("Add row").disabled(!can_add).on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
+                            .child(Button::new("delete-row").small().ghost().label("Delete row").disabled(saving).on_click(cx.listener(|this, _, _, cx| {
                                 this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
                             })))
-                            .child(Button::new("set-null").small().ghost().label("Set NULL").on_click(cx.listener(|this, _, _, cx| {
+                            .child(Button::new("set-null").small().ghost().label("Set NULL").disabled(saving).on_click(cx.listener(|this, _, _, cx| {
                                 this.set_null(cx)
                             })))
-                            .when(changes > 0, |bar| {
-                                bar.child(Button::new("discard").small().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
-                                    .child(
-                                        Button::new("save")
-                                            .small()
-                                            .primary()
-                                            .label(format!("Save {changes} {}", if changes == 1 { "row" } else { "rows" }))
-                                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                                    )
+                            .when(self.has_changes(cx), |bar| {
+                                bar.child(
+                                    Button::new("preview-sql")
+                                        .small()
+                                        .label("Preview SQL")
+                                        .tooltip("The statements Save will run")
+                                        .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
+                                )
                             })
+                            .children(self.save_buttons(cx))
                     }
                 })
                 // The pager wraps as one piece.
@@ -351,6 +359,31 @@ impl QueryView {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Discard and Save, while there are staged edits.
+    pub(super) fn save_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let staged = &self.table.read(cx).delegate().changes;
+        let (changes, saving) = (staged.count(), staged.is_saving());
+        let save = match changes {
+            _ if saving => "Saving…".to_string(),
+            1 => "Save 1 row".into(),
+            n => format!("Save {n} rows"),
+        };
+        (changes > 0).then(|| {
+            h_flex()
+                .gap_2()
+                .flex_shrink_0()
+                .child(Button::new("discard").small().label("Discard").disabled(saving).on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))))
+                .child(
+                    Button::new("save")
+                        .small()
+                        .primary()
+                        .label(save)
+                        .disabled(saving)
+                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                )
+        })
     }
 
     /// Back and Forward, once a link has been followed or another table opened.

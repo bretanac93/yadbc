@@ -54,6 +54,20 @@ impl Grid {
         row < self.rs.rows() && self.rs.is_masked(col)
     }
 
+    /// Swaps result `i` of the run in; false if it's already here, or if there
+    /// are edits: they're kept by row number, which means another row there.
+    pub(super) fn show(&mut self, exec: &mut Execution, i: usize) -> bool {
+        if !self.changes.is_empty() || self.editing.is_some() {
+            return false;
+        }
+        let (rs, swapped) = match exec.show(i, std::mem::take(&mut self.rs)) {
+            Ok(rs) => (rs, true),
+            Err(kept) => (kept, false),
+        };
+        self.rs = rs;
+        swapped
+    }
+
     /// A row index from the selection, whether a row or a cell is selected.
     pub(super) fn selected_row(selection: TableSelection) -> Option<usize> {
         match selection {
@@ -190,8 +204,9 @@ pub(super) fn scale_widths(names: &[String], widths: &mut [Pixels], saved: &BTre
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, BTreeMap, Changes, Grid, PLACEHOLDER, px, scale_widths};
-    use yadbc_core::{Chunk, ResultSet};
+    use yadbc_core::{Chunk, Event};
+
+    use super::{Arc, BTreeMap, Changes, Execution, Grid, PLACEHOLDER, ResultSet, px, scale_widths};
 
     /// Every surface showing a cell (the grid, its labels, the preview, copy) reads `value`.
     #[test]
@@ -215,6 +230,28 @@ mod tests {
         // The key that finds the row is the real one.
         let key = vec![("id".to_string(), Some("7".to_string()))];
         assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap()[0], yadbc_core::edit::Change::Delete { key });
+    }
+
+    /// Two results of one run, as from the filter `id = 1; select * from t where id = 2`.
+    #[test]
+    fn edits_keep_their_result_in_the_grid() {
+        let mut exec = Execution::default();
+        for id in ["1", "2"] {
+            exec.apply(Event::Columns(ResultSet::new(vec!["id".into()], vec![])));
+            let mut chunk = Chunk::new(1);
+            chunk.push(Some(id));
+            exec.apply(Event::Rows(chunk));
+        }
+        let mut grid = Grid::default();
+        assert!(grid.show(&mut exec, 0));
+        grid.changes.toggle_delete(&grid.rs, 0);
+        let staged = grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap();
+        assert!(!grid.show(&mut exec, 1));
+        assert_eq!((exec.shown(), grid.rs.get(0, 0)), (0, Some("1")));
+        assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap(), staged);
+        grid.changes.discard();
+        assert!(grid.show(&mut exec, 1));
+        assert_eq!((exec.shown(), grid.rs.get(0, 0)), (1, Some("2")));
     }
 
     #[test]
