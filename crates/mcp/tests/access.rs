@@ -21,8 +21,8 @@ struct Client {
 }
 
 impl Client {
-    fn start() -> Self {
-        let root = std::env::temp_dir().join(format!("yadbc-mcp-access-{}", std::process::id()));
+    fn start(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("yadbc-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // Where `dirs` looks under this HOME.
         let (config, data) = match cfg!(target_os = "macos") {
@@ -87,7 +87,7 @@ impl Drop for Client {
 
 #[test]
 fn every_call_follows_the_files() {
-    let mut c = Client::start();
+    let mut c = Client::start("access");
     let insert = json!({"sql": "insert into t values (1)"});
     let count = json!({"sql": "select count(*) from t"});
 
@@ -143,4 +143,29 @@ fn every_call_follows_the_files() {
     // Clients read stderr too.
     let stderr = std::fs::read_to_string(c.root.join("stderr")).unwrap();
     assert!(stderr.contains("couldn't be read") && !stderr.contains("local"), "{stderr}");
+}
+
+#[test]
+fn an_open_transaction_doesnt_outlive_write_access() {
+    let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+    // postgres://user:password@host:port/database
+    let parts: Vec<&str> = url.trim_start_matches("postgres://").split([':', '@', '/']).collect();
+    let [user, password, host, port, database] = parts[..] else { panic!("YADBC_TEST_PG isn't a full URL") };
+    let mut c = Client::start("transaction");
+    std::fs::write(
+        c.config.join("connections.toml"),
+        format!("[[connection]]\nid = \"pg-id\"\nname = \"pg\"\ndriver = \"postgres\"\nhost = \"{host}\"\nport = {port}\nuser = \"{user}\"\ndatabase = \"{database}\"\npassword_command = \"echo {password}\"\n"),
+    )
+    .unwrap();
+    // The global setting changes, so the saved connection stays the same.
+    let allow = |c: &Client, agents: &str| std::fs::write(c.config.join("settings.toml"), format!("agents = \"{agents}\"\n")).unwrap();
+    let table = format!("agent_left_open_{}", std::process::id());
+    allow(&c, "off");
+    c.call("run_query", json!({"sql": "begin"})).unwrap();
+    c.call("run_query", json!({"sql": format!("create table {table} (a int)")})).unwrap();
+    allow(&c, "default");
+    // Whether this succeeds doesn't matter, only what it leaves.
+    let _ = c.call("run_query", json!({"sql": "commit"}));
+    let found = c.call("run_query", json!({"sql": format!("select count(*) from pg_class where relname = '{table}'")})).unwrap();
+    assert!(found.contains(r#""rows":[["0"]]"#), "{found}");
 }

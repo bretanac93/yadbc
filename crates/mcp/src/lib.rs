@@ -25,8 +25,9 @@ const MAX_ROWS: u64 = 5000;
 
 struct Server {
     rt: tokio::runtime::Runtime,
-    /// Open sessions by connection id and database, reused between calls.
-    sessions: HashMap<(String, Option<String>), (Connection, Session)>,
+    /// Open sessions by connection id and database, reused between calls while
+    /// agents may do as much as when each was last used (see [`reusable`]).
+    sessions: HashMap<(String, Option<String>), (Connection, Access, Session)>,
     /// Who's asking, as the client introduced itself: names the activity log's
     /// entries and the scratchpad's comments.
     client: String,
@@ -143,29 +144,44 @@ impl Server {
         }
     }
 
-    /// The open session on `target`, connecting on first use.
-    fn session(&mut self, target: Target) -> Result<&Session, String> {
-        let Target { connection: conn, database, .. } = target;
-        let key = (conn.id.clone(), database.clone());
-        if self.sessions.get(&key).is_none_or(|(saved, session)| saved != &conn || session.is_closed()) {
+    /// A session on `target` to use right away, connecting on first use. What
+    /// agents may do is checked again once it's open, which can take a while;
+    /// `target.access` is lowered if it went down.
+    fn session(&mut self, target: &mut Target) -> Result<Session, String> {
+        let key = (target.connection.id.clone(), target.database.clone());
+        // Each turn lowers the access, so this ends.
+        loop {
+            let session = self.open(&key, target)?;
+            let now = recheck(&target.connection, target.access);
+            if now == Ok(target.access) {
+                return Ok(session);
+            }
+            self.sessions.remove(&key);
+            target.access = now?;
+        }
+    }
+
+    fn open(&mut self, key: &(String, Option<String>), target: &Target) -> Result<Session, String> {
+        let Target { connection: conn, database, access } = target;
+        if self.sessions.get(key).is_none_or(|(saved, _, session)| saved != conn || session.is_closed()) {
             // Keyring errors mean no saved secret; the server then says what it wants.
             let password = connections::password(&conn.id).ok().flatten();
             let ssh = connections::password(&connections::ssh_secret_id(&conn.id)).ok().flatten();
-            let mut session = self.rt.block_on(Session::open(&conn, password, ssh))?;
-            if let Some(database) = &database {
+            let mut session = self.rt.block_on(Session::open(conn, password, ssh))?;
+            if let Some(database) = database {
                 session = self.rt.block_on(session.with_database(database))?;
             }
-            self.sessions.insert(key.clone(), (conn, session));
+            self.sessions.insert(key.clone(), (conn.clone(), *access, session));
         }
-        Ok(&self.sessions[&key].1)
+        let (_, used, session) = self.sessions.get_mut(key).expect("just opened");
+        *used = *access;
+        Ok(session.clone())
     }
 
     fn list_tables(&mut self, args: &Value) -> Result<String, String> {
         let only = args["schema"].as_str();
-        let target = self.target(args)?;
-        let (connection, access) = (target.connection.clone(), target.access);
-        let session = self.session(target)?.clone();
-        recheck(&connection, access)?;
+        let mut target = self.target(args)?;
+        let session = self.session(&mut target)?;
         let mut out = String::new();
         for schema in self.rt.block_on(session.schema())? {
             if only.is_some_and(|s| s != schema.name) {
@@ -192,18 +208,17 @@ impl Server {
     fn run_query(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
-        let target = self.target(args)?;
-        let connection = target.connection.clone();
-        let runs = |access: Access| match access {
-            Access::ReadOnly | Access::ReadWrite => Ok(access),
-            _ => Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", connection.name)),
+        let mut target = self.target(args)?;
+        let runs = |target: &Target| match target.access {
+            Access::ReadOnly | Access::ReadWrite => Ok(target.access),
+            _ => Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", target.connection.name)),
         };
-        let access = runs(target.access)?;
-        let session = self.session(target)?;
+        runs(&target)?;
+        let session = self.session(&mut target)?;
+        let access = runs(&target)?;
         if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
             return Err("Run one statement at a time.".into());
         }
-        let access = runs(recheck(&connection, access)?)?;
         let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
         let (mut results, mut stopped) = (Vec::<Value>::new(), false);
         while let Ok(ev) = query.events.recv_blocking() {
@@ -282,6 +297,13 @@ fn guard() -> Guard {
     settings::load(&settings::default_path()).agents
 }
 
+/// Whether a session last used with one access may be used with another. Not
+/// with less: the agent may have left a transaction open in it, and its writes
+/// could still be committed.
+fn reusable(used: Access, now: Access) -> bool {
+    now > Access::Disabled && now >= used
+}
+
 /// What the agent may still do on `connection`. Opening a session can take
 /// long enough for the person to change their mind.
 fn recheck(connection: &Connection, access: Access) -> Result<Access, String> {
@@ -311,8 +333,7 @@ impl Server {
     /// there, which later calls that name none keep to.
     fn target(&mut self, args: &Value) -> Result<Target, String> {
         let (guard, saved) = (guard(), saved()?);
-        // Closed to agents or deleted since: its sessions close too.
-        self.sessions.retain(|(id, _), _| saved.iter().any(|c| c.id == *id && access::resolve(guard, c) > Access::Disabled));
+        self.sessions.retain(|(id, _), (_, used, _)| saved.iter().any(|c| c.id == *id && reusable(*used, access::resolve(guard, c))));
         let open = handoff::open_in_app(&handoff::inbox());
         let target = choose(requested(args)?, self.pinned.as_ref(), guard, &saved, &open)?;
         self.pinned = Some(Pinned { connection: target.connection.clone(), database: target.database.clone() });
@@ -333,6 +354,7 @@ fn requested(args: &Value) -> Result<Option<&str>, String> {
     }
 }
 
+const JUST_CHANGED: &str = "The saved connections just changed. Try again.";
 const NONE_AVAILABLE: &str = "No connections are available to agents. In the yadbc app, add one or allow agents on one.";
 
 /// Which saved connection a call means: the one it names; else the one this
@@ -356,9 +378,13 @@ fn choose(
     let names = || usable.iter().map(|c| format!("{:?}", c.name)).collect::<Vec<_>>().join(", ");
     let target = |c: &Connection, database: Option<String>| Target { connection: c.clone(), database, access: access::resolve(guard, c) };
     let as_open = |c: &Connection| target(c, open.iter().find(|o| o.id == c.id).and_then(|o| o.database.clone()));
+    // The app lists a connection as it was before an edit for up to a second:
+    // its database there may not be the one meant on the new server.
+    let outdated = |c: &Connection| open.iter().any(|o| o.outdated(c));
     if let Some(name) = asked {
         let found = usable.iter().find(|c| c.name == name);
-        return found.map(|c| as_open(c)).ok_or_else(|| format!("No connection named {name:?}. Available: {}", names()));
+        let c = found.ok_or_else(|| format!("No connection named {name:?}. Available: {}", names()))?;
+        return if outdated(c) { Err(JUST_CHANGED.into()) } else { Ok(as_open(c)) };
     }
     if let Some(pin) = pinned {
         // Changing only what agents may do keeps the pin: it's still the same database.
@@ -367,6 +393,9 @@ fn choose(
             Some(c) => Ok(target(c, pin.database.clone())),
             None => Err(format!("The last connection changed or is no longer available. Name a connection from list_connections. Available: {}", names())),
         };
+    }
+    if usable.iter().any(|c| outdated(c)) {
+        return Err(JUST_CHANGED.into());
     }
     // Open connections since deleted or closed to agents don't count.
     let open: Vec<(&Connection, bool)> = open.iter().filter_map(|o| Some((*usable.iter().find(|c| c.id == o.id)?, o.active))).collect();
@@ -534,7 +563,7 @@ mod tests {
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {
-        handoff::Open { id: id.into(), database: database.map(Into::into), active }
+        handoff::Open { id: id.into(), database: database.map(Into::into), active, target: Some(saved(id).fingerprint()) }
     }
 
     fn chosen(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(String, Option<String>), String> {
@@ -574,6 +603,37 @@ mod tests {
         // Beside a single other one, that one is the only choice.
         assert_eq!(pick(None, None, &all[..2], &[]).unwrap().connection.id, "billing");
         assert_eq!(pick(None, None, &all, &[open("secret", None, false), open("billing", None, false)]).unwrap().connection.id, "billing");
+    }
+
+    #[test]
+    fn a_database_open_before_an_edit_is_never_used() {
+        let mut all = [saved("billing"), saved("orders"), with("secret", Some(Access::Disabled))];
+        let app = [open("billing", Some("archive"), true), open("secret", None, false)];
+        all[2].kind = Kind::Sqlite { path: "/moved.db".into() };
+        assert!(chosen(None, &all, &app).is_ok(), "a closed connection's edit doesn't show");
+        all[0].kind = Kind::Sqlite { path: "/moved.db".into() };
+        assert_eq!(chosen(None, &all, &app).unwrap_err(), JUST_CHANGED);
+        assert_eq!(chosen(Some("billing-prod"), &all, &app).unwrap_err(), JUST_CHANGED);
+        assert_eq!(chosen(Some("orders-prod"), &all, &app), Ok(("orders-prod".into(), None)));
+        // The app's next list leaves it out: the connection's own database.
+        assert_eq!(chosen(Some("billing-prod"), &all, &[]), Ok(("billing-prod".into(), None)));
+    }
+
+    #[test]
+    fn a_session_closes_when_its_access_goes_down() {
+        use Access::*;
+        for (used, now, keep) in [
+            (ReadWrite, ReadWrite, true),
+            (ReadWrite, ReadOnly, false),
+            (ReadWrite, Scratchpad, false),
+            (ReadOnly, ReadWrite, true),
+            (ReadOnly, Scratchpad, false),
+            (Scratchpad, ReadOnly, true),
+            (Scratchpad, Scratchpad, true),
+            (Scratchpad, Disabled, false),
+        ] {
+            assert_eq!(reusable(used, now), keep, "{used:?} to {now:?}");
+        }
     }
 
     #[test]
