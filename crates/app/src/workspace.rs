@@ -15,11 +15,12 @@ use std::path::PathBuf;
 
 use yadbc_core::scripts;
 
+use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::query_view::{ParamStore, QueryView, TabEvent};
 use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
 use crate::schema_tree::{OpenTable, SchemaTree};
 
-actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab]);
+actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab, CloseConnection, ShowSchema, ShowHistory, ShowScripts, ReloadSchema]);
 
 const CONTEXT: &str = "Workspace";
 
@@ -86,6 +87,8 @@ pub struct Workspace {
     _subscriptions: Vec<Subscription>,
     /// Postgres: the server's databases, to switch to another.
     databases: Option<DatabasePicker>,
+    /// The same, for quick open; empty until listed.
+    database_names: Vec<String>,
     /// Why switching databases failed.
     switch_error: Option<String>,
     _switching: Option<Task<()>>,
@@ -105,11 +108,7 @@ impl Workspace {
     ) -> Self {
         let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
-            // A table already open in a tab: go there.
-            match this.tabs.iter().position(|t| t.read(cx).browses(&ev.schema, &ev.table)) {
-                Some(i) => this.activate(i, window, cx),
-                None => this.open(vec![Opening::Table { schema: ev.schema.clone(), table: ev.table.clone() }], window, cx),
-            }
+            this.open_table(ev.schema.clone(), ev.table.clone(), window, cx);
         });
         let color = saved.as_ref().and_then(|c| c.color.clone());
         let connection = saved.map(|c| c.id);
@@ -147,6 +146,7 @@ impl Workspace {
             _opening: vec![],
             _subscriptions: subscriptions,
             databases: None,
+            database_names: vec![],
             switch_error: None,
             _switching: None,
         };
@@ -276,6 +276,64 @@ impl Workspace {
         }
     }
 
+    /// Shows the table's tab, or opens one.
+    fn open_table(&mut self, schema: String, table: String, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().position(|t| t.read(cx).browses(&schema, &table)) {
+            Some(i) => self.activate(i, window, cx),
+            None => self.open(vec![Opening::Table { schema, table }], window, cx),
+        }
+    }
+
+    /// Shows the script's tab, or opens one.
+    fn open_script(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tab_with_script(&path, cx) {
+            Some(i) => self.activate(i, window, cx),
+            None => self.open(vec![Opening::Script(path)], window, cx),
+        }
+    }
+
+    /// Opens what was picked in quick open. SQL goes in a tab to review, never run.
+    pub fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            Target::Table { schema, table } => self.open_table(schema, table, window, cx),
+            Target::Script(path) => self.open_script(path, window, cx),
+            Target::Sql(sql) => self.open(vec![Opening::Query { sql, run: false }], window, cx),
+            Target::Database(name) if self.session.database().as_ref() != Some(&name) => self.switch_database(name, window, cx),
+            Target::Schema(name) => {
+                self.show(Side::Schema, cx);
+                self.sidebar.update(cx, |s, cx| s.reveal_schema(&name, window, cx));
+            }
+            // Showing the workspace was all there was to do.
+            Target::Connection | Target::Database(_) | Target::Command(_) | Target::Saved(_) => {}
+        }
+    }
+
+    /// What quick open lists from this connection's server: its databases, and
+    /// what's in the current one. `place` is the connection and database.
+    pub fn quick_open_items(&self, place: &[&str], source: usize, cx: &App) -> Vec<Item> {
+        let server = Place::new(&place[..1], None);
+        let databases = self.database_names.iter().map(|d| Item::new(Kind::Database, d, &server, Some(source), Target::Database(d.clone())));
+        let mut items: Vec<Item> = databases.collect();
+        if let Some(Ok(schemas)) = &self.sidebar.read(cx).schemas {
+            items.extend(quick_open::objects(schemas, place, source));
+        }
+        items
+    }
+
+    /// The schema sidebar while it's still loading, to wait for.
+    pub fn loading_schema(&self, cx: &App) -> Option<Entity<SchemaTree>> {
+        self.sidebar.read(cx).schemas.is_none().then(|| self.sidebar.clone())
+    }
+
+    fn show(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.side = side;
+        // Fresh modification times when the list shows.
+        if side == Side::Scripts {
+            self.reload_scripts(cx);
+        }
+        cx.notify();
+    }
+
     fn tab_with_script(&self, path: &std::path::Path, cx: &App) -> Option<usize> {
         self.tabs.iter().position(|t| t.read(cx).script() == Some(path))
     }
@@ -283,10 +341,7 @@ impl Workspace {
     fn on_script_event(&mut self, panel: &Entity<ScriptsPanel>, ev: &ScriptEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             ScriptEvent::New => self.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx),
-            ScriptEvent::Open(path) => match self.tab_with_script(path, cx) {
-                Some(i) => self.activate(i, window, cx),
-                None => self.open(vec![Opening::Script(path.clone())], window, cx),
-            },
+            ScriptEvent::Open(path) => self.open_script(path.clone(), window, cx),
             ScriptEvent::Rename(path, name) => {
                 // Write what's typed first, so the file that moves is current.
                 let tab = self.tab_with_script(path, cx).map(|i| self.tabs[i].clone());
@@ -336,10 +391,11 @@ impl Workspace {
         let session = self.session.clone();
         self._switching = Some(cx.spawn_in(window, async move |this, cx| {
             let Some(Ok((current, all))) = session.databases().await else { return };
-            if all.len() < 2 {
-                return;
-            }
             let _ = this.update_in(cx, |this, window, cx| {
+                this.database_names = all.clone();
+                if all.len() < 2 {
+                    return;
+                }
                 let items: Vec<SharedString> = all.into_iter().map(SharedString::from).collect();
                 let at = items.iter().position(|d| *d == current).map(IndexPath::new);
                 let picker = cx.new(|cx| gpui_kit::component::select::SelectState::new(items, at, window, cx));
@@ -450,14 +506,7 @@ impl Workspace {
             .small()
             .w_full()
             .selected_index(selected)
-            .on_click(cx.listener(move |this, ix: &usize, _, cx| {
-                this.side = kinds[*ix];
-                // Fresh modification times when the list shows.
-                if this.side == Side::Scripts {
-                    this.reload_scripts(cx);
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, ix: &usize, _, cx| this.show(kinds[*ix], cx)))
             .children(sides.iter().map(|(_, label, _)| Tab::new().label(*label).flex_1()));
         let body = sides.into_iter().nth(selected).map(|(.., el)| el);
         v_flex()
@@ -556,6 +605,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseConnection, window, cx| this.close_connection(window, cx)))
+            .on_action(cx.listener(|this, _: &ReloadSchema, _, cx| this.sidebar.update(cx, |s, cx| s.reload(cx))))
+            .on_action(cx.listener(|this, _: &ShowSchema, _, cx| this.show(Side::Schema, cx)))
+            // Only a saved connection has these.
+            .when(self.history.is_some(), |el| el.on_action(cx.listener(|this, _: &ShowHistory, _, cx| this.show(Side::History, cx))))
+            .when(self.scripts.is_some(), |el| el.on_action(cx.listener(|this, _: &ShowScripts, _, cx| this.show(Side::Scripts, cx))))
             .child(
                 h_resizable("workspace-layout")
                     .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))

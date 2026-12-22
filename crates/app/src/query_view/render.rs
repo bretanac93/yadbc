@@ -68,6 +68,8 @@ impl Render for QueryView {
         v_flex()
             .size_full()
             .text_sm()
+            .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(Run::Editor { current: true }, window, cx)))
+            .on_action(cx.listener(|this, _: &RunAll, window, cx| this.run(Run::Editor { current: false }, window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format_sql(window, cx)))
             .on_action(cx.listener(|this, _: &ExplainSql, window, cx| this.explain(window, cx)))
             // Esc cancels a running query; otherwise the editor gets it.

@@ -87,6 +87,8 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 
 | Keys | Does |
 |---|---|
+| Ctrl+P | Go to a connection, database, schema, table, view, function, script or past statement |
+| Ctrl+Shift+P | Run a command by name |
 | Ctrl+Enter | Run the selection, or the statement under the cursor |
 | Ctrl+Shift+Enter | Run everything; each statement that returns rows gets its own "Result N" tab |
 | Esc | Cancel the running query |
@@ -96,6 +98,8 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+C in the grid | Copy the selected cell, row or column |
 
 On macOS, use Cmd for these, except Ctrl+Space.
+
+**Going to things.** Ctrl+P searches every open connection at once, and the saved ones by name; each match shows its connection and database. Letters in order are enough (`oi` finds `order_items`), `audit.events` names a schema, and a second word narrows by place (`orders production`). Functions and the 200 newest statements of each connection's history open in a new tab to review; nothing runs. Ctrl+Shift+P lists the commands that work where you are, with their shortcuts. Esc goes back to where you were typing.
 
 **Running.** A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. When the database reports where an error is, the spot is underlined and "Go to error" jumps to it.
 

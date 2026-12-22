@@ -12,7 +12,9 @@ mod connections_view;
 mod fonts;
 mod history_panel;
 mod open_connections;
+mod palette;
 mod query_view;
+mod quick_open;
 mod schema_tree;
 mod scripts_panel;
 mod settings_view;
@@ -388,6 +390,13 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(false, window, cx)))
+            .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(true, window, cx)))
+            .on_action(|_: &palette::ToggleVim, _, cx| vim::toggle(cx))
+            // Nothing to do while Settings covers the screen, or already picking one.
+            .when(self.settings.is_none() && !matches!(self.screen, Screen::Connections(_)), |el| {
+                el.on_action(cx.listener(|this, _: &palette::NewConnection, window, cx| this.show_connections(window, cx)))
+            })
             .child(self.render_top(window, cx))
             .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
@@ -671,6 +680,7 @@ fn main() {
         )]);
         // The editor has no default shortcut for suggestions.
         workspace::bind_keys(cx);
+        palette::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-shift-e" } else { "ctrl-shift-e" },
             query_view::ExplainSql,
@@ -745,6 +755,9 @@ fn main() {
                     dismissed_update: None,
                 };
                 shell.focus.focus(window, cx);
+                // What had focus left the screen, as a button does when Settings
+                // covers it: without this, no shortcut would arrive any more.
+                cx.on_focus_lost(window, |this: &mut Shell, window, cx| this.focus.focus(window, cx)).detach();
                 Shell::watch_inbox(window, cx);
                 update_bar::watch(window, cx);
                 match start {

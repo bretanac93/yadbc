@@ -103,6 +103,30 @@ impl SchemaTree {
         cx.notify();
     }
 
+    /// Opens `schema` in the tree and selects it. A database's only schema has
+    /// no row of its own; its tables already show.
+    pub fn reveal_schema(&mut self, schema: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The filter could be hiding it.
+        self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+        self.rebuild(cx);
+        let id = SharedString::from(format!("s\u{1f}{schema}"));
+        let table = match &self.schemas {
+            Some(Ok(all)) => all.iter().find(|s| s.name == schema).and_then(|s| s.tables.first()),
+            _ => None,
+        };
+        // Revealing a row opens those above it.
+        let child = match table {
+            Some(t) => format!("t\u{1f}{schema}\u{1f}{}", t.name),
+            None => format!("{id}\u{1f}#Functions"),
+        };
+        self.tree.update(cx, |tree, cx| {
+            tree.reveal_item(&child.into(), ScrollStrategy::Top, cx);
+            tree.set_selected_item(Some(&TreeItem::new(id.clone(), "")), cx);
+            tree.reveal_item(&id, ScrollStrategy::Top, cx);
+            tree.focus(window, cx);
+        });
+    }
+
     /// Rebuilds the tree from the loaded schemas and the filter text.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(schemas)) = &self.schemas else {

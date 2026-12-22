@@ -251,7 +251,7 @@ impl SettingsView {
     }
 
     /// Restore the saved appearance and drop all unsaved choices.
-    fn discard(&mut self, cx: &mut Context<Self>) {
+    pub fn discard(&mut self, cx: &mut Context<Self>) {
         if self.draft.theme != self.saved.theme {
             crate::theme::preview(self.saved.theme.clone(), cx);
         }
