@@ -132,6 +132,15 @@ impl Connection {
     }
 }
 
+impl Connection {
+    /// Whether a session opened from `self` is still one to `saved`: only what
+    /// it's called, how it's filed and what agents may do can differ.
+    pub fn same_target(&self, saved: &Connection) -> bool {
+        let Connection { name, color, group, agents, .. } = saved.clone();
+        Connection { name, color, group, agents, ..self.clone() } == *saved
+    }
+}
+
 /// Everything in the connections file: the groups, in the order they're
 /// listed, and the connections.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -191,34 +200,45 @@ pub fn default_path() -> PathBuf {
 /// A missing file is an empty list. A connection filed under a group that
 /// isn't there, as after editing the file by hand, loads ungrouped.
 pub fn load(path: &Path) -> Result<Saved, String> {
+    Ok(load_existing(path)?.unwrap_or_default())
+}
+
+/// As [`load`], but `None` when there's no file.
+pub(crate) fn load_existing(path: &Path) -> Result<Option<Saved>, String> {
     let mut saved = match std::fs::read_to_string(path) {
         Ok(text) => toml::from_str::<Saved>(&text).map_err(|e| format!("{}: {e}", path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Saved::default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     let groups: Vec<String> = saved.groups.iter().map(|g| g.id.clone()).collect();
     for conn in &mut saved.connections {
         conn.group = conn.group.take().filter(|id| groups.contains(id));
     }
-    Ok(saved)
+    Ok(Some(saved))
 }
 
-/// Writes to a temporary file and renames it over the old one, so a crash
-/// mid-write never leaves a truncated file behind.
+/// Writes to a temporary file and renames it over the old one, so neither a
+/// crash nor another process reading ever meets a truncated file. A link, as
+/// dotfile managers make, stays one: the file it points to is replaced.
+pub(crate) fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let tmp = target.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).map_err(err)?;
+    std::fs::rename(&tmp, &target).map_err(err)
+}
+
+/// Replaces the file whole.
 ///
 /// # Errors
 /// When the file can't be written, or when the one already there can't be
 /// read: replacing it would lose the connections in it.
 pub fn save(path: &Path, saved: &Saved) -> Result<(), String> {
     load(path)?;
-    let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let text = toml::to_string(saved).map_err(|e| e.to_string())?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
-    }
-    let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(err)?;
-    std::fs::rename(&tmp, path).map_err(err)
+    replace_file(path, &toml::to_string(saved).map_err(|e| e.to_string())?)
 }
 
 const KEYRING_SERVICE: &str = "yadbc";
@@ -320,6 +340,21 @@ mod tests {
         saved.add_group("New group".into());
         assert!(save(&path, &saved).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_link_keeps_it() {
+        let path = tmp("link");
+        let real = path.with_file_name("dotfiles.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        let mut saved = Saved::default();
+        saved.add_group("shop".into());
+        save(&path, &saved).unwrap();
+        assert!(path.is_symlink());
+        assert_eq!(load(&real).unwrap(), saved);
     }
 
     #[test]

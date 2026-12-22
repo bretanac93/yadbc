@@ -136,11 +136,10 @@ pub fn load(path: &Path) -> Settings {
     }
 }
 
+/// Replaces the file whole: the MCP server may read it meanwhile, and half a
+/// file could grant agents what the whole one doesn't.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, toml::to_string(settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    crate::connections::replace_file(path, &toml::to_string(settings).map_err(|e| e.to_string())?)
 }
 
 #[cfg(test)]
@@ -184,6 +183,22 @@ mod tests {
             let prefs = load(&path);
             assert_eq!((prefs.agents, prefs.vim), (agents, vim), "{text}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reader_never_meets_half_a_save() {
+        let dir = std::env::temp_dir().join(format!("yadbc-settings-race-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        let settings = Settings { agents: Guard::Strict, ..Settings::default() };
+        save(&path, &settings).unwrap();
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| (0..500).for_each(|_| save(&path, &settings).unwrap()));
+            while !writer.is_finished() {
+                // The file itself: `load` would also say Strict for a torn one.
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "agents = \"strict\"\n");
+            }
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
