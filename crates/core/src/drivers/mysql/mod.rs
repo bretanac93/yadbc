@@ -459,12 +459,24 @@ fn shown(sql: &str, columns: &[mysql_async::Column]) -> Vec<Option<Name>> {
     columns.iter().map(origin).collect()
 }
 
-/// Where `analyze table … update histogram` keeps samples of a column's values.
-const SAMPLES: &[(&str, &str, &str)] = &[("information_schema", "column_statistics", "histogram")];
+/// Whether a system column shows other columns' values: the samples kept for the
+/// planner, or the SQL sessions ran, which for a save holds real keys.
+fn copies(schema: &str, table: &str, column: &str) -> bool {
+    const SQL: [&str; 9] = [
+        "sql_text", "query_sample_text", "info", "processlist_info", "argument",
+        "current_statement", "last_statement", "waiting_query", "blocking_query",
+    ];
+    let column = column.to_lowercase();
+    match schema.to_lowercase().as_str() {
+        "information_schema" => [("column_statistics", "histogram"), ("processlist", "info")].contains(&(table.to_lowercase().as_str(), column.as_str())),
+        "performance_schema" | "sys" | "mysql" => SQL.contains(&column.as_str()),
+        _ => false,
+    }
+}
 
 /// Reads every table and view column, and what the views that matter read.
 async fn load(conn: &mut Conn, rules: &Arc<[Rule]>) -> mysql_async::Result<Known<Name>> {
-    let mut catalog = Catalog::new(rules, false).with_samples(SAMPLES);
+    let mut catalog = Catalog::new(rules, false).with_copies(copies);
     let views: Vec<(String, String, Option<String>)> = conn
         .query(
             "select table_schema, table_name, view_definition from information_schema.views \

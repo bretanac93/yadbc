@@ -433,31 +433,26 @@ async fn rows(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<tokio_po
     Ok(messages.into_iter().filter_map(|m| if let tokio_postgres::SimpleQueryMessage::Row(row) = m { Some(row) } else { None }).collect())
 }
 
-/// Where `analyze` keeps samples of the values in every column.
-const SAMPLES: &[(&str, &str, &str)] = &[
-    ("pg_catalog", "pg_statistic", "stavalues1"),
-    ("pg_catalog", "pg_statistic", "stavalues2"),
-    ("pg_catalog", "pg_statistic", "stavalues3"),
-    ("pg_catalog", "pg_statistic", "stavalues4"),
-    ("pg_catalog", "pg_statistic", "stavalues5"),
-    ("pg_catalog", "pg_statistic_ext_data", "stxdmcv"),
-    ("pg_catalog", "pg_statistic_ext_data", "stxdexpr"),
-    ("pg_catalog", "pg_stats", "most_common_vals"),
-    ("pg_catalog", "pg_stats", "histogram_bounds"),
-    ("pg_catalog", "pg_stats", "most_common_elems"),
-    ("pg_catalog", "pg_stats", "range_length_histogram"),
-    ("pg_catalog", "pg_stats", "range_bounds_histogram"),
-    ("pg_catalog", "pg_stats_ext", "most_common_vals"),
-    ("pg_catalog", "pg_stats_ext_exprs", "most_common_vals"),
-    ("pg_catalog", "pg_stats_ext_exprs", "histogram_bounds"),
-    ("pg_catalog", "pg_stats_ext_exprs", "most_common_elems"),
-];
+/// Whether a system column shows other columns' values: the samples `analyze`
+/// takes for the planner, or the SQL sessions ran, which for a save holds real keys.
+fn copies(schema: &str, table: &str, column: &str) -> bool {
+    schema == "pg_catalog"
+        && match table {
+            "pg_statistic" => column.starts_with("stavalues"),
+            "pg_statistic_ext_data" => ["stxdmcv", "stxdexpr"].contains(&column),
+            "pg_stats" | "pg_stats_ext" | "pg_stats_ext_exprs" => {
+                ["most_common_vals", "histogram_bounds", "most_common_elems", "range_length_histogram", "range_bounds_histogram"].contains(&column)
+            }
+            "pg_stat_activity" => column == "query",
+            _ => false,
+        }
+}
 
 /// Reads every table and view column, and what the views that matter read.
 async fn load(client: &tokio_postgres::Client, rules: &Arc<[Rule]>) -> Result<Known<Attribute>, String> {
     // Preparing reads these too: better to fail here than in someone's transaction.
     rows(client, "select 1 from pg_catalog.pg_type, pg_catalog.pg_range, pg_catalog.pg_enum limit 0").await?;
-    let mut catalog = Catalog::new(rules, false).with_samples(SAMPLES);
+    let mut catalog = Catalog::new(rules, false).with_copies(copies);
     let views = "select n.nspname, c.relname, pg_catalog.pg_get_viewdef(c.oid) from pg_catalog.pg_class c \
         join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
         where c.relkind in ('v', 'm') and n.nspname not in ('pg_catalog', 'information_schema')";

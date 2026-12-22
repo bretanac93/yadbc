@@ -524,6 +524,18 @@ fn mysql_masks_columns() {
     let session = with_masks(&plain, "email");
     // The planner's samples of masked values.
     assert_eq!(masked_in(&session, "select column_name, histogram as x from information_schema.column_statistics"), [[false, true]]);
+    // The SQL that ran, such as a save's, with the real key.
+    for sql in [
+        "select thread_id, sql_text as x from performance_schema.events_statements_history",
+        "select schema_name, query_sample_text as x from performance_schema.events_statements_summary_by_digest",
+        "select processlist_id, processlist_info as x from performance_schema.threads",
+        "select id, info as x from information_schema.processlist",
+        "select conn_id, last_statement as x from sys.processlist",
+        "select id, upper(info) as x from performance_schema.processlist",
+    ] {
+        assert_eq!(masked_in(&session, sql), [[false, true]], "{sql}");
+    }
+    assert!(masked_in(&session, "show full processlist")[0][7]);
     let run = |sql: &str| all_results(&session.query(sql.into()));
     for sql in ["create table yadbc_count (id int, email varchar(9))", "insert into yadbc_count values (1, 'a'), (2, 'b'), (3, 'c')"] {
         assert_eq!(run(sql).1, None);
@@ -582,6 +594,8 @@ fn pg_masks_columns() {
     }
     assert_eq!(masked_in(&pg, "select attname, most_common_vals::text as x, null_frac from pg_stats"), [[false, true, false]]);
     assert_eq!(masked_in(&pg, "select most_common_vals as x from pg_stats_ext"), [[true]]);
+    // The SQL that ran, such as a save's, with the real key.
+    assert_eq!(masked_in(&pg, "select pid, query as x, upper(query) as y from pg_stat_activity"), [[false, true, true]]);
     // An error still points into the SQL.
     let sql = "select nope from pg_class";
     assert_eq!(run(sql).1.unwrap().1, Some(7));

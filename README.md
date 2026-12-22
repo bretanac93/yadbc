@@ -208,7 +208,7 @@ In a query's results the database says which table column each one shows, so an 
 - This also goes for every column of several PostgreSQL statements run at once, and of MySQL queries with a nested `select`. Run one statement at a time to see the rest.
 - A view's column is masked if it shows or is computed from a masked one, or has a rule of its own. On SQLite, a rule on a view's column masks the table's column under it too.
 - The tables are read when you connect, and again after SQL that changes them. Until that's possible, such as inside a PostgreSQL transaction that changed them, every column is masked. So is every column if they can't be read at all, or after `set role` or `set session authorization` on PostgreSQL: reconnect to lift it.
-- The samples of column values that PostgreSQL keeps in `pg_stats` and the tables behind it, and MySQL in `information_schema.column_statistics`, are masked for every table.
+- System columns where PostgreSQL and MySQL copy values are masked for every table: the planner's samples (`pg_stats`, `information_schema.column_statistics`) and the SQL that ran (`pg_stat_activity`, `processlist`, `performance_schema`).
 - Once a MySQL session may have a temporary table (`create temporary table`, `call`, `execute`), its computed columns stay masked, and so do the temporary table's own, until you reconnect.
 
 Masking keeps values off the screen and out of shared output. It isn't access control:
