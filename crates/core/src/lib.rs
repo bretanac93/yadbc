@@ -34,7 +34,7 @@ pub use drivers::mysql::Mysql;
 pub use drivers::pg::Pg;
 pub use dialect::Dialect;
 pub use session::Session;
-pub use query::{Query, synthetic};
+pub use query::{Query, Stopper, synthetic};
 pub use result::{Chunk, Event, ResultSet};
 pub use drivers::sqlite::{Sqlite, sqlite};
 pub use tls::{ClientCert, Trust};

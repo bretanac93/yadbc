@@ -87,7 +87,7 @@ impl QueryView {
 
     /// The session is in use, so a transaction command has to wait.
     pub(super) fn engaged(&self) -> bool {
-        self.running() || self.tx.busy.is_some() || self.tx.work.is_some() || matches!(self.plan, Load::Loading(_))
+        self.running() || self.tx.busy.is_some() || self.tx.work.is_some()
     }
 
     /// True, saying so, while a save or an import has the session.
