@@ -529,6 +529,12 @@ impl QueryView {
 
     /// Shows how the database runs the selection or the statement under the cursor.
     fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explain_confirmed(None, window, cx);
+    }
+
+    /// Like [`Self::explain`]. `confirmed` is the statement the user agreed to.
+    fn explain_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.running() || self.exec.is_paused() || self.unsaved(cx) {
             return;
         }
@@ -538,6 +544,11 @@ impl QueryView {
         if yadbc_sql::statements(&sql, self.session.dialect()).len() > 1 {
             self.plan = Load::Ready(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
             return cx.notify();
+        }
+        // What it's sent as: SQLite only plans the statement, the others run it.
+        let sent = format!("explain {} {sql}", if matches!(self.session, Session::Sqlite(_)) { "query plan" } else { "analyze" });
+        if self.asks_about_writes() && confirmed != Some(sql.as_str()) && self.caution(&sent).is_some() {
+            return self.ask(Act::Explain, sql, vec![], window, cx);
         }
         let session = self.session.clone();
         self.plan = Load::Loading(cx.spawn(async move |this, cx| {

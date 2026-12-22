@@ -277,6 +277,23 @@ mod tests {
         check(&RT.block_on(session.fork()).unwrap());
     }
 
+    /// What a confirmation names: Postgres's own database, SQLite's file, and in
+    /// MySQL wherever the last `use` went.
+    #[test]
+    fn names_the_database_statements_reach() {
+        let current = |s: &Session| RT.block_on(s.current_database()).unwrap();
+        assert_eq!(current(&Session::Sqlite(crate::Sqlite::new("/data/shop.db"))).as_deref(), Some("shop.db"));
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            assert_eq!(current(&Session::Pg(RT.block_on(Pg::connect_url(&url)).unwrap())).as_deref(), Some("postgres"));
+        }
+        if let Ok(url) = std::env::var("YADBC_TEST_MYSQL") {
+            let session = Session::Mysql(RT.block_on(Mysql::connect_url(&url)).unwrap());
+            assert_eq!(current(&session), None, "none chosen yet");
+            RT.block_on(crate::schema::collect(session.query("use information_schema".into()))).unwrap();
+            assert_eq!(current(&session).as_deref(), Some("information_schema"));
+        }
+    }
+
     /// YADBC_TEST_MYSQL: a read-only MySQL connection, and a forked one, refuse writes.
     #[test]
     fn mysql_read_only_connections_refuse_writes() {

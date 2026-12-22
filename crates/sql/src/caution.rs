@@ -95,13 +95,13 @@ fn reads(tokens: &[Token]) -> bool {
     let query = |i: usize| matches!(word(i), "select" | "with" | "values" | "table") || matches!(tokens.get(i), Some(Token::Other(b'(')));
     match word(0) {
         _ if tokens.is_empty() => true,
-        "explain" | "describe" | "desc" => known_calls(tokens) && !(has(&["analyze", "analyse"]) && has(WRITES)),
+        "explain" | "describe" | "desc" => known_calls(tokens) && !(has(&["analyze", "analyse"]) && writes(tokens)),
         "show" => known_calls(tokens),
         // Not `commit prepared`, which finishes another session's work, nor
         // MariaDB's `begin not atomic`, which starts a block of any statements.
         "begin" | "commit" | "rollback" | "end" | "abort" | "savepoint" | "release" => !has(&["prepared", "atomic"]),
         "start" => word(1) == "transaction",
-        _ => query(0) && known_calls(tokens) && !has(WRITES),
+        _ => query(0) && known_calls(tokens) && !writes(tokens),
     }
 }
 
@@ -110,6 +110,15 @@ fn reads(tokens: &[Token]) -> bool {
 const WRITES: &[&str] = &[
     "insert", "update", "delete", "merge", "into", "create", "alter", "drop", "truncate", "call", "do", "execute", "copy", "refresh", "share", "lock",
 ];
+
+fn writes(tokens: &[Token]) -> bool {
+    tokens.iter().enumerate().any(|(i, t)| match t {
+        // `replace(a, b, c)` is a function; MySQL's `replace t …` a statement.
+        Token::Word(w) if w == "replace" => tokens.get(i + 1) != Some(&Token::Other(b'(')),
+        Token::Word(w) => WRITES.contains(&w.as_str()),
+        _ => false,
+    })
+}
 
 /// Whether each name before a `(` is known to be harmless: a function can do anything.
 fn known_calls(tokens: &[Token]) -> bool {
@@ -199,6 +208,7 @@ mod tests {
             "select cast(a as decimal(9, 2)), row_number() over (partition by b) from t",
             "(select 1) union (select 2)",
             "values (1), (2)",
+            "select replace(name, 'a', 'b') from t",
             "explain delete from t",
             "explain analyze select * from t",
             "show search_path",
@@ -241,7 +251,7 @@ mod tests {
         ] {
             assert!(asks(sql, PG), "{sql}");
         }
-        for sql in ["load data infile 'x' into table t", "select 1 into outfile '/x'", "replace into t values (1)", "use other", "start replica", "set global x = 1", "begin not atomic delete from t; end"] {
+        for sql in ["load data infile 'x' into table t", "explain analyze replace t select * from u", "select 1 into outfile '/x'", "replace into t values (1)", "use other", "start replica", "set global x = 1", "begin not atomic delete from t; end"] {
             assert!(asks(sql, MY), "{sql}");
         }
         for sql in ["pragma user_version = 3", "attach 'x.db' as x", "replace into t values (1)"] {

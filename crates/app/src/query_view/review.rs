@@ -11,7 +11,7 @@ pub(super) struct Review {
     sql: String,
     /// The database and table they change.
     target: String,
-    editor: Entity<EditorState>,
+    pub(super) editor: Entity<EditorState>,
 }
 
 /// Statements as a script to read or paste elsewhere.

@@ -26,7 +26,10 @@ impl Safety {
 /// What runs once confirmed.
 pub(super) enum Act {
     Run(Run),
+    /// The staged edits, which are read again when it's confirmed.
+    Save { table: String, rows: usize },
     Import(Import),
+    Explain,
 }
 
 /// A CSV file's rows, ready to insert.
@@ -77,8 +80,14 @@ fn question(act: &Act, connection: &str, database: Option<&str>) -> String {
     let place = database.map_or(connection.to_string(), |d| format!("{connection} · {d}"));
     match act {
         Act::Run(_) => format!("Run on {place}?"),
-        Act::Import(i) => format!("Import {} rows into {} on {place}?", fmt_count(i.rows), i.table),
+        Act::Save { table, rows } => format!("Save {} to {table} on {place}?", counted(*rows)),
+        Act::Import(i) => format!("Import {} into {} on {place}?", counted(i.rows), i.table),
+        Act::Explain => format!("Explain on {place}?"),
     }
+}
+
+fn counted(rows: usize) -> String {
+    format!("{} {}", fmt_count(rows), if rows == 1 { "row" } else { "rows" })
 }
 
 /// Why the statements starting with `unfiltered` deserve a second look.
@@ -125,7 +134,9 @@ impl QueryView {
         self.focus_after(&act, window, cx);
         match act {
             Act::Run(what) => self.run_confirmed(what, Some(&sql), window, cx),
+            Act::Save { .. } => self.save_confirmed(Some(&sql), window, cx),
             Act::Import(import) => self.import(import, window, cx),
+            Act::Explain => self.explain_confirmed(Some(&sql), window, cx),
         }
     }
 
@@ -139,7 +150,8 @@ impl QueryView {
     /// The buttons go away with the question: puts the focus back where it's from.
     fn focus_after(&self, act: &Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
-            Act::Run(Run::Editor { .. }) => self.focus_editor(window, cx),
+            Act::Run(Run::Editor { .. }) | Act::Explain => self.focus_editor(window, cx),
+            _ if let Some(review) = self.reviewing() => review.editor.update(cx, |e, cx| e.focus(window, cx)),
             _ => self.table.focus_handle(cx).focus(window, cx),
         }
     }
@@ -157,6 +169,8 @@ impl QueryView {
         let go = match (act, details) {
             (_, None) => "Run anyway".to_string(),
             (Act::Run(_), _) => format!("Run on {connection}"),
+            (Act::Save { .. }, _) => format!("Save to {connection}"),
+            (Act::Explain, _) => format!("Explain on {connection}"),
             (Act::Import(_), _) => format!("Import into {connection}"),
         };
         let text = v_flex()
@@ -164,6 +178,9 @@ impl QueryView {
             .min_w(px(200.))
             .children(title.map(|t| div().id("confirm-title").test_support().font_weight(FontWeight::MEDIUM).child(t)))
             .children(warning(unfiltered).map(|w| div().child(w)))
+            .when(matches!(act, Act::Explain), |text| {
+                text.child("The database runs the statement to measure it, then rolls it back. Sequences, and anything outside the database, stay changed.")
+            })
             .children(failed.map(|e| div().text_color(cx.theme().danger).child(e)));
         Some(
             v_flex()
@@ -214,6 +231,7 @@ mod tests {
         assert_eq!(question(&run, "prod", Some("shop")), "Run on prod · shop?");
         assert_eq!(question(&run, "prod", None), "Run on prod?");
         assert_eq!(question(&Act::Import(import(&[])), "prod", Some("shop")), "Import 1,200 rows into users on prod · shop?");
+        assert_eq!(question(&Act::Save { table: "users".into(), rows: 1 }, "prod", Some("shop")), "Save 1 row to users on prod · shop?");
         assert_eq!(warning(&[]), None);
         assert!(warning(&["delete from t".into(), "update u".into()]).unwrap().starts_with("`delete from t`, `update u` has"));
     }
