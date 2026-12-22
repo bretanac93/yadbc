@@ -25,15 +25,27 @@ pub(crate) fn literal(dialect: Dialect, v: &Value) -> String {
 }
 
 fn condition(dialect: Dialect, key: &[(String, Value)]) -> String {
-    key.iter().map(|(c, v)| format!("{} = {}", dialect.ident(c), literal(dialect, v))).collect::<Vec<_>>().join(" and ")
+    key.iter()
+        .map(|(c, v)| match v {
+            // SQLite allows NULL in a key, and `= NULL` matches nothing.
+            None => format!("{} is null", dialect.ident(c)),
+            Some(v) => format!("{} = {}", dialect.ident(c), dialect.literal(v)),
+        })
+        .collect::<Vec<_>>()
+        .join(" and ")
 }
 
 impl Session {
+    /// The statements [`Session::save`] runs for `changes`, in order, to show before saving.
+    pub fn statements(&self, schema: &str, table: &str, changes: &[Change]) -> Vec<String> {
+        let d = self.dialect();
+        changes.iter().map(|c| statement(d, schema, table, c)).collect()
+    }
+
     /// Applies `changes` to `schema.table` in one transaction: all of them, or
     /// none if one fails.
     pub async fn save(&self, schema: &str, table: &str, changes: &[Change]) -> Result<(), String> {
-        let d = self.dialect();
-        self.apply(changes.iter().map(|c| statement(d, schema, table, c)).collect()).await
+        self.apply(self.statements(schema, table, changes)).await
     }
 }
 
@@ -45,7 +57,7 @@ fn statement(d: Dialect, schema: &str, table: &str, change: &Change) -> String {
             format!("update {t} set {set} where {}", condition(d, key))
         }
         Change::Delete { key } => format!("delete from {t} where {}", condition(d, key)),
-        Change::Insert { values } if values.is_empty() => format!("insert into {t} default values"),
+        Change::Insert { values } if values.is_empty() => format!("insert into {t} {}", d.default_row),
         Change::Insert { values } => {
             let cols = values.iter().map(|(c, _)| d.ident(c)).collect::<Vec<_>>().join(", ");
             let vals = values.iter().map(|(_, v)| literal(d, v)).collect::<Vec<_>>().join(", ");
@@ -96,6 +108,76 @@ mod tests {
         assert_eq!(rows(session, "select 1").len(), 1);
     }
 
+    /// Mixed edits to a table with a composite key and names that need quoting:
+    /// the statements shown, and what saving them leaves.
+    /// `table` is its name as the database spells it, with backticks for quotes.
+    fn quoted_names_and_composite_key(session: &Session, schema: &str, table: &str) {
+        let d = session.dialect();
+        let (t, a, b, v) = (d.table(schema, "odd 't"), d.ident("key a"), d.ident("select"), d.ident("it's"));
+        RT.block_on(session.apply(vec![
+            format!("create table {t} ({a} varchar(20) not null, {b} int not null default 9, {v} varchar(20) default 'dflt', primary key ({a}, {b}))"),
+            format!("insert into {t} values ('x', 1, 'one'), ('x', 2, 'two'), ('y', 1, 'three')"),
+        ]))
+        .unwrap();
+        let changes = [
+            Change::Delete { key: kv(&[("key a", Some("x")), ("select", Some("1"))]) },
+            Change::Update { key: kv(&[("key a", Some("x")), ("select", Some("2"))]), set: kv(&[("it's", None)]) },
+            Change::Update { key: kv(&[("key a", Some("y")), ("select", Some("1"))]), set: kv(&[("key a", Some(r"o'\z")), ("it's", Some(""))]) },
+            // The deleted row's key again, then a row with a default and one left NULL.
+            Change::Insert { values: kv(&[("key a", Some("x")), ("select", Some("1"))]) },
+            Change::Insert { values: kv(&[("key a", Some("z")), ("it's", None)]) },
+        ];
+        let q = d.quote;
+        let slash = if d.backslash_escapes { r"\\" } else { r"\" };
+        let expected = [
+            "delete from TABLE where `key a` = 'x' and `select` = '1'".to_string(),
+            "update TABLE set `it's` = NULL where `key a` = 'x' and `select` = '2'".into(),
+            format!("update TABLE set `key a` = 'o''{slash}z', `it's` = '' where `key a` = 'y' and `select` = '1'"),
+            "insert into TABLE (`key a`, `select`) values ('x', '1')".into(),
+            "insert into TABLE (`key a`, `it's`) values ('z', NULL)".into(),
+        ]
+        .map(|s| s.replace("TABLE", table).replace('`', &q.to_string()));
+        assert_eq!(session.statements(schema, "odd 't", &changes), expected);
+        RT.block_on(session.save(schema, "odd 't", &changes)).unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            rows(session, &format!("select {a}, {b}, {v} from {t} order by {a}, {b}")),
+            [
+                vec![s(r"o'\z"), s("1"), s("")],
+                vec![s("x"), s("1"), s("dflt")],
+                vec![s("x"), s("2"), None],
+                vec![s("z"), s("9"), None],
+            ]
+        );
+    }
+
+    /// A new row with nothing filled in gets every column's default. `id` is
+    /// the definition of a generated key.
+    fn all_default_row(session: &Session, schema: &str, id: &str) {
+        let t = session.dialect().table(schema, "defaults");
+        RT.block_on(session.apply(vec![format!("create table {t} (id {id}, n int default 7, v varchar(20))")])).unwrap();
+        RT.block_on(session.save(schema, "defaults", &[Change::Insert { values: vec![] }, Change::Insert { values: vec![] }])).unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(rows(session, &format!("select id, n, v from {t} order by id")), [vec![s("1"), s("7"), None], vec![s("2"), s("7"), None]]);
+    }
+
+    /// SQLite lets key columns be NULL, and `= NULL` matches no row.
+    #[test]
+    fn sqlite_null_in_a_key_finds_its_row() {
+        let dir = std::env::temp_dir().join(format!("yadbc-edit-null-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("create table t (a text, b text, v text, primary key (a, b)); insert into t values ('x', null, 'old'), ('x', 'y', 'old')")
+            .unwrap();
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
+        let change = Change::Update { key: kv(&[("a", Some("x")), ("b", None)]), set: kv(&[("v", Some("new"))]) };
+        RT.block_on(session.save("main", "t", &[change])).unwrap();
+        assert_eq!(rows(&session, "select v from t order by b is null"), [[Some("old".to_string())], [Some("new".to_string())]]);
+    }
+
     #[test]
     fn sqlite_changes_apply_in_one_transaction() {
         let dir = std::env::temp_dir().join(format!("yadbc-edit-{}", std::process::id()));
@@ -110,18 +192,23 @@ mod tests {
             "create table t (id text primary key, n integer default 7, v text default 'dflt');
              insert into t (id, n, v) values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
+        quoted_names_and_composite_key(&session, "main", "`odd 't`");
+        all_default_row(&session, "main", "integer primary key");
     }
 
     #[test]
     fn mysql_changes_apply_in_one_transaction() {
         let Some(my) = crate::tests::mysql() else { return };
+        let session = Session::Mysql(my);
         roundtrip(
-            &Session::Mysql(my),
+            &session,
             "yadbc_edit",
             "drop database if exists yadbc_edit; create database yadbc_edit;
              create table yadbc_edit.t (id varchar(20) primary key, n int default 7, v text default ('dflt'));
              insert into yadbc_edit.t values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
+        quoted_names_and_composite_key(&session, "yadbc_edit", "`yadbc_edit`.`odd 't`");
+        all_default_row(&session, "yadbc_edit", "int auto_increment primary key");
     }
 
     #[test]
@@ -135,5 +222,7 @@ mod tests {
              create table yadbc_edit.t (id text primary key, n int default 7, v text default 'dflt');
              insert into yadbc_edit.t values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
+        quoted_names_and_composite_key(&session, "yadbc_edit", "`yadbc_edit`.`odd 't`");
+        all_default_row(&session, "yadbc_edit", "serial primary key");
     }
 }

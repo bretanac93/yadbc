@@ -38,6 +38,7 @@ mod plan;
 mod preview;
 mod relations;
 mod render;
+mod review;
 mod structure;
 
 use browsing::Browsing;
@@ -601,7 +602,7 @@ impl QueryView {
         let key_columns = browse.as_ref().map(|b| self.key_columns(&b.schema, &b.table, cx)).unwrap_or_default();
         let pk = browse.filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         if let Some(b) = &mut self.browsing {
-            b.pk = pk;
+            (b.pk, b.review) = (pk, None);
         }
         self._edit = None;
         self.table.update(cx, |t, cx| {

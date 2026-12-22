@@ -1,6 +1,15 @@
 //! Editing a browsed table: staged cell changes, new and deleted rows, saving.
 
+use yadbc_core::edit::Change;
+
 use super::*;
+
+/// The staged edits as Save sends them.
+pub(super) struct Staged {
+    pub schema: String,
+    pub table: String,
+    pub changes: Vec<Change>,
+}
 
 impl QueryView {
     /// The primary key of a plain table, from the sidebar's schema; `None` if it has none.
@@ -98,19 +107,32 @@ impl QueryView {
         cx.notify();
     }
 
-    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return };
-        let (browse, pk) = (browse.clone(), pk.clone());
+    /// The staged edits, a cell still being edited included; `None` if there
+    /// are none, or with a note in the status bar if they can't be saved.
+    pub(super) fn staged(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Staged> {
+        if self.table.read(cx).delegate().editing.is_some() {
+            self.finish_edit(true, window, cx);
+        }
+        let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return None };
         let grid = self.table.read(cx).delegate();
-        let changes = match grid.changes.to_changes(&grid.rs, &pk) {
-            Ok(changes) => changes,
-            Err(e) => return self.notice = Some(Err(e)),
-        };
-        let count = grid.changes.count();
+        match grid.changes.to_changes(&grid.rs, pk) {
+            Ok(changes) if changes.is_empty() => None,
+            Ok(changes) => Some(Staged { schema: browse.schema.clone(), table: browse.table.clone(), changes }),
+            Err(e) => {
+                self.notice = Some(Err(e));
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
+        let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = session.save(&browse.schema, &browse.table, &changes).await;
+            let result = session.save(&schema, &table, &changes).await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
@@ -129,6 +151,9 @@ impl QueryView {
 
     pub(super) fn discard(&mut self, cx: &mut Context<Self>) {
         self._edit = None;
+        if let Some(b) = &mut self.browsing {
+            b.review = None;
+        }
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             (grid.changes, grid.editing) = (Changes::default(), None);
