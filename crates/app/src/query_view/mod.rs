@@ -1016,8 +1016,7 @@ impl QueryView {
                     let script = self.ran.as_ref().is_some_and(|sql| yadbc_sql::statements(sql, self.session.dialect()).len() > 1);
                     self.record(None, Some(message.clone()), cx);
                     if timed_out {
-                        let as_one = matches!(self.session, Session::Pg(_));
-                        let next = self.after_timeout(script, as_one);
+                        let next = self.after_timeout(script);
                         self.exec.explain_timeout(format!("{message} {next}"));
                     }
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));

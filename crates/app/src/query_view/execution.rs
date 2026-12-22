@@ -76,7 +76,7 @@ impl Execution {
 
     /// Stopped before the end: what's loaded isn't all there is.
     pub(super) fn is_partial(&self) -> bool {
-        matches!(self.phase, Phase::Paused | Phase::Canceled)
+        matches!(self.phase, Phase::Paused | Phase::Canceled | Phase::TimedOut { .. })
     }
 
     pub(super) fn error(&self) -> Option<&str> {
@@ -341,6 +341,7 @@ mod tests {
         let after = Duration::from_secs(30);
         let Step::Ended { rows: None, error: Some((message, None)) } = exec.apply(Event::TimedOut { after }) else { panic!() };
         assert_eq!((message.as_str(), exec.status(&grid).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
+        assert!(exec.is_partial(), "an export says so");
         exec.explain_timeout("Roll back.".into());
         assert_eq!((exec.error(), exec.elapsed(), exec.is_running()), (Some("Roll back."), after, false));
 

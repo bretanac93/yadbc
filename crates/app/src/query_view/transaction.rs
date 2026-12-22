@@ -72,19 +72,29 @@ fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: b
     }
 }
 
-/// What became of a run that timed out, and how to go on. `ended`: it took the
-/// open transaction with it. `script`: it had several statements, which
-/// Postgres (`as_one`) runs as one.
-pub(super) fn after_timeout(tx: &Transaction, ended: bool, script: bool, as_one: bool) -> String {
+/// What became of a run that timed out, and how to go on. `ended`: the open
+/// transaction is over. `script`: it had several statements, which `Postgres`
+/// runs as one, and which may have ended the transaction themselves.
+pub(super) fn after_timeout(tx: &Transaction, ended: bool, script: bool, engine: Engine) -> String {
     let now = match tx.state {
         TxState::Failed => "The transaction failed with it. Roll it back to go on.",
         TxState::Open => "The transaction is still open, with everything that finished before. Commit it, or roll it back.",
-        _ if ended => "The database rolled the open transaction back too.",
-        _ if script && as_one => "Nothing from this run was kept, except what it committed itself.",
+        // SQLite undoes the whole transaction when a write is stopped.
+        _ if ended && !script && engine == Engine::Sqlite => "The database rolled the open transaction back too.",
+        _ if ended => "The open transaction ended during this run, committed or rolled back: check your data.",
+        _ if script && engine == Engine::Postgres => "Nothing from this run was kept, except what it committed itself.",
         _ if script => "Statements that finished before that are kept.",
         _ => "You can run it again.",
     };
     format!("{now}\nThe limit is under Safety in the connection's settings.")
+}
+
+/// The databases that differ in what a stopped run leaves behind.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Engine {
+    Postgres,
+    Sqlite,
+    Other,
 }
 
 /// What to say when a `save` or an `import` failed. `closed`: the connection
@@ -152,9 +162,14 @@ impl QueryView {
         cx.notify();
     }
 
-    pub(super) fn after_timeout(&self, script: bool, as_one: bool) -> String {
+    pub(super) fn after_timeout(&self, script: bool) -> String {
         let tx = self.session.transaction();
-        after_timeout(&tx, tx.ended_since(&self.tx.seen), script, as_one)
+        let engine = match self.session {
+            Session::Pg(_) => Engine::Postgres,
+            Session::Sqlite(_) => Engine::Sqlite,
+            _ => Engine::Other,
+        };
+        after_timeout(&tx, tx.ended_since(&self.tx.seen), script, engine)
     }
 
     /// Looks at the state again after anything that may have changed it.
@@ -366,18 +381,22 @@ impl QueryView {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
-    use super::{after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+    use super::{Engine, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
 
     #[test]
     fn a_timeout_says_how_to_go_on() {
         let tx = |state| Transaction { state, ..Default::default() };
         let auto = tx(TxState::AutoCommit);
-        assert!(after_timeout(&tx(TxState::Failed), false, true, true).contains("Roll it back"));
-        assert!(after_timeout(&tx(TxState::Open), false, false, false).contains("still open"));
-        assert!(after_timeout(&auto, true, true, false).contains("rolled the open transaction back"));
-        assert!(after_timeout(&auto, false, true, true).starts_with("Nothing from this run was kept"));
-        assert!(after_timeout(&auto, false, true, false).contains("are kept"));
-        assert!(after_timeout(&auto, false, false, true).starts_with("You can run it again."));
+        assert!(after_timeout(&tx(TxState::Failed), false, true, Engine::Postgres).contains("Roll it back"));
+        assert!(after_timeout(&tx(TxState::Open), false, false, Engine::Other).contains("still open"));
+        assert!(after_timeout(&auto, true, false, Engine::Sqlite).contains("rolled the open transaction back"));
+        // `commit; select slow()`: it wasn't rolled back.
+        for engine in [Engine::Postgres, Engine::Sqlite, Engine::Other] {
+            assert!(after_timeout(&auto, true, true, engine).contains("committed or rolled back: check your data"));
+        }
+        assert!(after_timeout(&auto, false, true, Engine::Postgres).starts_with("Nothing from this run was kept"));
+        assert!(after_timeout(&auto, false, true, Engine::Other).contains("are kept"));
+        assert!(after_timeout(&auto, false, false, Engine::Postgres).starts_with("You can run it again."));
     }
 
     #[test]

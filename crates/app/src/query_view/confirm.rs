@@ -84,7 +84,14 @@ fn question(act: &Act, connection: &str, database: Option<&str>) -> String {
     match act {
         Act::Run(_) => format!("Run on {place}?"),
         Act::Save { table, rows } => format!("Save {} to {table} on {place}?", counted(*rows)),
-        Act::Import(i) => format!("Import {} into {} on {place}?", counted(i.rows), i.table),
+        Act::Import(i) => {
+            let file = i.path.file_name().unwrap_or_default().to_string_lossy();
+            let statements = match i.statements.len() {
+                1 => "1 statement".to_string(),
+                n => format!("{} statements", fmt_count(n)),
+            };
+            format!("Import {} from {file} into {} on {place}, in {statements}?", counted(i.rows), i.table)
+        }
         Act::Explain => format!("Explain on {place}?"),
     }
 }
@@ -233,7 +240,7 @@ mod tests {
         let run = Act::Run(Run::Editor { current: true });
         assert_eq!(question(&run, "prod", Some("shop")), "Run on prod · shop?");
         assert_eq!(question(&run, "prod", None), "Run on prod?");
-        assert_eq!(question(&Act::Import(import(&[])), "prod", Some("shop")), "Import 1,200 rows into users on prod · shop?");
+        assert_eq!(question(&Act::Import(import(&["a", "b", "c"])), "prod", Some("shop")), "Import 1,200 rows from x.csv into users on prod · shop, in 3 statements?");
         assert_eq!(question(&Act::Save { table: "users".into(), rows: 1 }, "prod", Some("shop")), "Save 1 row to users on prod · shop?");
         assert_eq!(warning(&[]), None);
         assert!(warning(&["delete from t".into(), "update u".into()]).unwrap().starts_with("`delete from t`, `update u` has"));
