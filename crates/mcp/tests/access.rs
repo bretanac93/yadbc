@@ -104,6 +104,9 @@ fn every_call_follows_the_files() {
 
     // Pinned to local with its session open, then downgraded step by step.
     c.call("run_query", insert.clone()).unwrap();
+    // It leaves a transaction open, which must neither commit nor keep the file locked.
+    c.call("run_query", json!({"sql": "begin"})).unwrap();
+    c.call("run_query", insert.clone()).unwrap();
     c.save("", "read_only = true\nagents = \"read-write\"");
     assert!(c.call("run_query", json!({"connection": "local", "sql": insert["sql"]})).is_err(), "the read-only flag wins");
     c.save("", "agents = \"read-only\"");

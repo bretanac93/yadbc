@@ -231,7 +231,7 @@ impl Workspace {
         });
         // Tab titles follow what the tab shows.
         self._subscriptions.push(cx.observe(&tab, |_, _, cx| cx.notify()));
-        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, _, ev: &TabEvent, window, cx| match ev {
+        self._subscriptions.push(cx.subscribe_in(&tab, window, |this, tab, ev: &TabEvent, window, cx| match ev {
             TabEvent::Recorded => {
                 if let Some(history) = &this.history {
                     history.update(cx, |h, cx| h.reload(cx));
@@ -239,6 +239,11 @@ impl Workspace {
             }
             TabEvent::Saved => this.reload_scripts(cx),
             TabEvent::OpenSql(sql) => this.open(vec![Opening::Query { sql: sql.clone(), run: false }], window, cx),
+            TabEvent::Abandon => {
+                if let Some(ix) = this.tabs.iter().position(|t| t == tab) {
+                    this.drop_tab(ix, window, cx);
+                }
+            }
         }));
         self.tabs.push(tab);
         self.error = None;
@@ -362,6 +367,9 @@ impl Workspace {
             }
             ScriptEvent::Delete(path) => {
                 if let Some(i) = self.tab_with_script(path, cx) {
+                    if self.tabs[i].update(cx, |t, cx| t.must_stay(cx)) {
+                        return self.activate(i, window, cx);
+                    }
                     self.tabs[i].update(cx, |t, _| t.detach_script());
                     self.close(i, window, cx);
                 }
@@ -413,6 +421,10 @@ impl Workspace {
             self.activate(ix, window, cx);
             return;
         }
+        if self.show_unfinished(window, cx) {
+            self.switch_error = Some("Finish this tab's transaction or save first.".into());
+            return;
+        }
         let session = self.session.clone();
         self.switch_error = None;
         self._switching = Some(cx.spawn(async move |this, cx| {
@@ -434,11 +446,25 @@ impl Workspace {
 
     /// Flush pending script saves before another workspace restores the same files.
     pub fn can_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if let Some(ix) = self.tabs.iter().position(|tab| tab.update(cx, |t, cx| t.unsaved(cx) || !t.flush_script(cx))) {
+        if let Some(ix) = self.tabs.iter().position(|tab| tab.update(cx, |t, cx| t.must_stay(cx) || t.unsaved(cx) || !t.flush_script(cx))) {
             self.activate(ix, window, cx);
             return false;
         }
         true
+    }
+
+    pub fn has_transaction(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|t| t.read(cx).has_transaction())
+    }
+
+    /// Shows the first tab with an open transaction or a save under way, which
+    /// says so; false if none has.
+    pub fn show_unfinished(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let held = self.tabs.iter().position(|t| t.update(cx, |t, cx| t.must_stay(cx)));
+        if let Some(ix) = held {
+            self.activate(ix, window, cx);
+        }
+        held.is_some()
     }
 
     /// Asks the shell to close this connection once its edits are safe.
@@ -450,10 +476,14 @@ impl Workspace {
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        // A tab with unsaved edits stays open and says why.
-        if tab.update(cx, |t, cx| t.unsaved(cx)) {
+        // A tab with unsaved edits or an open transaction stays open and says why.
+        if tab.update(cx, |t, cx| t.must_stay(cx) || t.unsaved(cx)) {
             return self.activate(ix, window, cx);
         }
+        self.drop_tab(ix, window, cx);
+    }
+
+    fn drop_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         // Dropping the tab closes its connection. An empty script goes with it.
         let tab = self.tabs.remove(ix);
         tab.update(cx, |t, cx| {

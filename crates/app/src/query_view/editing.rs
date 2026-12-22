@@ -24,8 +24,12 @@ impl QueryView {
         !self.table.read(cx).delegate().changes.is_empty()
     }
 
-    /// True, with a note in the status bar, when staged edits would be lost.
+    /// True, with a note in the status bar, when staged edits would be lost, or
+    /// a save or an import is still under way.
     pub fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.must_wait(cx) {
+            return true;
+        }
         let unsaved = self.has_changes(cx);
         if unsaved {
             self.notice = Some(Err("Save or discard your changes first.".into()));
@@ -153,6 +157,9 @@ impl QueryView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.must_wait(cx) {
+            return;
+        }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
         if !self.table.update(cx, |t, _| t.delegate_mut().changes.begin_save()) {
             return;
@@ -160,9 +167,10 @@ impl QueryView {
         let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
+        self.tx.work = Some("save");
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.save(&schema, &table, &changes).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| match (this.tx.work.take(), result).1 {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
                     // The user may have gone on to the SQL editor meanwhile.
@@ -170,11 +178,12 @@ impl QueryView {
                         this.close_review(window, cx);
                     }
                     this.run(Run::Browse, window, cx);
-                    this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
+                    this.notice = Some(Ok(format!("Saved {} {}{}", count, if count == 1 { "row" } else { "rows" }, this.saved_where())));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
+                    this.follow_transaction(false, cx);
                     this.notice = Some(Err(format!("Nothing saved: {e}")));
                     cx.notify();
                 }

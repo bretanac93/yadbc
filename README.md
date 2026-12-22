@@ -116,6 +116,8 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 **Parameters.** Write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already quoted, or an expression in parentheses (`(now() - interval '1 day')`). `::casts`, strings and comments are left alone. History records the SQL with the values filled in.
 
+**Transactions.** Each tab has its own. It starts in auto-commit; Begin, beside the editor's buttons and in the command palette, keeps changes uncommitted until Commit or Roll back, and so does `begin` typed by hand. The tab shows the database's own state (open, failed or lost) and the time since it began. Closing the tab, disconnecting, switching database or closing the window asks first while one is open. If the connection drops, the tab says what became of the transaction and offers Reconnect.
+
 **Vim keys.** The Vim button above the editor turns them on (and is remembered). Normal, insert, visual and visual line modes; counts; `h j k l w b e 0 ^ $ gg G f t`; `d c y` with motions and the `iw aw i" i' i(` text objects; `dd cc yy x D C s S p P J r o O u Ctrl+R`; `.` to repeat; `/ ? n N` search (case-insensitive unless the pattern has a capital). Ctrl shortcuts work in every mode, and Ctrl+Enter in visual mode runs the selection. Not there: named registers, marks, macros, `:` commands.
 
 ## Browsing and editing tables
@@ -126,7 +128,7 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 **Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
 
-**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard; closing the tab or leaving the connection waits until then.
+**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
@@ -209,13 +211,14 @@ In a query's results the database says which table column each one shows, so an 
 - A view's column is masked if it shows or is computed from a masked one, or has a rule of its own. On SQLite, a rule on a view's column masks the table's column under it too.
 - The tables are read when you connect, and again after SQL that changes them. Until that's possible, such as inside a PostgreSQL transaction that changed them, every column is masked. So is every column if they can't be read at all, or after `set role` or `set session authorization` on PostgreSQL: reconnect to lift it.
 - System columns where PostgreSQL and MySQL copy values are masked for every table: the planner's samples (`pg_stats`, `information_schema.column_statistics`) and the SQL that ran (`pg_stat_activity`, `processlist`, `performance_schema`).
+- While a SQLite session has another file attached, computed columns are masked, and so are the attached file's own.
 - Once a MySQL session may have a temporary table (`create temporary table`, `call`, `execute`), its computed columns stay masked, and so do the temporary table's own, until you reconnect.
 
 Masking keeps values off the screen and out of shared output. It isn't access control:
 
 - Anyone who writes SQL can still filter, sort or join by a masked column, and so learn about its values.
 - A rule covers a whole column, not a key inside it: an address kept in another column's JSON shows unless that column is masked too.
-- A function that returns a masked column under another name gives it away. So does a table it was copied to under another name, or a partition queried by its own name.
+- A function that returns a masked column under another name gives it away. So does a table, temporary or not, it was copied to under another name, or a partition queried by its own name.
 - A column renamed by another client, or by a function you call, keeps its old rule until you reconnect.
 - Database error messages, and SQL you type (kept in the editor and history), are shown as they are.
 - To keep data from someone, or from an agent, connect as a role that can't read it.

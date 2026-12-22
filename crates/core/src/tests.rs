@@ -3,7 +3,6 @@
 use super::*;
 use crate::mask;
 use crate::query::RT;
-use crate::drivers::sqlite::sqlite_query;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -196,7 +195,7 @@ fn sqlite_read_only_query_cannot_write() {
     let path = std::env::temp_dir().join(format!("yadbc-ro-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
-    let ro = |sql: &str| collect(&sqlite_query(path.to_string_lossy().into(), sql.into(), true, Default::default()));
+    let ro = |sql: &str| collect(&Sqlite::new(path.to_string_lossy()).query_read_only(sql.into()));
     assert!(ro("insert into t values (1)").is_err());
     assert!(ro("pragma query_only = off; insert into t values (1)").is_err());
     assert_eq!(ro("select count(*) from t").unwrap().get(0, 0), Some("0"));
@@ -327,7 +326,7 @@ fn with_masks(session: &Session, rules: &str) -> Session {
         match session.clone() {
             Session::Pg(pg) => Session::Pg(pg.reconnect().await.unwrap().with_masks(&rules).await),
             Session::Mysql(my) => Session::Mysql(my.reconnect().await.unwrap().with_masks(&rules).await),
-            Session::Sqlite(lite) => Session::Sqlite(lite.with_masks(&rules)),
+            Session::Sqlite(lite) => Session::Sqlite(lite.reconnect().with_masks(&rules)),
             other => other,
         }
     })
@@ -452,6 +451,90 @@ fn sqlite_file(name: &str) -> (std::path::PathBuf, Session) {
     rusqlite::Connection::open(&path).unwrap();
     let session = Session::Sqlite(Sqlite::new(path.to_string_lossy()));
     (path, session)
+}
+
+#[test]
+fn sqlite_masks_what_outlives_a_script() {
+    let (path, plain) = sqlite_file("masks-session");
+    RT.block_on(plain.apply(vec!["create table users (id int, email text); insert into users values (1, 'ana@example.com')".into()])).unwrap();
+    let session = with_masks(&plain, "email");
+    let run = |sql: &str| assert_eq!(all_results(&session.query(sql.into())).1, None, "{sql}");
+    // Temporary tables and views from an earlier run.
+    run("create temp table t as select * from users; create temp view v as select upper(email) as e, id from users");
+    assert_eq!(masked_in(&session, "select email as x, id from t"), [[true, false]]);
+    assert_eq!(masked_in(&session, "select lower(email) as x from t"), [[true]]);
+    assert_eq!(masked_in(&session, "select e as x, id from v"), [[true, false]]);
+    // A rename seen by the next run, inside the transaction and once it's undone.
+    run("alter table users rename to people");
+    run("begin; alter table people rename column id to other; alter table people rename column email to id; alter table people rename column other to email");
+    assert_eq!(masked_in(&session, "select id, email from people"), [[false, true]]);
+    run("rollback");
+    assert_eq!(masked_in(&session, "select id, email from people"), [[false, true]]);
+    // Reading the tables doesn't change what the session reports.
+    run("insert into people values (2, 'b'), (3, 'c')");
+    let (results, _) = all_results(&session.query("select changes() * 1 as n, last_insert_rowid() * 1 as last".into()));
+    assert_eq!((results[0].get(0, 0), results[0].get(0, 1)), (Some("2"), Some("3")));
+    // A file still attached: its views may show anything.
+    let other = path.with_extension("other.db");
+    std::fs::write(&other, "").unwrap();
+    run(&format!("attach '{}' as other", other.display()));
+    run("create table other.w (email text); create view other.shown as select email as e from w");
+    assert_eq!(masked_in(&session, "select upper(e) as x from other.shown"), [[true]]);
+    assert_eq!(masked_in(&session, "select e as x from other.shown"), [[true]]);
+    assert_eq!(masked_in(&session, "select id, email from people"), [[false, true]]);
+    run("detach other");
+    assert_eq!(masked_in(&session, "select 1 + 1 as n"), [[false]]);
+    // Another tab's session masks too, and has none of this one's.
+    let tab = RT.block_on(session.fork()).unwrap();
+    assert!(all_results(&tab.query("select * from t".into())).1.is_some());
+    assert_eq!(masked_in(&tab, "select id, email from people"), [[false, true]]);
+    assert!(all_results(&session.query_read_only("select email from people".into())).0[0].is_masked(0));
+    drop((session, tab, plain));
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(&other).unwrap();
+}
+
+/// Masking looks things up before each statement: that must leave the session's
+/// transaction, and what's known of it, as they would be without rules.
+fn masks_inside_transactions(plain: &Session) {
+    use crate::transaction::{TxCommand, TxState};
+    let setup = ["drop table if exists yadbc_masked_tx", "create table yadbc_masked_tx (id int, email varchar(40))", "insert into yadbc_masked_tx values (1, 'ana@example.com')"];
+    RT.block_on(plain.apply(setup.map(String::from).to_vec())).unwrap();
+    let session = with_masks(plain, "email");
+    let failed = if matches!(plain, Session::Pg(_)) { TxState::Failed } else { TxState::Open };
+    for _ in 0..5 {
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        assert_eq!(masked_in(&session, "select id, email as x from yadbc_masked_tx"), [[false, true]]);
+        RT.block_on(session.apply(vec!["update yadbc_masked_tx set email = 'new'".into()])).unwrap();
+        assert_eq!(masked_in(&session, "select id, email as x from yadbc_masked_tx"), [[false, true]]);
+        assert_eq!(session.transaction().state, TxState::Open);
+        assert!(all_results(&session.query("select nope from yadbc_masked_tx".into())).1.is_some());
+        assert_eq!(session.transaction().state, failed);
+        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        assert_eq!(session.transaction().state, TxState::AutoCommit);
+        assert_eq!(collect(&plain.query("select email from yadbc_masked_tx".into())).unwrap().get(0, 0), Some("ana@example.com"));
+    }
+    RT.block_on(plain.apply(vec!["drop table yadbc_masked_tx".into()])).unwrap();
+}
+
+#[test]
+fn sqlite_masks_inside_transactions() {
+    let (path, plain) = sqlite_file("masks-tx");
+    masks_inside_transactions(&plain);
+    drop(plain);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn mysql_masks_inside_transactions() {
+    let Some(my) = mysql() else { return };
+    masks_inside_transactions(&Session::Mysql(my));
+}
+
+#[test]
+fn pg_masks_inside_transactions() {
+    let Some(pg) = pg() else { return };
+    masks_inside_transactions(&Session::Pg(pg));
 }
 
 #[test]

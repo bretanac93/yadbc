@@ -4,6 +4,7 @@
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
 use crate::drivers::sqlite::Sqlite;
+use crate::transaction::{self, Transaction, TxCommand, TxState};
 use crate::{Pg, Query};
 
 /// An open connection that queries can run on.
@@ -23,7 +24,8 @@ impl Session {
         Ok(match self {
             Session::Pg(pg) => Session::Pg(pg.reconnect().await?),
             Session::Mysql(my) => Session::Mysql(my.reconnect().await?),
-            other => other.clone(),
+            Session::Sqlite(lite) => Session::Sqlite(lite.reconnect()),
+            Session::Synthetic { .. } => self.clone(),
         })
     }
 
@@ -100,6 +102,17 @@ impl Session {
         if masks { crate::mask::refuse_placeholder(sql) } else { Ok(()) }
     }
 
+    /// Something to cancel one operation with, such as
+    /// [`explain_with`](crate::explain::explain_with).
+    pub fn stopper(&self) -> crate::Stopper {
+        crate::Stopper::new(match self {
+            Session::Pg(pg) => pg.interrupt(),
+            Session::Mysql(my) => my.interrupt(),
+            // Its plans don't run anything.
+            Session::Sqlite(_) | Session::Synthetic { .. } => crate::query::Interrupt::None,
+        })
+    }
+
     /// How this database spells the SQL yadbc writes.
     pub fn dialect(&self) -> crate::Dialect {
         match self {
@@ -128,20 +141,74 @@ impl Session {
         }
     }
 
-    /// Runs `statements` in one transaction: all of them, or none if one fails.
+    /// Where this session's transaction stands. It's current once a query has
+    /// ended, whether it finished, failed or was canceled; while one runs, it
+    /// may lag behind the statements already done, see [`Transaction::unsettled`].
+    pub fn transaction(&self) -> Transaction {
+        let tx = match self {
+            Session::Pg(pg) => pg.tx.get(),
+            Session::Mysql(my) => my.tx.get(),
+            Session::Sqlite(lite) => lite.tx.get(),
+            Session::Synthetic { .. } => Transaction::default(),
+        };
+        if tx.is_open() && self.is_closed() { Transaction { state: TxState::Lost, ..Default::default() } } else { tx }
+    }
+
+    /// Whether it can hold a transaction open.
+    pub fn has_transactions(&self) -> bool {
+        !matches!(self, Session::Synthetic { .. })
+    }
+
+    /// Begins, commits or rolls back this session's transaction.
+    ///
+    /// # Errors
+    /// When the database refuses, or there's nothing it could apply to: beginning
+    /// one in MySQL would commit the one already open, and Postgres answers a
+    /// commit of a failed one by rolling back, as if it had worked.
+    pub async fn transact(&self, command: TxCommand) -> Result<(), String> {
+        let sql = match (command, self.transaction().state) {
+            (_, TxState::Lost) => return Err("The connection was lost, and the transaction with it.".into()),
+            (TxCommand::Begin, TxState::Open | TxState::Failed) => return Err("A transaction is already open.".into()),
+            (TxCommand::Commit, TxState::Failed) => return Err(FAILED.into()),
+            (TxCommand::Begin, _) if matches!(self, Session::Mysql(_)) => "start transaction",
+            (TxCommand::Begin, _) => "begin",
+            (TxCommand::Commit, _) => "commit",
+            (TxCommand::Rollback, _) => "rollback",
+        };
+        crate::schema::collect(self.query(sql.into())).await.map(|_| ())
+    }
+
+    /// Runs `statements`, all of them, or none if one fails. With a transaction
+    /// open they become part of it, neither committed nor able to undo the rest
+    /// of it; otherwise they commit.
     pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
+        self.apply_within(statements, self.transaction()).await
+    }
+
+    /// Like [`Session::apply`], for work prepared since `before` was looked up:
+    /// if a transaction was open then, fails unless it still is.
+    pub(crate) async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
         if self.is_read_only() {
             return Err("This connection is read-only.".into());
         }
-        let sql = statements.join(";\n");
-        match self {
-            Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Mysql(my) => my.execute_atomically(sql).await,
-            Session::Sqlite(lite) => lite.execute_atomically(sql).await,
-            Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
+        if before.state == TxState::Failed {
+            return Err(FAILED.into());
         }
+        let sql = statements.join(";\n");
+        let result = match self {
+            Session::Pg(pg) => pg.execute_atomically(sql, before).await,
+            Session::Mysql(my) => my.execute_atomically(sql, before).await,
+            Session::Sqlite(lite) => lite.execute_atomically(sql, before).await,
+            Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
+        };
+        // A deadlock, for one, undoes more than the statement that met it.
+        result.map_err(|e| if e != transaction::GONE && self.transaction().ended_since(&before) { format!("{e}\n{ENDED}") } else { e })
     }
 }
+
+const FAILED: &str = "The transaction failed: roll it back first.";
+/// Added to an error that took the open transaction with it.
+pub const ENDED: &str = "The database rolled back the open transaction too.";
 
 #[cfg(test)]
 mod tests {
@@ -313,6 +380,15 @@ mod tests {
         assert!(connect(Trust::System).is_err());
         connect(Trust::CaFile(ca)).expect("pinned self-signed cert");
         connect(Trust::Insecure).expect("insecure accepts anything");
+        // The transaction's state and cancel work through TLS too.
+        let session = Session::Pg(RT.block_on(Pg::connect(config.clone(), &Trust::Insecure)).unwrap());
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        assert_eq!(session.transaction().state, TxState::Open);
+        let slow = session.query("select pg_sleep(30)".into());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        slow.cancel();
+        assert_eq!(RT.block_on(crate::schema::collect(slow)).err().as_deref(), Some("canceled"));
+        assert_eq!(session.transaction().state, TxState::Failed);
         assert!(connect(Trust::CaFile("/nonexistent.pem".into())).unwrap_err().contains("CA file"));
     }
 }
