@@ -136,6 +136,8 @@ pub struct QueryView {
     confirm: Option<Pending>,
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Load<yadbc_core::explain::Plan>,
+    /// Cancels the Explain that `plan` is loading.
+    explaining: Option<Arc<yadbc_core::Stopper>>,
     /// Checks statements as they're typed, on a connection of its own: a failed
     /// check would abort a transaction the user has open on theirs.
     checker: Option<Session>,
@@ -295,6 +297,7 @@ impl QueryView {
             safety,
             confirm: None,
             plan: Load::Idle,
+            explaining: None,
             checker: None,
             _check: None,
             browsing: None,
@@ -506,8 +509,9 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 
+    /// A query or an Explain is under way: Cancel stops it, and nothing else starts.
     fn running(&self) -> bool {
-        self.exec.is_running()
+        self.exec.is_running() || matches!(self.plan, Load::Loading(_))
     }
 
     /// The SQL to run from the editor, trimmed, and where it starts: the selection,
@@ -552,8 +556,10 @@ impl QueryView {
             return self.ask(Act::Explain, sql, vec![], window, cx);
         }
         let session = self.session.clone();
+        let stopper = Arc::new(session.stopper());
+        self.explaining = Some(stopper.clone());
         self.plan = Load::Loading(cx.spawn(async move |this, cx| {
-            let plan = yadbc_core::explain::explain(&session, &sql).await;
+            let plan = yadbc_core::explain::explain_with(&session, &sql, &stopper).await;
             let _ = this.update(cx, |this, cx| {
                 this.plan = Load::Ready(plan);
                 cx.notify();
@@ -978,6 +984,11 @@ impl QueryView {
         // What waited for a paused query to stop goes with it.
         self.run_after = None;
         self.exec.cancel();
+        if let Load::Loading(_) = self.plan
+            && let Some(stopper) = &self.explaining
+        {
+            stopper.cancel();
+        }
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {

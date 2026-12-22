@@ -113,6 +113,17 @@ impl Session {
         }
     }
 
+    /// Something to cancel one operation with, such as
+    /// [`explain_with`](crate::explain::explain_with).
+    pub fn stopper(&self) -> crate::Stopper {
+        crate::Stopper::new(match self {
+            Session::Pg(pg) => pg.interrupt(),
+            Session::Mysql(my) => my.interrupt(),
+            // Its plans don't run anything.
+            Session::Sqlite(_) | Session::Synthetic { .. } => std::sync::Arc::new(crate::query::Interrupt::None),
+        })
+    }
+
     /// How this database spells the SQL yadbc writes.
     pub fn dialect(&self) -> crate::Dialect {
         match self {

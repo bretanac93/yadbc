@@ -4,7 +4,8 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use tokio::sync::Mutex;
 
 use crate::{Event, timeout};
 use crate::check::CheckError;
-use crate::query::{Interrupt, Query, RT, Sink, Turn};
-use crate::transaction::{Step, Tracker, Transaction, TxState};
+use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
+use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
 /// databases it attaches.
@@ -32,7 +33,8 @@ struct Open {
 /// Device and inode.
 type FileId = (u64, u64);
 
-/// Which file is at `path`; None if there's none, or it's a `file:` URI.
+/// Which file is at `path`; None if there's none. A `file:` URI has none
+/// either, so a file replaced behind one isn't noticed.
 #[cfg(unix)]
 fn file_id(path: &str) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt as _;
@@ -59,6 +61,11 @@ pub struct Sqlite {
     /// See [`crate::Session::with_timeout`].
     pub(crate) limit: Option<Duration>,
     pub(crate) tx: Tracker,
+    /// Interrupts `conn`, once that's open.
+    interrupt: Arc<std::sync::Mutex<Option<rusqlite::InterruptHandle>>>,
+    /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
+    gone: Arc<AtomicBool>,
+    owner: Option<Arc<Owner>>,
 }
 
 impl Sqlite {
@@ -68,7 +75,14 @@ impl Sqlite {
     }
 
     fn with_access(path: String, read_only: bool) -> Self {
-        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default() }
+        let (gone, interrupt) = (Arc::<AtomicBool>::default(), Arc::<std::sync::Mutex<Option<rusqlite::InterruptHandle>>>::default());
+        let handle = interrupt.clone();
+        let owner = Owner::new(gone.clone(), move || {
+            if let Some(handle) = &*handle.lock().unwrap_or_else(PoisonError::into_inner) {
+                handle.interrupt();
+            }
+        });
+        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default(), interrupt, gone, owner: Some(owner) }
     }
 
     /// Fails unless the file at `path` exists and is a SQLite database.
@@ -84,12 +98,12 @@ impl Sqlite {
 
     pub(crate) fn query(&self, sql: String) -> Query {
         let (mut sink, events, turn) = Sink::new();
-        let (this, this_turn) = (self.clone(), turn.clone());
+        let (this, this_turn) = (Self { owner: None, ..self.clone() }, turn.clone());
         let handle = Arc::new(OnceLock::new());
         let interrupt = Arc::new(Interrupt::Sqlite(handle.clone()));
         let stop = interrupt.clone();
         thread::spawn(move || {
-            let result = match RT.block_on(this_turn.wait(&this.conn)) {
+            let result = match RT.block_on(sink.wait(&this.conn, &this.gone)) {
                 Some(mut slot) => {
                     let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
                         let _ = handle.set(conn.get_interrupt_handle());
@@ -116,7 +130,7 @@ impl Sqlite {
             sink.interrupted = result.as_ref().is_err_and(interrupted);
             sink.finish(result.map_err(|e| e.to_string()), at);
         });
-        Query { events, turn, interrupt }
+        Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
 
     /// On a read-only connection of its own.
@@ -135,6 +149,7 @@ impl Sqlite {
             Some(open) => open,
             empty => {
                 let conn = sqlite_open(&self.path, self.read_only)?;
+                *self.interrupt.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn.get_interrupt_handle());
                 return Ok((&empty.insert(Open { conn, file: file_id(&self.path) }).conn, false));
             }
         };
@@ -148,10 +163,10 @@ impl Sqlite {
     /// Runs `sql`, several statements, all or none. Inside an open transaction
     /// they stay uncommitted with the rest of it.
     pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
-        let this = self.clone();
+        let this = Self { owner: None, ..self.clone() };
         RT.spawn_blocking(move || {
             let turn = Arc::<Turn>::default();
-            let mut slot = RT.block_on(turn.wait(&this.conn)).ok_or("canceled")?;
+            let mut slot = RT.block_on(turn.wait(&this.conn)).ok_or(CANCELED)?;
             before.check_same(&this.tx.get())?;
             let (conn, replaced) = this.connection(&mut slot).map_err(|e| e.to_string())?;
             if replaced {
@@ -160,6 +175,7 @@ impl Sqlite {
             let (joins, step) = (!conn.is_autocommit(), Step::new());
             let (begin, end) = if joins { (step.begin(), step.release()) } else { ("begin".into(), "commit".into()) };
             let handle = Arc::new(OnceLock::from(conn.get_interrupt_handle()));
+            turn.start();
             let watch = timeout::watch(&turn, &Arc::new(Interrupt::Sqlite(handle)), this.limit);
             let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql));
             drop(watch);
@@ -172,7 +188,7 @@ impl Sqlite {
                 let _ = conn.execute_batch(&undo);
             }
             this.track(conn);
-            result.map_err(|e| turn.clock.late(interrupted(&e)).map_or_else(|| e.to_string(), |late| late.to_string()))
+            result.map_err(|e| turn.failure(e.to_string(), interrupted(&e)))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -192,15 +208,14 @@ fn state(conn: &rusqlite::Connection) -> TxState {
     if conn.is_autocommit() { TxState::AutoCommit } else { TxState::Open }
 }
 
-/// Whether the statement `sql` ends a transaction by keeping it. SQLite counts
-/// these as reading only.
-fn commits(sql: &str) -> bool {
-    let mut rest = sql.trim_start();
+/// Whether `sql`, one statement, is a rollback. Anything not surely one isn't:
+/// it decides what may still run on a file that was replaced.
+fn is_rollback(sql: &str) -> bool {
+    let mut rest = sql.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';');
     while let Some(after) = rest.strip_prefix("--").map(|c| c.split_once('\n')).or(rest.strip_prefix("/*").map(|c| c.split_once("*/"))) {
-        rest = after.map_or("", |(_, after)| after.trim_start());
+        rest = after.map_or("", |(_, after)| after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';'));
     }
-    let word = rest.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
-    ["commit", "end", "release"].iter().any(|w| w.eq_ignore_ascii_case(word))
+    rest.split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|word| word.eq_ignore_ascii_case("rollback"))
 }
 
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
@@ -209,17 +224,17 @@ pub fn sqlite(path: String, sql: String) -> Query {
 }
 
 /// Each statement in turn; like Postgres, each one with columns starts a new result.
-/// `replaced`: the file is no longer the one at its path, so nothing may be written.
+/// `replaced`: the file is no longer the one at its path, so only a rollback may run.
 fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker, replaced: bool) -> rusqlite::Result<u64> {
     use rusqlite::fallible_iterator::FallibleIterator as _;
     use rusqlite::types::ValueRef::*;
     let mut batch = rusqlite::Batch::new(conn, sql);
     let (mut last, mut any_columns) = (0u64, false);
     while let Some(mut stmt) = batch.next()? {
-        if sink.stopped() {
+        if sink.unwanted() {
             return Ok(last);
         }
-        if replaced && (!stmt.readonly() || stmt.expanded_sql().is_some_and(|sql| commits(&sql))) {
+        if replaced && !stmt.expanded_sql().is_some_and(|sql| is_rollback(&sql)) {
             return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY), Some(REPLACED.into())));
         }
         let n = stmt.column_count();

@@ -96,6 +96,8 @@ impl Tracker {
     }
 }
 
+/// What an operation that was canceled returns.
+pub(crate) const CANCELED: &str = "Canceled.";
 /// The transaction that work was meant for is over.
 pub(crate) const GONE: &str = "The transaction this belonged to has ended, so nothing was changed.";
 
@@ -317,6 +319,44 @@ mod tests {
         run(a, "rollback to savepoint yadbc_step").unwrap();
         assert_eq!((state(a), ids(a).len()), (TxState::Open, 3));
         transact(TxCommand::Rollback).unwrap();
+
+        // Closing a tab rolls back: a commit still waiting its turn is never sent.
+        let closing = RT.block_on(a.fork()).unwrap();
+        run(&closing, &format!("begin; insert into {t} (id) values (3)")).unwrap();
+        let running = closing.query(slow.into());
+        std::thread::sleep(Duration::from_millis(100));
+        let commit = closing.query("commit".into());
+        drop((closing, running, commit));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(ids(a).len(), 2);
+
+        // So does one with rows still coming, or it would keep its locks.
+        let closing = RT.block_on(a.fork()).unwrap();
+        run(&closing, &format!("begin; insert into {t} (id) values (3)")).unwrap();
+        let query = closing.query(forever.into());
+        while !matches!(query.events.recv_blocking().unwrap(), Event::Rows(_)) {}
+        drop((closing, query));
+        let inserted = RT.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), a.save(schema, "t", &[insert("3")])).await.expect("the lock is gone")
+        });
+        inserted.unwrap();
+        run(a, &format!("delete from {t} where id = 3")).unwrap();
+    }
+
+    /// Canceling a plan undoes what it measured and leaves the transaction as it was.
+    fn explain_canceled(a: &Session, sql: &str) {
+        run(a, "begin").unwrap();
+        let stopper = a.stopper();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let plan = scope.spawn(|| RT.block_on(crate::explain::explain_with(a, sql, &stopper)));
+            std::thread::sleep(Duration::from_millis(200));
+            stopper.cancel();
+            assert_eq!(plan.join().unwrap().unwrap_err(), CANCELED);
+        });
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(state(a), TxState::Open);
+        RT.block_on(a.transact(TxCommand::Commit)).unwrap();
     }
 
     #[test]
@@ -379,13 +419,12 @@ mod tests {
 
         run(&session, "begin; update t set x = 20").unwrap();
         replace(3);
-        assert_eq!(x(), "20", "reading goes on");
-        for sql in ["update t set x = 21", "commit", "/* keep */ -- it\n end"] {
+        for sql in ["select x from t", "update t set x = 21", "commit", "/* keep */ -- it\n end", "; commit", "\u{feff}commit", "/* rollback */ commit"] {
             assert!(run(&session, sql).err().unwrap().contains("replaced"), "{sql}");
         }
         assert!(RT.block_on(session.apply(vec!["update t set x = 21".into()])).unwrap_err().contains("replaced"));
         assert_eq!(state(&session), TxState::Open);
-        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        run(&session, "; -- undo\n rollback").unwrap();
         assert_eq!(x(), "3");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -406,6 +445,17 @@ mod tests {
         assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
         RT.block_on(session.transact(TxCommand::Commit)).unwrap();
         assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
+
+        explain_canceled(&session, "insert into yadbc_tx.t select 70 from pg_sleep(5)");
+        assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
+
+        // The next transaction of a chain has a clock of its own.
+        run(&session, "begin").unwrap();
+        let first = session.transaction();
+        run(&session, "commit and chain").unwrap();
+        assert_eq!(state(&session), TxState::Open);
+        assert_ne!(session.transaction().since, first.since);
+        run(&session, "rollback").unwrap();
 
         // A commit can't get in between a save's statements while one waits for a lock.
         let other = RT.block_on(session.fork()).unwrap();
@@ -483,6 +533,11 @@ mod tests {
         run(&session, "create procedure yadbc_tx.p() begin start transaction; select sleep(0.6); end").unwrap();
         assert_eq!(during("call yadbc_tx.p()"), (TxState::AutoCommit, true));
         assert_eq!(during("select sleep(0.6)"), (TxState::AutoCommit, false));
+        // Without auto-commit, whatever follows a commit begins the next.
+        run(&session, "set autocommit = 0; insert into yadbc_tx.t values (60)").unwrap();
+        assert!(during("commit; update yadbc_tx.t set id = id where id = 60 and sleep(0.6) = 0").1);
+        run(&session, "delete from yadbc_tx.t where id = 60; commit; set autocommit = 1").unwrap();
+        explain_canceled(&session, "select sleep(5)");
         let ids = |s: &Session| run(s, "select id from yadbc_tx.t").unwrap().rows();
         let other = RT.block_on(session.fork()).unwrap();
 

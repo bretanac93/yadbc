@@ -88,9 +88,11 @@ fn note(tag: u8, body: &[u8], tx: &Tracker) {
         (b'Z', b"T") => tx.set(TxState::Open),
         (b'Z', b"E") => tx.set(TxState::Failed),
         // A statement completed, by its name. A script that begins one and then
-        // pauses at the row cap already has something to lose. The end isn't
+        // pauses at the row cap already has something to lose. A rollback isn't
         // noted: `rollback to savepoint` has the same name as `rollback`.
         (b'C', b"BEGIN" | b"START") => tx.begin(),
+        // `commit and chain` opens the next one without a word: a new clock.
+        (b'C', b"COMMI") => tx.set(TxState::AutoCommit),
         _ => {}
     }
 }
@@ -252,6 +254,7 @@ mod tests {
             (run(&[(b'C', b"BEGIN\0"), (b'E', b"SERROR\0\0"), (b'Z', b"E")]), TxState::Failed),
             // Not finished: the begin alone counts.
             ([run(&[(b'C', b"START TRANSACTION\0")]), row].concat(), TxState::Open),
+            (run(&[(b'C', b"BEGIN\0"), (b'C', b"COMMIT\0"), (b'Z', b"T")]), TxState::Open),
             // Undoing part of it leaves it open.
             (run(&[(b'C', b"BEGIN\0"), (b'C', b"ROLLBACK\0")]), TxState::Open),
         ];

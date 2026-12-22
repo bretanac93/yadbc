@@ -2,11 +2,11 @@
 
 use serde_json::Value;
 
-use crate::Pg;
+use crate::{Pg, Stopper};
 use crate::explain::{Node, Plan};
 
-pub(crate) async fn explain(pg: &Pg, sql: &str) -> Result<Plan, String> {
-    let json = pg.rolled_back(format!("explain (analyze, format json) {sql}")).await?;
+pub(crate) async fn explain(pg: &Pg, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
+    let json = pg.rolled_back(format!("explain (analyze, format json) {sql}"), stopper).await?;
     pg_plan(&json.ok_or("Postgres returned no plan.")?)
 }
 

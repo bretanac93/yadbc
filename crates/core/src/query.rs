@@ -11,6 +11,7 @@ use tokio::task::JoinHandle;
 
 use crate::result::{Chunk, Event};
 use crate::timeout::{Clock, Late};
+use crate::transaction::CANCELED;
 use crate::{Receiver, Sender};
 
 const CHUNK_ROWS: usize = 4096;
@@ -31,8 +32,54 @@ pub(crate) static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// A running query: its events, and the means to stop it.
 pub struct Query {
     pub events: Receiver<Event>,
+    pub(crate) stopper: Stopper,
+    /// Keeps the session open while its rows are wanted.
+    pub(crate) _owner: Option<Arc<Owner>>,
+}
+
+/// Stops one operation on a session, and nothing else there.
+pub struct Stopper {
     pub(crate) turn: Arc<Turn>,
     pub(crate) interrupt: Arc<Interrupt>,
+}
+
+impl Stopper {
+    pub(crate) fn new(interrupt: Arc<Interrupt>) -> Self {
+        Self { turn: Arc::default(), interrupt }
+    }
+
+    /// Interrupts it, or gives up its place if it's still waiting for its turn.
+    pub fn cancel(&self) {
+        self.turn.stop();
+        self.turn.interrupt(&self.interrupt);
+        self.turn.clock.cancel();
+    }
+}
+
+/// What a session's clones and its unread queries share. Once the last is gone,
+/// as when its tab closes, nothing more is sent, and what's still running is
+/// interrupted and its connection closed, which rolls back an open transaction.
+/// The threads doing the work must not hold one.
+pub(crate) struct Owner {
+    gone: Arc<AtomicBool>,
+    abandon: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Owner {
+    /// `abandon` ends whatever the connection is running, if anything.
+    pub(crate) fn new(gone: Arc<AtomicBool>, abandon: impl FnOnce() + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self { gone, abandon: Some(Box::new(abandon)) })
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // First, so that work starting now either sees this or gets interrupted.
+        self.gone.store(true, Ordering::SeqCst);
+        if let Some(abandon) = self.abandon.take() {
+            abandon();
+        }
+    }
 }
 
 pub(crate) enum Interrupt {
@@ -59,20 +106,18 @@ impl Interrupt {
         }
     }
 
+    /// SQLite always answers.
     pub(crate) fn can_give_up(&self) -> bool {
         !matches!(self, Interrupt::Sqlite(_))
     }
 
     /// Closes a connection that doesn't answer. MySQL's is closed by the run,
-    /// which has it, but the server could go on with the statement, and keep its
-    /// locks, long after. SQLite always answers.
+    /// which has it.
     ///
     /// Only for one that [can be given up on](Self::can_give_up).
     pub(crate) fn give_up(&self) {
-        match self {
-            Interrupt::Pg(canceler) => canceler.disconnect(),
-            Interrupt::Mysql(opts, id) => crate::drivers::mysql::kill(opts.clone(), *id),
-            Interrupt::Sqlite(_) | Interrupt::None => {}
+        if let Interrupt::Pg(canceler) = self {
+            canceler.disconnect();
         }
     }
 }
@@ -102,26 +147,37 @@ enum Stage {
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Turn {
-    /// Waits for `connection`; None if the query was stopped before its turn.
+    /// Waits for `connection`; None if stopped before that. Then call [`Turn::start`].
     pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>) -> Option<OwnedMutexGuard<T>> {
         use futures_util::future::{Either, select};
-        let held = match select(pin!(self.left.notified()), pin!(connection.clone().lock_owned())).await {
-            Either::Left(_) => return None,
-            Either::Right((held, _)) => held,
-        };
-        let mut stage = self.stage();
-        if self.stopped() {
-            return None;
+        match select(pin!(self.left.notified()), pin!(connection.clone().lock_owned())).await {
+            Either::Left(_) => None,
+            Either::Right((held, _)) => Some(held),
         }
-        *stage = Stage::Running(None);
-        Some(held)
+    }
+
+    /// From here on a cancel interrupts the connection. False if stopped already.
+    pub(crate) fn start(&self) -> bool {
+        let mut stage = self.stage();
+        if !self.stopped() {
+            *stage = Stage::Running(None);
+        }
+        !self.stopped()
     }
 
     /// Call before letting go of the connection: from here on a cancel does nothing.
     pub(crate) async fn end(&self) {
+        self.end_within(INTERRUPT_TIMEOUT).await;
+    }
+
+    async fn end_within(&self, timeout: Duration) {
         let stage = std::mem::replace(&mut *self.stage(), Stage::Over);
-        if let Stage::Running(Some(sent)) = stage {
-            let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, sent).await;
+        if let Stage::Running(Some(mut sent)) = stage
+            && tokio::time::timeout(timeout, &mut sent).await.is_err()
+        {
+            // Left alone it could still arrive, and stop whatever runs next.
+            sent.abort();
+            let _ = sent.await;
         }
     }
 
@@ -145,6 +201,18 @@ impl Turn {
         self.stop.load(Ordering::Relaxed)
     }
 
+    /// What to say of work on this turn that failed with `error`. `interrupted`:
+    /// the database says it was told to stop.
+    pub(crate) fn failure(&self, error: String, interrupted: bool) -> String {
+        match self.clock.late(interrupted) {
+            // Whether or not it was canceled, nobody knows what it did.
+            Some(late @ Late::GivenUp(_)) => late.to_string(),
+            _ if self.stopped() => CANCELED.into(),
+            Some(late) => late.to_string(),
+            None => error,
+        }
+    }
+
     fn stage(&self) -> MutexGuard<'_, Stage> {
         self.stage.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -153,9 +221,7 @@ impl Turn {
 impl Query {
     /// Stops the query: on the server too, not just the stream we read.
     pub fn cancel(&self) {
-        self.turn.stop();
-        self.turn.interrupt(&self.interrupt);
-        self.turn.clock.cancel();
+        self.stopper.cancel();
     }
 
     /// Drops the rows still to come, letting the database finish: it ends as
@@ -163,13 +229,13 @@ impl Query {
     /// Postgres; this keeps it. [`Query::cancel`] still works after it, for a
     /// database that takes too long.
     pub fn skip_rest(&self) {
-        self.turn.stop();
+        self.stopper.turn.stop();
     }
 
     /// Stops the clock of the session's time limit while nobody reads the rows,
     /// and starts it again.
     pub fn hold(&self, held: bool) {
-        self.turn.clock.hold(held);
+        self.stopper.turn.clock.hold(held);
     }
 }
 
@@ -192,6 +258,14 @@ impl Sink {
         let now = Instant::now();
         let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false };
         (sink, rx, turn)
+    }
+
+    /// Waits for the query's turn on `connection`. None if by then it was
+    /// stopped, or nobody is left to read it: it must not be sent.
+    pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>, gone: &AtomicBool) -> Option<OwnedMutexGuard<T>> {
+        let held = self.turn.wait(connection).await?;
+        let wanted = !self.tx.is_closed() && !gone.load(Ordering::SeqCst);
+        (wanted && self.turn.start()).then_some(held)
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
@@ -279,6 +353,28 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
         }
         sink.finish(Ok(rows as u64), None);
     });
-    Query { events, turn, interrupt: Arc::new(Interrupt::None) }
+    Query { events, stopper: Stopper { turn, interrupt: Arc::new(Interrupt::None) }, _owner: None }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_interrupt_is_never_sent() {
+        let turn = Turn::default();
+        let sent = Arc::new(AtomicBool::new(false));
+        let late = sent.clone();
+        RT.block_on(async {
+            assert!(turn.start());
+            // Its own connection takes longer than the turn waits.
+            *turn.stage() = Stage::Running(Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                late.store(true, Ordering::Relaxed);
+            })));
+            turn.end_within(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        assert!(!sent.load(Ordering::Relaxed), "it would stop the next query");
+    }
+}
