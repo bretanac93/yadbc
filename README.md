@@ -215,7 +215,9 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 - **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
 - **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
-Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
+Save applies SQL access to all clients. Client setup and removal take effect immediately.
+
+A connection can have its own access, under **Safety** in its settings: one of the three above, or **Disabled**, which hides it from agents entirely. That way agents can write to a local database, read staging and never reach production, with all three open. A connection's own access replaces the global setting, whether it allows more or less; **Same as Settings** follows it. Either way, agents can't write on a read-only connection. Changes apply from the agent's next call.
 
 By hand, with Claude Code:
 

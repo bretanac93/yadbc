@@ -13,7 +13,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vim: bool,
     /// What AI agents may run through the MCP server.
-    #[serde(default, skip_serializing_if = "Guard::is_default")]
+    #[serde(default, skip_serializing_if = "Guard::is_default", deserialize_with = "Guard::read")]
     pub agents: Guard,
     /// Independent overrides for the three text surfaces.
     #[serde(default, skip_serializing_if = "Fonts::is_default", deserialize_with = "Fonts::read")]
@@ -91,8 +91,8 @@ impl FontChoice {
     }
 }
 
-/// What AI agents may run through the MCP server. A connection marked
-/// read-only refuses writes whatever this says.
+/// What AI agents may run through the MCP server, on the connections that
+/// don't say themselves: see [`crate::access::resolve`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Guard {
@@ -110,6 +110,11 @@ impl Guard {
     fn is_default(&self) -> bool {
         *self == Guard::default()
     }
+
+    // A value this version doesn't know must not grant what the default does.
+    fn read<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(toml::Value::deserialize(d)?.try_into().unwrap_or(Guard::Strict))
+    }
 }
 
 pub fn config_dir() -> PathBuf {
@@ -120,16 +125,21 @@ pub fn default_path() -> PathBuf {
     config_dir().join("settings.toml")
 }
 
-/// A missing or unreadable file gives the defaults.
+/// A missing file gives the defaults. So does an unreadable one, except that
+/// agents run nothing: it may have said so.
 pub fn load(path: &Path) -> Settings {
-    std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
+    let unreadable = || Settings { agents: Guard::Strict, ..Settings::default() };
+    match std::fs::read_to_string(path) {
+        Ok(text) => toml::from_str(&text).unwrap_or_else(|_| unreadable()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+        Err(_) => unreadable(),
+    }
 }
 
+/// Replaces the file whole: the MCP server may read it meanwhile, and half a
+/// file could grant agents what the whole one doesn't.
 pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(path, toml::to_string(settings).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    crate::connections::replace_file(path, &toml::to_string(settings).map_err(|e| e.to_string())?)
 }
 
 #[cfg(test)]
@@ -156,6 +166,42 @@ mod tests {
             assert_eq!(prefs.fonts.rendering, expected);
             assert_eq!(prefs.fonts.editor.size, Some(18));
         }
+    }
+
+    #[test]
+    fn unreadable_agent_permissions_run_nothing() {
+        let dir = std::env::temp_dir().join(format!("yadbc-settings-agents-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        for (text, agents, vim) in [
+            ("vim = true\n", Guard::Reads, true),
+            ("vim = true\nagents = \"disabled\"\n", Guard::Strict, true),
+            ("vim = true\nagents = 1\n", Guard::Strict, true),
+            ("agents = \"strict\"\nvim = ", Guard::Strict, false),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let prefs = load(&path);
+            assert_eq!((prefs.agents, prefs.vim), (agents, vim), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reader_never_meets_half_a_save() {
+        let dir = std::env::temp_dir().join(format!("yadbc-settings-race-{}", std::process::id()));
+        let path = dir.join("settings.toml");
+        let settings = Settings { agents: Guard::Strict, ..Settings::default() };
+        save(&path, &settings).unwrap();
+        std::thread::scope(|s| {
+            let write = || (0..200).for_each(|_| save(&path, &settings).unwrap());
+            let writers = [s.spawn(write), s.spawn(write)];
+            while !writers.iter().all(|w| w.is_finished()) {
+                // The file itself: `load` would also say Strict for a torn one.
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "agents = \"strict\"\n");
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary files left");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
