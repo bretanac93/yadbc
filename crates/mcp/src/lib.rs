@@ -245,7 +245,8 @@ impl Server {
                 }
                 // Our own stop at max_rows: the rows so far are the answer.
                 Event::Canceled | Event::Error { .. } if stopped => break,
-                Event::Canceled => return Err("Canceled.".into()),
+                // Its sessions have no limit.
+                Event::Canceled | Event::TimedOut { .. } => return Err("Canceled.".into()),
                 Event::Error { message, .. } if access < Access::ReadWrite => {
                     return Err(format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)"));
                 }

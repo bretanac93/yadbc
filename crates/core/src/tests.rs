@@ -13,6 +13,7 @@ fn collect(q: &Query) -> Result<ResultSet, String> {
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
             Event::Error { message, .. } => return Err(message),
+            Event::TimedOut { .. } => return Err("timed out".into()),
             Event::Canceled => return Err("canceled".into()),
         }
     }

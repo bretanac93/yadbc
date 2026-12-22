@@ -138,10 +138,32 @@ impl QueryView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_confirmed(None, window, cx);
+    }
+
+    /// Like [`Self::save`]. `confirmed` is the SQL the user agreed to; if the
+    /// edits make any other now, it asks again.
+    pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.must_wait(cx) {
             return;
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
+        if self.table.read(cx).delegate().changes.is_saving() {
+            return;
+        }
+        if self.asks_about_writes() {
+            let sql = match self.session.statements(&schema, &table, &changes) {
+                Ok(statements) => statements.join(";\n"),
+                Err(e) => {
+                    self.notice = Some(Err(format!("Nothing saved: {e}")));
+                    return cx.notify();
+                }
+            };
+            if confirmed != Some(sql.as_str()) {
+                return self.ask(Act::Save { table, rows: changes.len() }, sql, vec![], window, cx);
+            }
+        }
         if !self.table.update(cx, |t, _| t.delegate_mut().changes.begin_save()) {
             return;
         }
@@ -165,7 +187,7 @@ impl QueryView {
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
                     this.follow_transaction(false, cx);
-                    this.notice = Some(Err(format!("Nothing saved: {e}")));
+                    this.notice = Some(Err(transaction::work_failed("save", &e, &this.session.transaction(), this.session.is_closed())));
                     cx.notify();
                 }
             });
@@ -190,7 +212,7 @@ impl QueryView {
         if self.reviewing().is_some() {
             self.close_review(window, cx);
         }
-        self.notice = None;
+        (self.notice, self.confirm) = (None, None);
         cx.notify();
     }
 }

@@ -10,7 +10,7 @@ into the grid as the server sends them.
 - **An editor that knows your database.** Autocomplete from the live schema, errors underlined as you type (checked by the database itself), formatting, `:name` parameters, vim keys.
 - **Explain, visualised.** The plan as a tree with each step's time and its rows against the estimate, measured and rolled back.
 - **Browse and edit tables.** Server-side filter, sort and paging; follow foreign keys both ways, with Back and Forward; edits staged and saved in one transaction; CSV import and export.
-- **Safe with production.** Read-only connections, a colour strip per connection, and a confirmation before an `update` or `delete` without `where`.
+- **Safe with production.** Read-only connections, a colour strip per connection, a confirmation before an `update` or `delete` without `where` or before every write, and query timeouts.
 - **Every way in.** SSH tunnels, TLS with custom CAs and client certificates, passwords in the OS keyring, or a command for cloud IAM tokens.
 - **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything lands in your scratchpad for you to run.
 
@@ -196,6 +196,9 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 - **Color**: draws a strip across the top of the connection's tabs (and a dot in the list), so production stands out.
 - **Read-only**: the database itself refuses writes. Postgres starts every transaction read-only (`default_transaction_read_only`), MySQL sessions are set `transaction read only`, SQLite files open read-only, and tables can't be edited. New tabs inherit it.
 - On every connection, an `update` or `delete` without `where` waits for "Run anyway".
+- **Ask before running: all writes and schema changes** shows the connection, the database and the exact SQL before a run, a grid save or an Explain that writes, and waits for you to confirm it. A CSV import shows the file, how many rows and statements it has, and where its SQL starts. Anything that isn't certain to only read counts as a write, such as calling a function that isn't the database's own. The SQL can't show everything: a view, an operator or your own overload of a built-in function may still write. Read-only connections don't ask.
+- **Timeout in seconds** stops a run, save, import or Explain that has waited that long for the database; there's no limit by default. Reading a paused result doesn't count, and commits are never stopped. yadbc then says what became of the transaction and how to go on. If the database doesn't stop within 30 more seconds, also after you cancel a run on such a connection, its connection is closed and the tab offers to reconnect. Postgres may keep a statement's locks until that statement ends, because it doesn't notice the closed connection sooner. On a very slow network, a cancel that arrives more than 5 seconds late can stop the next query on that connection instead.
+- The last two are for what runs in the app. AI agents with **Read and write** access aren't asked and have no timeout: give them less under **AI agents**, next to those settings.
 
 ## Themes
 

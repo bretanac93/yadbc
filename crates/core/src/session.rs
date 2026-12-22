@@ -1,6 +1,8 @@
 //! An open connection: connecting from saved settings, running queries, and
 //! everything that differs between the drivers.
 
+use std::time::Duration;
+
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
 use crate::drivers::sqlite::Sqlite;
@@ -29,6 +31,19 @@ impl Session {
         })
     }
 
+    /// Runs, saves, imports and plans on this session, and on ones forked from
+    /// it, are stopped once they have waited this long for the database. Clones
+    /// made before keep their own limit.
+    pub fn with_timeout(mut self, limit: Option<Duration>) -> Session {
+        match &mut self {
+            Session::Pg(pg) => pg.limit = limit,
+            Session::Mysql(my) => my.limit = limit,
+            Session::Sqlite(lite) => lite.limit = limit,
+            Session::Synthetic { .. } => {}
+        }
+        self
+    }
+
     /// For Postgres: the database connected to, and the others on the server
     /// that can be connected to. None for SQLite, whose file is the database, and
     /// MySQL, whose databases are listed as schemas.
@@ -43,6 +58,20 @@ impl Session {
             Session::Pg(pg) => Some(pg.database()),
             _ => None,
         }
+    }
+
+    /// The database a statement without a schema reaches now, to show before
+    /// running one: SQLite's file name, and for MySQL the last `use`, if any.
+    ///
+    /// # Errors
+    /// When MySQL doesn't answer.
+    pub async fn current_database(&self) -> Result<Option<String>, String> {
+        Ok(match self {
+            Session::Pg(pg) => Some(pg.database()),
+            Session::Mysql(my) => crate::schema::collect(my.query("select database()".into())).await?.get(0, 0).map(String::from),
+            Session::Sqlite(lite) => std::path::Path::new(&lite.path).file_name().map(|n| n.to_string_lossy().into_owned()),
+            Session::Synthetic { .. } => None,
+        })
     }
 
     /// The same connection to another database on the server.
@@ -91,7 +120,7 @@ impl Session {
             Session::Pg(pg) => pg.interrupt(),
             Session::Mysql(my) => my.interrupt(),
             // Its plans don't run anything.
-            Session::Sqlite(_) | Session::Synthetic { .. } => crate::query::Interrupt::None,
+            Session::Sqlite(_) | Session::Synthetic { .. } => std::sync::Arc::new(crate::query::Interrupt::None),
         })
     }
 
@@ -157,7 +186,8 @@ impl Session {
             (TxCommand::Commit, _) => "commit",
             (TxCommand::Rollback, _) => "rollback",
         };
-        crate::schema::collect(self.query(sql.into())).await.map(|_| ())
+        // Without a limit: a commit that's stopped may or may not have happened.
+        crate::schema::collect(self.clone().with_timeout(None).query(sql.into())).await.map(|_| ())
     }
 
     /// Runs `statements`, all of them, or none if one fails. With a transaction
@@ -169,7 +199,7 @@ impl Session {
 
     /// Like [`Session::apply`], for work prepared since `before` was looked up:
     /// if a transaction was open then, fails unless it still is.
-    pub(crate) async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
+    pub async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
         if self.is_read_only() {
             return Err("This connection is read-only.".into());
         }
@@ -272,6 +302,23 @@ mod tests {
         let session = RT.block_on(Session::open(&conn, password, None)).unwrap();
         check(&session);
         check(&RT.block_on(session.fork()).unwrap());
+    }
+
+    /// What a confirmation names: Postgres's own database, SQLite's file, and in
+    /// MySQL wherever the last `use` went.
+    #[test]
+    fn names_the_database_statements_reach() {
+        let current = |s: &Session| RT.block_on(s.current_database()).unwrap();
+        assert_eq!(current(&Session::Sqlite(crate::Sqlite::new("/data/shop.db"))).as_deref(), Some("shop.db"));
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            assert_eq!(current(&Session::Pg(RT.block_on(Pg::connect_url(&url)).unwrap())).as_deref(), Some("postgres"));
+        }
+        if let Ok(url) = std::env::var("YADBC_TEST_MYSQL") {
+            let session = Session::Mysql(RT.block_on(Mysql::connect_url(&url)).unwrap());
+            assert_eq!(current(&session), None, "none chosen yet");
+            RT.block_on(crate::schema::collect(session.query("use information_schema".into()))).unwrap();
+            assert_eq!(current(&session).as_deref(), Some("information_schema"));
+        }
     }
 
     /// YADBC_TEST_MYSQL: a read-only MySQL connection, and a forked one, refuse writes.

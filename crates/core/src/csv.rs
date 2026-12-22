@@ -57,8 +57,16 @@ impl Session {
     /// is the session's transaction from when the file was chosen: if one was
     /// open and has ended since, nothing is inserted.
     pub async fn import(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>], within: Transaction) -> Result<usize, String> {
-        self.apply_within(inserts(self.dialect(), schema, table, rows)?, within).await?;
+        self.apply_within(self.import_statements(schema, table, rows)?, within).await?;
         Ok(rows.len() - 1)
+    }
+
+    /// The statements [`Session::import`] runs, to show before importing.
+    ///
+    /// # Errors
+    /// If the header or a row doesn't fit the others.
+    pub fn import_statements(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<Vec<String>, String> {
+        inserts(self.dialect(), schema, table, rows)
     }
 }
 

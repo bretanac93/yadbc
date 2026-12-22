@@ -141,6 +141,12 @@ mod tests {
         saved.read_only = true;
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
         saved.read_only = false;
+        saved.confirm = yadbc_core::connections::Confirm::Writes;
+        assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1), "asks about more than the open one");
+        saved.confirm = old.confirm;
+        saved.timeout = std::num::NonZeroU32::new(5);
+        assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1), "has another timeout");
+        saved.timeout = None;
         saved.name = "renamed".into();
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1), "its chip shows the name");
         saved.name = "local".into();

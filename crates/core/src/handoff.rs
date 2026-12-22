@@ -283,6 +283,9 @@ mod tests {
         assert_eq!(delivery("open", &saved, Some(&renamed)), Delivery::Deliver(&conn("open")));
         let before = |id| Connection { kind: crate::connections::Kind::Sqlite { path: "/prod.db".into() }, ..conn(id) };
         assert_eq!(delivery("open", &saved, Some(&before("open"))), Delivery::Keep(Some(&conn("open"))));
+        // Nor to a tab that would run it without the question it should ask now.
+        let asks = Connection { confirm: crate::connections::Confirm::Writes, ..conn("open") };
+        assert_eq!(delivery("open", &Ok(vec![(asks.clone(), Access::Scratchpad)]), Some(&conn("open"))), Delivery::Keep(Some(&asks)));
         assert_eq!(delivery("closed", &saved, Some(&before("closed"))), Delivery::Discard(Some(&conn("closed"))));
     }
 
