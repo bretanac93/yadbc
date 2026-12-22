@@ -8,6 +8,7 @@ use super::*;
 /// is the easiest way to drop frames.
 const MAX_CELL_CHARS: usize = 200;
 
+#[derive(Default)]
 pub(super) struct Grid {
     /// Shared with an export in progress, so it needn't copy the rows.
     pub(super) rs: Arc<ResultSet>,
@@ -36,6 +37,20 @@ impl Grid {
     /// What a cell shows, staged edits included. `None` means "default" (a new row's untouched cell).
     pub(super) fn value(&self, row: usize, col: usize) -> Option<Option<&str>> {
         self.changes.value(&self.rs, row, col)
+    }
+
+    /// Swaps result `i` of the run in; false if it's already here, or if there
+    /// are edits: they're kept by row number, which means another row there.
+    pub(super) fn show(&mut self, exec: &mut Execution, i: usize) -> bool {
+        if !self.changes.is_empty() || self.editing.is_some() {
+            return false;
+        }
+        let (rs, swapped) = match exec.show(i, std::mem::take(&mut self.rs)) {
+            Ok(rs) => (rs, true),
+            Err(kept) => (kept, false),
+        };
+        self.rs = rs;
+        swapped
     }
 
     /// A row index from the selection, whether a row or a cell is selected.
@@ -173,7 +188,31 @@ pub(super) fn scale_widths(names: &[String], widths: &mut [Pixels], saved: &BTre
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, px, scale_widths};
+    use yadbc_core::{Chunk, Event};
+
+    use super::{BTreeMap, Execution, Grid, px, scale_widths};
+
+    /// Two results of one run, as from the filter `id = 1; select * from t where id = 2`.
+    #[test]
+    fn edits_keep_their_result_in_the_grid() {
+        let mut exec = Execution::default();
+        for id in ["1", "2"] {
+            exec.apply(Event::Columns(vec!["id".into()]));
+            let mut chunk = Chunk::new(1);
+            chunk.push(Some(id));
+            exec.apply(Event::Rows(chunk));
+        }
+        let mut grid = Grid::default();
+        assert!(grid.show(&mut exec, 0));
+        grid.changes.toggle_delete(&grid.rs, 0);
+        let staged = grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap();
+        assert!(!grid.show(&mut exec, 1));
+        assert_eq!((exec.shown(), grid.rs.get(0, 0)), (0, Some("1")));
+        assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap(), staged);
+        grid.changes.discard();
+        assert!(grid.show(&mut exec, 1));
+        assert_eq!((exec.shown(), grid.rs.get(0, 0)), (1, Some("2")));
+    }
 
     #[test]
     fn font_resize_preserves_saved_widths_and_reverses_on_discard() {

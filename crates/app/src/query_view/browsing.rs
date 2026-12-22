@@ -8,6 +8,7 @@ use gpui_kit::{Entity, Pixels};
 use yadbc_core::structure::Structure;
 
 use super::Load;
+use super::review::Review;
 
 /// One value, so none of it outlives the table it's about.
 pub(super) struct Browsing {
@@ -22,12 +23,14 @@ pub(super) struct Browsing {
     /// The row to scroll to and the selection to make once the page is in,
     /// when coming back to it.
     pub restore: Option<(usize, TableSelection)>,
+    /// The SQL of the staged edits, while it's shown instead of the rows.
+    pub review: Option<Review>,
 }
 
 impl Browsing {
     pub fn new(schema: &str, table: &str, order: Option<(String, bool)>, view: usize) -> Self {
         let browse = Browse { order, ..Browse::new(schema, table) };
-        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None }
+        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None, review: None }
     }
 
     /// Sorts by a column header's new state, from the first page. Returns the
