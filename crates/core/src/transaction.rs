@@ -181,6 +181,13 @@ mod tests {
         };
         assert_eq!(a.transaction(), Transaction::default());
 
+        // A save refused before anything is sent leaves the transaction as it was.
+        transact(TxCommand::Begin).unwrap();
+        let keyless = Change::Delete { key: vec![("id".into(), None)] };
+        assert!(RT.block_on(a.save(schema, "t", &[keyless])).is_err());
+        assert_eq!(state(a), TxState::Open);
+        transact(TxCommand::Rollback).unwrap();
+
         // The other tab sees nothing until the commit, and has no transaction itself.
         transact(TxCommand::Begin).unwrap();
         assert_eq!(state(a), TxState::Open);
