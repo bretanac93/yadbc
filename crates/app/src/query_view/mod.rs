@@ -1024,10 +1024,10 @@ impl QueryView {
                     if let Some(b) = &mut self.browsing {
                         b.restore = None;
                     }
-                    let script = self.ran.as_ref().is_some_and(|sql| yadbc_sql::statements(sql, self.session.dialect()).len() > 1);
+                    let ran = self.ran.as_ref().map_or(transaction::Ran::One, |sql| transaction::Ran::of(sql, self.session.dialect()));
                     self.record(None, Some(message.clone()), cx);
                     if timed_out {
-                        let next = self.after_timeout(script);
+                        let next = self.after_timeout(ran);
                         self.exec.explain_timeout(format!("{message} {next}"));
                     }
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
