@@ -134,6 +134,23 @@ fn sqlite_interrupt_stops_a_query_with_no_rows_yet() {
     assert!(took < Duration::from_millis(200), "{took:?}");
 }
 
+#[test]
+fn a_cancel_right_after_sending_runs_nothing_more() {
+    let path = std::env::temp_dir().join(format!("yadbc-early-cancel-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+    // The interrupt can come before the first statement starts, and be lost.
+    let sql = "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 100000000) select x from c";
+    for _ in 0..20 {
+        let q = sqlite(path.to_string_lossy().into(), sql.into());
+        q.cancel();
+        assert_eq!(collect(&q).err().as_deref(), Some("canceled"));
+    }
+    let left: i64 = rusqlite::Connection::open(&path).unwrap().query_row("select count(*) from t", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The byte offset an error points at, if any.
 fn error_at(q: &Query) -> Option<usize> {
     while let Ok(ev) = q.events.recv_blocking() {

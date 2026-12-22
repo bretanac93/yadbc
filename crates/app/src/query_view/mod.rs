@@ -24,6 +24,7 @@ use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
+use crate::proposals::Dispatch;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
@@ -130,7 +131,7 @@ pub struct QueryView {
     /// The agent's proposal this tab is running, or asking about in `confirm`.
     approved: Option<crate::proposals::Approved>,
     /// Checking `approved` once more, then sending it.
-    sending: Option<Task<()>>,
+    sending: Option<(Arc<Dispatch>, Task<()>)>,
     /// SQL the user chose to run anyway; it runs without asking again.
     confirmed: Option<String>,
     /// The last Explain's plan, shown instead of the results until something runs.
@@ -338,6 +339,9 @@ impl QueryView {
                 edit_on_double_click,
                 // Whatever typing hasn't been written yet, when the tab closes or the app quits.
                 cx.on_release(|this, cx| {
+                    if let Some((dispatch, _)) = &this.sending {
+                        dispatch.cancel();
+                    }
                     this.save_script(cx);
                 }),
                 cx.on_app_quit(|this, cx| {
@@ -378,12 +382,21 @@ impl QueryView {
     fn send_approved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(approved) = self.approved.take() else { return };
         let session = self.session.clone();
-        self.sending = Some(cx.spawn_in(window, async move |this, cx| {
-            let sent = cx.background_executor().spawn(async move { approved.send(&session) }).await;
+        let dispatch = Arc::new(Dispatch::default());
+        let ours = dispatch.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn({
+                    let dispatch = dispatch.clone();
+                    async move { approved.send(&session, &dispatch) }
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.sending = None;
                 match sent {
                     Ok((approved, query)) => {
+                        dispatch.arrived(&query);
                         let sql = approved.sql().to_string();
                         this.notice = (this.sql(cx) != sql).then(|| Ok("This is the result of the SQL you approved, not of what's in the editor now.".into()));
                         (this.approved, this.bound, this.sql_start) = (Some(approved), None, 0);
@@ -395,7 +408,8 @@ impl QueryView {
                     }
                 }
             });
-        }));
+        });
+        self.sending = Some((ours, task));
         cx.notify();
     }
 
@@ -941,9 +955,11 @@ impl QueryView {
     }
 
     fn cancel(&mut self) {
-        // Dropped, the approval notes whether it was sent.
-        self.sending = None;
-        self.exec.cancel();
+        match &self.sending {
+            // Its task says how that went: the SQL may be on its way already.
+            Some((dispatch, _)) => dispatch.cancel(),
+            None => self.exec.cancel(),
+        }
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {

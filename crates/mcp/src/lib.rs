@@ -93,6 +93,10 @@ impl From<&str> for Failure {
 
 /// Answers MCP requests on stdin until it closes.
 pub fn serve() {
+    // One from a version that let everyone read it.
+    if let Err(e) = log::make_private(&log::path("mcp")) {
+        eprintln!("couldn't make the activity log private: {e}");
+    }
     let rt = tokio::runtime::Builder::new_current_thread().build().expect("tokio runtime");
     let mut server = Server { rt, sessions: HashMap::new(), client: "An agent".into(), pinned: None, used: None };
     let mut out = std::io::stdout().lock();

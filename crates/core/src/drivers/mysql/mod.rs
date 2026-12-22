@@ -264,6 +264,9 @@ impl Mysql {
                     conn.query_drop("start transaction read only").await?;
                 }
                 let result = async {
+                    if sink.stopped() {
+                        return Ok(0);
+                    }
                     let mut result = conn.query_iter(sql).await?;
                     // A statement without rows has already reported its count.
                     let (mut rows, mut affected, mut has_columns) = (0u64, result.affected_rows(), false);

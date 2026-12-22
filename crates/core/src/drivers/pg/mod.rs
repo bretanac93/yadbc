@@ -254,6 +254,9 @@ impl Pg {
                     client.batch_execute("begin transaction read only; select 1").await?;
                 }
                 let result = async {
+                    if sink.stopped() {
+                        return Ok(0);
+                    }
                     let stream = client.simple_query_raw(&sql).await?;
                     futures_util::pin_mut!(stream);
                     let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);

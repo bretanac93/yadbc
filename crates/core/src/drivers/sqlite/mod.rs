@@ -76,6 +76,9 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool) -> Query 
             let mut batch = rusqlite::Batch::new(&conn, &sql);
             let (mut last, mut any_columns) = (0u64, false);
             while let Some(mut stmt) = batch.next()? {
+                if sink.stopped() {
+                    return Ok(last);
+                }
                 let n = stmt.column_count();
                 if n > 0 {
                     any_columns = true;

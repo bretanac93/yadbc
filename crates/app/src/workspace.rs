@@ -11,7 +11,7 @@ use gpui_kit::*;
 use yadbc_core::Session;
 
 use crate::history_panel::{HistoryPanel, OpenSql, Recorder};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use yadbc_core::scripts;
 
@@ -56,6 +56,36 @@ enum Opening {
     Table { schema: String, table: String },
     /// An agent's proposal, to run.
     Approved(Box<Approved>),
+}
+
+/// What a new tab's editor starts with.
+struct Contents {
+    text: Option<String>,
+    /// The file it's saved in.
+    script: Option<PathBuf>,
+    error: Option<String>,
+}
+
+/// A query tab's SQL goes in a file: an existing script, or a new one in
+/// `scripts`. When that can't be made, the tab still has the SQL.
+fn contents(what: &Opening, scripts: Option<&Path>) -> Contents {
+    let sql = match what {
+        Opening::Script(path) => {
+            return match std::fs::read_to_string(path) {
+                Ok(text) => Contents { text: Some(text), script: Some(path.clone()), error: None },
+                Err(e) => Contents { text: None, script: None, error: Some(format!("Couldn't open {}: {e}", path.display())) },
+            };
+        }
+        Opening::Table { .. } => return Contents { text: None, script: None, error: None },
+        Opening::Query { sql, .. } => sql.as_str(),
+        Opening::Approved(approved) => approved.sql(),
+    };
+    let created = scripts.map(|dir| scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|()| p))).transpose();
+    let (script, error) = match created {
+        Ok(script) => (script, None),
+        Err(e) => (None, Some(format!("Couldn't create a script, so this tab isn't saved: {e}"))),
+    };
+    Contents { text: Some(sql.into()), script, error }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -194,19 +224,11 @@ impl Workspace {
     }
 
     fn add_tab(&mut self, session: Session, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        // A query tab's SQL goes in a file: an existing script, or a new one.
-        let script = match &what {
-            Opening::Script(path) => match std::fs::read_to_string(path) {
-                Ok(text) => Some((path.clone(), text)),
-                Err(e) => {
-                    self.error = Some(format!("Couldn't open {}: {e}", path.display()));
-                    return cx.notify();
-                }
-            },
-            Opening::Query { sql, .. } => self.new_script(sql),
-            Opening::Approved(approved) => self.new_script(approved.sql()),
-            Opening::Table { .. } => None,
-        };
+        let Contents { text, script, error } = contents(&what, self.scripts.as_ref().map(|(dir, _)| dir.as_path()));
+        self.error = error;
+        if matches!(what, Opening::Script(_)) && text.is_none() {
+            return cx.notify();
+        }
         let title = match &what {
             Opening::Table { table, .. } => table.clone(),
             _ => {
@@ -217,7 +239,7 @@ impl Workspace {
         let (sidebar, recorder, params) = (self.sidebar.clone(), self.recorder.clone(), self.params.clone());
         let tab = cx.new(|cx| {
             let mut view = QueryView::new(session, sidebar, title.into(), recorder, params, window, cx);
-            if let Some((_, text)) = &script {
+            if let Some(text) = &text {
                 view.set_sql(text.clone(), window, cx);
             }
             match what {
@@ -226,7 +248,7 @@ impl Workspace {
                 Opening::Approved(approved) => view.run_approved(*approved, window, cx),
                 _ => {}
             }
-            if let Some((path, text)) = script {
+            if let Some((path, text)) = script.zip(text) {
                 view.attach_script(path, text, cx);
             }
             view
@@ -243,16 +265,8 @@ impl Workspace {
             TabEvent::OpenSql(sql) => this.open(vec![Opening::Query { sql: sql.clone(), run: false }], window, cx),
         }));
         self.tabs.push(tab);
-        self.error = None;
         self.remember_tabs(cx);
         self.activate(self.tabs.len() - 1, window, cx);
-    }
-
-    /// A new script holding `sql`, when there's a scripts folder.
-    fn new_script(&mut self, sql: &str) -> Option<(PathBuf, String)> {
-        let (dir, _) = self.scripts.as_ref()?;
-        let path = scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|_| p));
-        path.map_err(|e| self.error = Some(format!("Couldn't create a script: {e}"))).ok().map(|p| (p, sql.to_string()))
     }
 
     /// Notes which scripts have tabs, to reopen them next time.
@@ -281,8 +295,13 @@ impl Workspace {
         let session = self.session.clone();
         cx.spawn_in(window, async move |this, cx| {
             let session = session.fork().await.map_err(|e| format!("couldn't connect: {e}"))?;
-            let opened = this.update_in(cx, |this, window, cx| this.add_tab(session, Opening::Query { sql, run: false }, window, cx));
-            opened.map_err(|_| "the connection was closed.".into())
+            let opened = this.update_in(cx, |this, window, cx| {
+                this.add_tab(session, Opening::Query { sql: sql.clone(), run: false }, window, cx);
+                let held = this.tabs.last().map(|t| t.read(cx).sql(cx)).unwrap_or_default();
+                // The editor may change line endings.
+                if held.replace('\r', "") == sql.replace('\r', "") { Ok(()) } else { Err("the editor can't hold this SQL.".into()) }
+            });
+            opened.unwrap_or_else(|_| Err("the connection was closed.".into()))
         })
     }
 
@@ -631,5 +650,27 @@ impl Render for Workspace {
                     .child(resizable_panel().size(px(240.)).size_range(px(160.)..px(600.)).child(sidebar.into_any_element()))
                     .child(main.into_any_element()),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Opening, contents};
+
+    #[test]
+    fn sql_reaches_the_tab_even_without_a_script() {
+        let dir = std::env::temp_dir().join(format!("yadbc-tab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let query = Opening::Query { sql: "select 1".into(), run: false };
+        let saved = contents(&query, Some(&dir.join("scripts")));
+        assert_eq!(std::fs::read_to_string(saved.script.unwrap()).unwrap(), "select 1");
+        assert_eq!((saved.text.as_deref(), saved.error), (Some("select 1"), None));
+        // A file where the folder should be: no script can be made.
+        std::fs::write(dir.join("file"), "").unwrap();
+        let unsaved = contents(&query, Some(&dir.join("file")));
+        assert_eq!((unsaved.text.as_deref(), unsaved.script), (Some("select 1"), None));
+        assert!(unsaved.error.unwrap().contains("isn't saved"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

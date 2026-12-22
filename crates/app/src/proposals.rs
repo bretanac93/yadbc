@@ -7,7 +7,9 @@
 //! by itself. Disabled means no SQL from agents at all, so it refuses even what
 //! was proposed before.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -126,12 +128,16 @@ struct Refused {
 
 impl Desk {
     pub fn open(store: &Path, log: PathBuf, connections: PathBuf, settings: PathBuf) -> Result<Desk, String> {
+        // One from a version that let everyone read it.
+        if let Err(e) = yadbc_core::log::make_private(&log) {
+            eprintln!("couldn't make the activity log private: {e}");
+        }
         let store = Arc::new(Proposals::open(store)?);
         store.interrupt_unfinished().map_err(|e| e.to_string())?;
         let (outcomes, settled) = mpsc::channel::<Settled>();
         std::thread::spawn({
             let (store, log) = (store.clone(), log.clone());
-            move || settled.into_iter().for_each(|s| settle(&store, &log, &s))
+            move || settle_all(&store, &log, &settled)
         });
         Ok(Desk { store, log, connections, settings, outcomes })
     }
@@ -202,21 +208,37 @@ impl Desk {
 
 const CHANGED: &str = "This was already decided, or its SQL changed since it was shown.";
 
-/// Writes down what became of an approval, however long the file stays locked:
-/// otherwise it would read as having no result.
-fn settle(store: &Proposals, log: &Path, s: &Settled) {
-    let mut told = false;
-    let settled = loop {
-        match store.advance(&s.proposal, s.state, s.detail.as_deref()) {
-            Ok(settled) => break settled,
-            Err(e) => {
-                if !std::mem::replace(&mut told, true) {
+/// Writes down what became of approvals, until the desk is gone. One that
+/// can't be written, as when the file is locked, is tried again after a pause
+/// without holding up the others: otherwise it would read as having no result.
+fn settle_all(store: &Proposals, log: &Path, settled: &mpsc::Receiver<Settled>) {
+    // By proposal: only the last outcome of each counts.
+    let mut waiting = BTreeMap::new();
+    loop {
+        let next = match waiting.is_empty() {
+            true => settled.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            false => settled.recv_timeout(RETRY),
+        };
+        let over = matches!(next, Err(mpsc::RecvTimeoutError::Disconnected));
+        match next {
+            Ok(s) => {
+                if let Err(e) = settle(store, log, &s) {
                     eprintln!("couldn't note what became of a proposal, trying again: {e}");
+                    waiting.insert(s.proposal.id, s);
+                } else {
+                    waiting.remove(&s.proposal.id);
                 }
-                std::thread::sleep(RETRY);
             }
+            Err(_) => waiting.retain(|_, s| settle(store, log, s).is_err()),
         }
-    };
+        if over {
+            return;
+        }
+    }
+}
+
+fn settle(store: &Proposals, log: &Path, s: &Settled) -> Result<(), String> {
+    let settled = store.advance(&s.proposal, s.state, s.detail.as_deref()).map_err(|e| e.to_string())?;
     if settled {
         let outcome = match s.state {
             State::Succeeded => Outcome::Succeeded,
@@ -226,6 +248,7 @@ fn settle(store: &Proposals, log: &Path, s: &Settled) {
         };
         note(log, &s.proposal, outcome, s.logged.as_deref());
     }
+    Ok(())
 }
 
 /// Logs a decision. Not the title: that's the agent's own words, so there's no
@@ -283,6 +306,34 @@ pub fn approve(desk: &Arc<Desk>, p: &Proposal, place: Option<&Place>, session: R
     }
 }
 
+/// Settles whether a cancel or the sending of an approval came first, as they
+/// happen on different threads.
+#[derive(Default)]
+pub struct Dispatch(AtomicU8);
+
+impl Dispatch {
+    const SENT: u8 = 1;
+    const CANCELED: u8 = 2;
+
+    /// Before the SQL is sent, nothing is; after, [`Self::arrived`] stops it.
+    pub fn cancel(&self) {
+        self.0.fetch_or(Self::CANCELED, Ordering::SeqCst);
+    }
+
+    /// Whether the SQL may be sent: from here on, a cancel is too late to prevent it.
+    fn send(&self) -> bool {
+        self.0.fetch_or(Self::SENT, Ordering::SeqCst) & Self::CANCELED == 0
+    }
+
+    /// Call once whoever shows `query` can cancel it: passes on a cancel that
+    /// came while it was on its way there.
+    pub fn arrived(&self, query: &Query) {
+        if self.0.load(Ordering::SeqCst) & Self::CANCELED != 0 {
+            query.cancel();
+        }
+    }
+}
+
 /// The right to run a proposal, once. Dropping it notes that it never ran, or
 /// that its result is unknown.
 pub struct Approved {
@@ -312,13 +363,17 @@ impl Approved {
     /// time over a confirmation, so this checks right before sending; every
     /// run of an approval goes through here. Blocking: call off the UI thread.
     ///
-    /// On an error nothing ran, and the approval is used up.
-    pub fn send(mut self, session: &Session) -> Result<(Approved, Query), String> {
+    /// On an error, also when `dispatch` was canceled first, nothing ran, and
+    /// the approval is used up.
+    pub fn send(mut self, session: &Session, dispatch: &Dispatch) -> Result<(Approved, Query), String> {
         if let Err(refused) = self.desk.check(&self.proposal, self.place.as_ref()) {
             note_refusal(&self.desk.log, &self.proposal, &refused);
             let why = format!("Not run: {}", refused.why);
             self.ending = Ending::Refused(refused);
             return Err(why);
+        }
+        if !dispatch.send() {
+            return Err("Canceled before it ran.".into());
         }
         self.ending = Ending::Sent;
         let query = session.query(self.proposal.sql.clone());
@@ -555,7 +610,7 @@ mod tests {
         let approved = files.approve(&p, Ok(files.session())).unwrap();
         assert!(files.approve(&p, Ok(files.session())).err().unwrap().contains("already decided"), "a second click");
         // Nothing the tab holds by now gets a say: `send` takes no SQL.
-        finish(approved.send(&files.session()).unwrap());
+        finish(approved.send(&files.session(), &Dispatch::default()).unwrap());
         assert_eq!((files.state(&p).0, files.rows()), (State::Succeeded, 2));
         assert!(files.approve(&p, Ok(files.session())).is_err());
         assert!(files.desk.decline(&p).is_err());
@@ -589,7 +644,7 @@ mod tests {
             let approved = files.approve(&p, Ok(files.session())).unwrap();
             // The tab asks about the missing `where`; meanwhile:
             change(&files);
-            let e = approved.send(&files.session()).err().expect("refused");
+            let e = approved.send(&files.session(), &Dispatch::default()).err().expect("refused");
             assert!(e.contains(why), "{name}: {e}");
             let (state, detail) = files.state(&p);
             assert_eq!((state, files.rows()), (State::Canceled, 3), "{name}");
@@ -610,7 +665,7 @@ mod tests {
         assert!(files.approve(&p, Err("no user hunter2".into())).err().unwrap().contains("no user hunter2"));
         assert_eq!(files.state(&p).0, State::Pending);
         // During the run. The person sees what the database said; the log doesn't.
-        let (approved, _query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session()).unwrap();
+        let (approved, _query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
         approved.end(None, Some(("token=hunter2", Some("P0001"))));
         assert_eq!(files.state(&p), (State::Failed, Some("token=hunter2".into())));
         assert!(files.approve(&p, Ok(files.session())).is_err());
@@ -625,7 +680,7 @@ mod tests {
         let (one, two) = (files.propose("1", "select 1"), files.propose("2", "select 2"));
         drop(files.approve(&one, Ok(files.session())).unwrap());
         assert_eq!(files.state(&one).0, State::Canceled);
-        drop(files.approve(&two, Ok(files.session())).unwrap().send(&files.session()).unwrap());
+        drop(files.approve(&two, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap());
         assert_eq!(files.state(&two).0, State::Interrupted);
         assert!(files.approve(&two, Ok(files.session())).is_err());
     }
@@ -640,7 +695,7 @@ mod tests {
     fn an_outcome_that_could_not_be_written_is_tried_again() {
         let files = Files::new("retry");
         let p = files.propose("1", "select 1");
-        let sent = files.approve(&p, Ok(files.session())).unwrap().send(&files.session()).unwrap();
+        let sent = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
         broken(&files, true);
         let started = std::time::Instant::now();
         finish(sent);
@@ -648,6 +703,63 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         broken(&files, false);
         assert_eq!(files.state(&p).0, State::Succeeded);
+    }
+
+    #[test]
+    fn an_outcome_that_keeps_failing_does_not_hold_up_others() {
+        let files = Files::new("stuck");
+        let (one, two) = (files.propose("1", "select 1"), files.propose("2", "select 2"));
+        let send = |p: &Proposal| files.approve(p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
+        let (first, second) = (send(&one), send(&two));
+        let db = rusqlite::Connection::open(files.dir.join("proposals.db")).unwrap();
+        db.execute_batch(&format!("create trigger stuck before update on proposals when old.id = {} begin select raise(abort, 'damaged'); end", one.id)).unwrap();
+        finish(first);
+        finish(second);
+        assert_eq!(files.state(&two).0, State::Succeeded);
+        db.execute_batch("drop trigger stuck").unwrap();
+        assert_eq!(files.state(&one).0, State::Succeeded);
+    }
+
+    #[test]
+    fn a_cancel_before_sending_sends_nothing() {
+        let files = Files::new("cancel-first");
+        let p = files.propose("1", "delete from t");
+        let dispatch = Dispatch::default();
+        let approved = files.approve(&p, Ok(files.session())).unwrap();
+        dispatch.cancel();
+        assert!(approved.send(&files.session(), &dispatch).err().unwrap().contains("Canceled"));
+        assert_eq!((files.state(&p).0, files.rows()), (State::Canceled, 3));
+    }
+
+    #[test]
+    fn a_cancel_after_sending_stops_the_query() {
+        let files = Files::new("cancel-late");
+        // Long enough to still run when the tab gets it.
+        let p = files.propose("1", "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select x from c");
+        let dispatch = Dispatch::default();
+        let (approved, query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &dispatch).unwrap();
+        // The query exists, but the tab doesn't have it yet.
+        dispatch.cancel();
+        std::thread::sleep(Duration::from_millis(100));
+        dispatch.arrived(&query);
+        finish((approved, query));
+        assert_eq!((files.state(&p).0, files.rows()), (State::Canceled, 3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_old_log_is_private_once_the_app_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = Files::new("old-log");
+        let logs = ["mcp.log", "mcp.log.1"].map(|n| files.dir.join(n));
+        for log in &logs {
+            std::fs::write(log, "").unwrap();
+            std::fs::set_permissions(log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _desk = Desk::open(&files.dir.join("proposals.db"), logs[0].clone(), files.connections.clone(), files.dir.join("settings.toml")).unwrap();
+        for log in &logs {
+            assert_eq!(std::fs::metadata(log).unwrap().permissions().mode() & 0o777, 0o600);
+        }
     }
 
     #[test]

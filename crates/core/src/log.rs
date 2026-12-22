@@ -29,6 +29,16 @@ pub fn append(path: &Path, time: u64, text: &str) -> io::Result<()> {
     file.write_all(format!("{time}\t{text}\n").as_bytes())
 }
 
+/// Makes a log that's already there readable by its owner only, without
+/// waiting for its next entry.
+///
+/// # Errors
+/// When the permissions can't be changed.
+pub fn make_private(path: &Path) -> io::Result<()> {
+    private::restrict(path)?;
+    private::restrict(&path.with_extension("log.1"))
+}
+
 /// The last `n` entries, newest first: (time, text). A missing log has none.
 pub fn tail(path: &Path, n: usize) -> Vec<(u64, String)> {
     let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -71,6 +81,11 @@ mod tests {
         private::expose(&path);
         private::expose(&rolled);
         append(&path, 2, "again").unwrap();
+        private::assert_private(&path);
+        private::assert_private(&rolled);
+        private::expose(&path);
+        private::expose(&rolled);
+        make_private(&path).unwrap();
         private::assert_private(&path);
         private::assert_private(&rolled);
         let _ = std::fs::remove_dir_all(&dir);

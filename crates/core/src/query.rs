@@ -96,7 +96,9 @@ impl Sink {
         true
     }
 
-    fn stopped(&self) -> bool {
+    /// Canceled. Look right before sending a statement too: the server ignores
+    /// a cancel that comes before it.
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 
