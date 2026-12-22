@@ -200,7 +200,10 @@ impl QueryView {
                     .segmented()
                     .small()
                     .selected_index(self.exec.shown())
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_result(*ix, cx)))
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                        this.keep_open_edit(window, cx);
+                        this.show_result(*ix, cx)
+                    }))
                     .children(tabs),
             ),
         )
@@ -309,11 +312,12 @@ impl QueryView {
                     )),
                     None => bar,
                     Some(_) => {
-                        bar.child(Button::new("add-row").small().ghost().label("Add row").on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
-                            .child(Button::new("delete-row").small().ghost().label("Delete row").on_click(cx.listener(|this, _, _, cx| {
+                        let saving = self.table.read(cx).delegate().changes.is_saving();
+                        bar.child(Button::new("add-row").small().ghost().label("Add row").disabled(saving).on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
+                            .child(Button::new("delete-row").small().ghost().label("Delete row").disabled(saving).on_click(cx.listener(|this, _, _, cx| {
                                 this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
                             })))
-                            .child(Button::new("set-null").small().ghost().label("Set NULL").on_click(cx.listener(|this, _, _, cx| {
+                            .child(Button::new("set-null").small().ghost().label("Set NULL").disabled(saving).on_click(cx.listener(|this, _, _, cx| {
                                 this.change_selected(cx, |g, row, col| {
                                     if let Some(col) = col.filter(|_| !g.changes.deleted.contains(&row)) {
                                         g.changes.set(&g.rs, row, col, None);
@@ -362,17 +366,24 @@ impl QueryView {
 
     /// Discard and Save, while there are staged edits.
     pub(super) fn save_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let changes = self.table.read(cx).delegate().changes.count();
+        let staged = &self.table.read(cx).delegate().changes;
+        let (changes, saving) = (staged.count(), staged.is_saving());
+        let save = match changes {
+            _ if saving => "Saving…".to_string(),
+            1 => "Save 1 row".into(),
+            n => format!("Save {n} rows"),
+        };
         (changes > 0).then(|| {
             h_flex()
                 .gap_2()
                 .flex_shrink_0()
-                .child(Button::new("discard").small().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))
+                .child(Button::new("discard").small().label("Discard").disabled(saving).on_click(cx.listener(|this, _, window, cx| this.discard(window, cx))))
                 .child(
                     Button::new("save")
                         .small()
                         .primary()
-                        .label(format!("Save {changes} {}", if changes == 1 { "row" } else { "rows" }))
+                        .label(save)
+                        .disabled(saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 )
         })

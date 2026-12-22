@@ -24,20 +24,22 @@ pub(crate) fn literal(dialect: Dialect, v: &Value) -> String {
     }
 }
 
-fn condition(dialect: Dialect, key: &[(String, Value)]) -> String {
-    key.iter()
-        .map(|(c, v)| match v {
-            // SQLite allows NULL in a key, and `= NULL` matches nothing.
-            None => format!("{} is null", dialect.ident(c)),
-            Some(v) => format!("{} = {}", dialect.ident(c), dialect.literal(v)),
-        })
-        .collect::<Vec<_>>()
-        .join(" and ")
+/// The `where` that finds the row with this key, or an error if it could find
+/// others too: SQLite allows NULL in a key, and any number of rows may share one.
+fn condition(dialect: Dialect, key: &[(String, Value)]) -> Result<String, String> {
+    let parts = key.iter().map(|(c, v)| match v {
+        None => Err(format!("A row whose key column “{c}” is NULL can't be updated or deleted here: other rows may have the same key.")),
+        Some(v) => Ok(format!("{} = {}", dialect.ident(c), dialect.literal(v))),
+    });
+    Ok(parts.collect::<Result<Vec<_>, _>>()?.join(" and "))
 }
 
 impl Session {
     /// The statements [`Session::save`] runs for `changes`, in order, to show before saving.
-    pub fn statements(&self, schema: &str, table: &str, changes: &[Change]) -> Vec<String> {
+    ///
+    /// # Errors
+    /// If a row to update or delete has NULL in its key.
+    pub fn statements(&self, schema: &str, table: &str, changes: &[Change]) -> Result<Vec<String>, String> {
         let d = self.dialect();
         changes.iter().map(|c| statement(d, schema, table, c)).collect()
     }
@@ -45,25 +47,25 @@ impl Session {
     /// Applies `changes` to `schema.table` in one transaction: all of them, or
     /// none if one fails.
     pub async fn save(&self, schema: &str, table: &str, changes: &[Change]) -> Result<(), String> {
-        self.apply(self.statements(schema, table, changes)).await
+        self.apply(self.statements(schema, table, changes)?).await
     }
 }
 
-fn statement(d: Dialect, schema: &str, table: &str, change: &Change) -> String {
+fn statement(d: Dialect, schema: &str, table: &str, change: &Change) -> Result<String, String> {
     let t = d.table(schema, table);
-    match change {
+    Ok(match change {
         Change::Update { key, set } => {
             let set = set.iter().map(|(c, v)| format!("{} = {}", d.ident(c), literal(d, v))).collect::<Vec<_>>().join(", ");
-            format!("update {t} set {set} where {}", condition(d, key))
+            format!("update {t} set {set} where {}", condition(d, key)?)
         }
-        Change::Delete { key } => format!("delete from {t} where {}", condition(d, key)),
+        Change::Delete { key } => format!("delete from {t} where {}", condition(d, key)?),
         Change::Insert { values } if values.is_empty() => format!("insert into {t} {}", d.default_row),
         Change::Insert { values } => {
             let cols = values.iter().map(|(c, _)| d.ident(c)).collect::<Vec<_>>().join(", ");
             let vals = values.iter().map(|(_, v)| literal(d, v)).collect::<Vec<_>>().join(", ");
             format!("insert into {t} ({cols}) values ({vals})")
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -137,7 +139,7 @@ mod tests {
             "insert into TABLE (`key a`, `it's`) values ('z', NULL)".into(),
         ]
         .map(|s| s.replace("TABLE", table).replace('`', &q.to_string()));
-        assert_eq!(session.statements(schema, "odd 't", &changes), expected);
+        assert_eq!(session.statements(schema, "odd 't", &changes).unwrap(), expected);
         RT.block_on(session.save(schema, "odd 't", &changes)).unwrap();
         let s = |v: &str| Some(v.to_string());
         assert_eq!(
@@ -161,21 +163,31 @@ mod tests {
         assert_eq!(rows(session, &format!("select id, n, v from {t} order by id")), [vec![s("1"), s("7"), None], vec![s("2"), s("7"), None]]);
     }
 
-    /// SQLite lets key columns be NULL, and `= NULL` matches no row.
+    /// SQLite takes any number of rows with the same key if part of it is NULL,
+    /// so changing one could change them all.
     #[test]
-    fn sqlite_null_in_a_key_finds_its_row() {
+    fn sqlite_refuses_to_change_a_row_with_null_in_its_key() {
         let dir = std::env::temp_dir().join(format!("yadbc-edit-null-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path)
             .unwrap()
-            .execute_batch("create table t (a text, b text, v text, primary key (a, b)); insert into t values ('x', null, 'old'), ('x', 'y', 'old')")
+            .execute_batch("create table t (a text, b text, v text, primary key (a, b)); insert into t values ('x', null, 'one'), ('x', null, 'two')")
             .unwrap();
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
-        let change = Change::Update { key: kv(&[("a", Some("x")), ("b", None)]), set: kv(&[("v", Some("new"))]) };
-        RT.block_on(session.save("main", "t", &[change])).unwrap();
-        assert_eq!(rows(&session, "select v from t order by b is null"), [[Some("old".to_string())], [Some("new".to_string())]]);
+        let key = kv(&[("a", Some("x")), ("b", None)]);
+        let insert = Change::Insert { values: key.clone() };
+        for change in [Change::Delete { key: key.clone() }, Change::Update { key: key.clone(), set: kv(&[("v", Some("new"))]) }] {
+            let changes = [insert.clone(), change];
+            let error = session.statements("main", "t", &changes).unwrap_err();
+            assert!(error.contains("“b” is NULL"), "{error}");
+            assert_eq!(RT.block_on(session.save("main", "t", &changes)).unwrap_err(), error);
+        }
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(rows(&session, "select v from t order by v"), [[s("one")], [s("two")]], "nothing was sent");
+        RT.block_on(session.save("main", "t", &[insert])).unwrap();
+        assert_eq!(rows(&session, "select count(*) from t where b is null"), [[s("3")]]);
     }
 
     #[test]

@@ -949,15 +949,17 @@ impl QueryView {
         });
     }
 
-    /// Puts result `i` of the run in the grid.
+    /// Puts result `i` of the run in the grid, unless there are staged edits.
     fn show_result(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.unsaved(cx) {
+            return;
+        }
         let saved = self.saved_layout().widths;
         let exec = &mut self.exec;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            match exec.show(i, std::mem::take(&mut grid.rs)) {
-                Ok(rs) => grid.rs = rs,
-                Err(kept) => return grid.rs = kept,
+            if !grid.show(exec, i) {
+                return;
             }
             (grid.anchor, grid.range) = (None, None);
             grid.fit_widths(&saved, crate::fonts::table_size(cx));

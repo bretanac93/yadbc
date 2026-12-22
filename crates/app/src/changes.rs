@@ -12,11 +12,39 @@ pub struct Changes {
     pub deleted: BTreeSet<usize>,
     /// New rows, shown after the loaded ones. A `None` cell gets its default.
     pub added: Vec<Vec<Option<Value>>>,
+    /// Save has sent these and hasn't heard back. Nothing can be changed until
+    /// it does: a success drops them all, so a later edit would go with them.
+    saving: bool,
 }
 
 impl Changes {
     pub fn is_empty(&self) -> bool {
         self.edits.is_empty() && self.deleted.is_empty() && self.added.is_empty()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        self.saving
+    }
+
+    /// Freezes the changes while they're saved; false if they already are, or
+    /// there's nothing to save.
+    pub fn begin_save(&mut self) -> bool {
+        let begins = !self.saving && !self.is_empty();
+        self.saving |= begins;
+        begins
+    }
+
+    /// Nothing was saved: the changes stay, and can be edited again.
+    pub fn save_failed(&mut self) {
+        self.saving = false;
+    }
+
+    /// Drops the changes, unless they're being saved; true if it did.
+    pub fn discard(&mut self) -> bool {
+        if !self.saving {
+            *self = Self::default();
+        }
+        !self.saving
     }
 
     /// Rows touched: edited, deleted or added.
@@ -34,6 +62,9 @@ impl Changes {
     }
 
     pub fn set(&mut self, rs: &ResultSet, row: usize, col: usize, value: Value) {
+        if self.saving {
+            return;
+        }
         match row.checked_sub(rs.rows()) {
             Some(new) => {
                 if let Some(cell) = self.added.get_mut(new).and_then(|r| r.get_mut(col)) {
@@ -51,11 +82,16 @@ impl Changes {
     }
 
     pub fn add_row(&mut self, cols: usize) {
-        self.added.push(vec![None; cols]);
+        if !self.saving {
+            self.added.push(vec![None; cols]);
+        }
     }
 
     /// Marks a loaded row for deletion, or unmarks it; a new row is just removed.
     pub fn toggle_delete(&mut self, rs: &ResultSet, row: usize) {
+        if self.saving {
+            return;
+        }
         match row.checked_sub(rs.rows()) {
             Some(new) if new < self.added.len() => {
                 self.added.remove(new);
@@ -140,5 +176,31 @@ mod tests {
         ch.toggle_delete(&rs, 3); // removes the new row
         ch.toggle_delete(&rs, 2); // undeletes
         assert_eq!(ch.count(), 2);
+    }
+
+    #[test]
+    fn changes_are_frozen_while_they_are_saved() {
+        let rs = rs();
+        let mut ch = Changes::default();
+        assert!(!ch.begin_save(), "nothing to save");
+        ch.set(&rs, 0, 1, s("A"));
+        assert!(ch.begin_save());
+        assert!(!ch.begin_save(), "already saving");
+        // None of these may be accepted: the save's success would drop them.
+        ch.set(&rs, 1, 1, s("late"));
+        ch.set(&rs, 0, 1, s("a")); // back to what it was, which would unstage it
+        ch.toggle_delete(&rs, 2);
+        ch.add_row(2);
+        assert!(!ch.discard());
+        let sent = [Change::Update { key: vec![("id".into(), s("1"))], set: vec![("name".into(), s("A"))] }];
+        assert_eq!(ch.to_changes(&rs, &["id".into()]).unwrap(), sent);
+        // A failed save gives them back as they were.
+        ch.save_failed();
+        assert_eq!(ch.to_changes(&rs, &["id".into()]).unwrap(), sent);
+        ch.toggle_delete(&rs, 2);
+        assert_eq!(ch.count(), 2);
+        assert!(ch.begin_save(), "can be retried");
+        ch.save_failed();
+        assert!(ch.discard() && ch.is_empty());
     }
 }

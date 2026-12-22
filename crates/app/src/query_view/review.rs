@@ -30,7 +30,13 @@ impl QueryView {
     /// Shows the statements Save would run, without running them.
     pub(super) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(staged) = self.staged(window, cx) else { return };
-        let sql = script(&self.session.statements(&staged.schema, &staged.table, &staged.changes));
+        let sql = match self.session.statements(&staged.schema, &staged.table, &staged.changes) {
+            Ok(statements) => script(&statements),
+            Err(e) => {
+                self.notice = Some(Err(format!("Nothing saved: {e}")));
+                return cx.notify();
+            }
+        };
         let database = match &self.session {
             Session::Sqlite(lite) => Path::new(&lite.path).file_name().map(|n| n.to_string_lossy().into_owned()),
             session => session.database(),
@@ -47,7 +53,7 @@ impl QueryView {
     }
 
     /// Back to the grid, with the edits still staged.
-    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(b) = &mut self.browsing {
             b.review = None;
         }

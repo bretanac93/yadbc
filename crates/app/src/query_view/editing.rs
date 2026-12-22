@@ -39,7 +39,7 @@ impl QueryView {
             return;
         }
         let grid = self.table.read(cx).delegate();
-        if grid.changes.deleted.contains(&row) {
+        if grid.changes.deleted.contains(&row) || grid.changes.is_saving() {
             return;
         }
         let value = grid.value(row, col).flatten().unwrap_or("").to_string();
@@ -79,6 +79,13 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Stages the cell being edited, if there is one.
+    pub(super) fn keep_open_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table.read(cx).delegate().editing.is_some() {
+            self.finish_edit(true, window, cx);
+        }
+    }
+
     /// Applies `f` to the staged changes with the selected row, if any.
     pub(super) fn change_selected(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Grid, usize, Option<usize>)) {
         self.table.update(cx, |t, cx| {
@@ -110,9 +117,7 @@ impl QueryView {
     /// The staged edits, a cell still being edited included; `None` if there
     /// are none, or with a note in the status bar if they can't be saved.
     pub(super) fn staged(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Staged> {
-        if self.table.read(cx).delegate().editing.is_some() {
-            self.finish_edit(true, window, cx);
-        }
+        self.keep_open_edit(window, cx);
         let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return None };
         let grid = self.table.read(cx).delegate();
         match grid.changes.to_changes(&grid.rs, pk) {
@@ -128,6 +133,9 @@ impl QueryView {
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
+        if !self.table.update(cx, |t, _| t.delegate_mut().changes.begin_save()) {
+            return;
+        }
         let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
@@ -136,11 +144,16 @@ impl QueryView {
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
+                    // The user may have gone on to the SQL editor meanwhile.
+                    if this.reviewing().is_some() && !this.editor.focus_handle(cx).is_focused(window) {
+                        this.close_review(window, cx);
+                    }
                     this.run(Run::Browse, window, cx);
                     this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
+                    this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
                     this.notice = Some(Err(format!("Nothing saved: {e}")));
                     cx.notify();
                 }
@@ -149,16 +162,23 @@ impl QueryView {
         cx.notify();
     }
 
-    pub(super) fn discard(&mut self, cx: &mut Context<Self>) {
-        self._edit = None;
-        if let Some(b) = &mut self.browsing {
-            b.review = None;
-        }
-        self.table.update(cx, |t, cx| {
+    pub(super) fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let discarded = self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            (grid.changes, grid.editing) = (Changes::default(), None);
+            if !grid.changes.discard() {
+                return false;
+            }
+            grid.editing = None;
             t.refresh(cx);
+            true
         });
+        if !discarded {
+            return;
+        }
+        self._edit = None;
+        if self.reviewing().is_some() {
+            self.close_review(window, cx);
+        }
         self.notice = None;
         cx.notify();
     }
