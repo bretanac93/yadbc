@@ -32,8 +32,10 @@ use std::sync::Arc;
 
 use history_panel::Recorder;
 use workspace::{Back, Workspace};
+use yadbc_core::access::{self, Access};
 use yadbc_core::handoff;
 use yadbc_core::history::{self, History};
+use yadbc_core::{connections, settings};
 use yadbc_core::Pg;
 use yadbc_core::Session;
 
@@ -163,7 +165,7 @@ impl Shell {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let Ok(open) = this.update(cx, |this, _| this.published()) else { break };
-                let sent = cx
+                let (sent, closed) = cx
                     .background_executor()
                     .spawn(async move {
                         let inbox = handoff::inbox();
@@ -172,10 +174,29 @@ impl Shell {
                         if let Err(e) = handoff::publish_open(&inbox, &open) {
                             eprintln!("couldn't list the open connections for agents: {e}");
                         }
-                        handoff::pending(&inbox)
+                        let files = (connections::default_path(), settings::default_path());
+                        let mut closed = None;
+                        let mut sent = handoff::pending(&inbox);
+                        // Agents may have lost the connection since they sent it.
+                        // When the files can't be read, a note waits.
+                        sent.retain(|(path, note)| match access::current(&files.0, &files.1, &note.connection) {
+                            Ok(Some((conn, Access::Disabled))) => {
+                                if std::fs::remove_file(path).is_ok() {
+                                    closed = Some(conn.name);
+                                }
+                                false
+                            }
+                            Ok(_) => true,
+                            Err(_) => false,
+                        });
+                        (sent, closed)
                     })
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
+                    if let Some(name) = closed {
+                        this.notice = Some(format!("Agent SQL for “{name}” was discarded: agents are disabled there.").into());
+                        cx.notify();
+                    }
                     if sent.is_empty() {
                         return;
                     }
@@ -216,7 +237,7 @@ impl Shell {
             window.activate_window();
             return;
         }
-        let saved = yadbc_core::connections::load(&yadbc_core::connections::default_path()).unwrap_or_default().connections;
+        let saved = connections::load(&connections::default_path()).unwrap_or_default().connections;
         let name = saved.iter().find(|c| c.id == connection).map_or("a connection".to_string(), |c| format!("“{}”", c.name));
         let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&connection), &text) {
             Ok(path) => format!("Agent SQL added to “{}” for {name}. Connect to review.", yadbc_core::scripts::name(&path)),

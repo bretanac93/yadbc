@@ -1,10 +1,12 @@
 //! yadbc's MCP server over stdio, for the connections saved in yadbc; run as
 //! `yadbc mcp` or `yadbc-mcp`.
 //!
-//! What an agent may run follows the `agents` setting ([`Guard`]): in the
-//! default mode, reads run in a read-only transaction that is rolled back
-//! (SQLite: the file opened read-only), and SQL that changes anything goes to
-//! the person's scratchpad in the app instead, to review and run.
+//! What an agent may do is set per connection, or by the global setting
+//! ([`access::resolve`]), and read again on every call. By default, reads run
+//! in a read-only transaction that is rolled back (SQLite: the file opened
+//! read-only), and SQL that changes anything goes to the person's scratchpad
+//! in the app instead, to review and run. A connection closed to agents is
+//! never used, and nothing here says it exists.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -12,6 +14,7 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 use yadbc_core::Event;
 use yadbc_core::Session;
+use yadbc_core::access::{self, Access};
 use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
@@ -40,6 +43,15 @@ struct Server {
 struct Pinned {
     connection: Connection,
     database: Option<String>,
+}
+
+/// What a call works on.
+#[derive(Clone, Debug, PartialEq)]
+struct Target {
+    connection: Connection,
+    database: Option<String>,
+    /// Never [`Access::Disabled`]: those can't be chosen.
+    access: Access,
 }
 
 /// Answers MCP requests on stdin until it closes.
@@ -78,11 +90,15 @@ impl Server {
                     "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "yadbc", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": instructions(guard())
+                    "instructions": INSTRUCTIONS
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools(guard())})),
+            "tools/list" => {
+                // Unreadable connections: the tools that run nothing.
+                let most = saved().map_or(Access::Scratchpad, |saved| most(guard(), &saved));
+                Ok(json!({"tools": tools(most)}))
+            }
             "tools/call" => {
                 let args = &params["arguments"];
                 let tool = params["name"].as_str().unwrap_or("");
@@ -127,10 +143,9 @@ impl Server {
         }
     }
 
-    /// The open session for the connection the call means (see [`choose`]),
-    /// on the database the app has it on, connecting on first use.
-    fn session(&mut self, args: &Value) -> Result<&Session, String> {
-        let (conn, database) = self.connection(args)?;
+    /// The open session on `target`, connecting on first use.
+    fn session(&mut self, target: Target) -> Result<&Session, String> {
+        let Target { connection: conn, database, .. } = target;
         let key = (conn.id.clone(), database.clone());
         if self.sessions.get(&key).is_none_or(|(saved, session)| saved != &conn || session.is_closed()) {
             // Keyring errors mean no saved secret; the server then says what it wants.
@@ -147,7 +162,8 @@ impl Server {
 
     fn list_tables(&mut self, args: &Value) -> Result<String, String> {
         let only = args["schema"].as_str();
-        let session = self.session(args)?.clone();
+        let target = self.target(args)?;
+        let session = self.session(target)?.clone();
         let mut out = String::new();
         for schema in self.rt.block_on(session.schema())? {
             if only.is_some_and(|s| s != schema.name) {
@@ -172,17 +188,18 @@ impl Server {
     }
 
     fn run_query(&mut self, args: &Value) -> Result<String, String> {
-        let guard = guard();
-        if guard == Guard::Strict {
-            return Err("yadbc is in strict mode: agents don't run queries. Use add_to_scratchpad; the person runs it.".into());
-        }
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
-        let session = self.session(args)?;
+        let target = self.target(args)?;
+        let access = target.access;
+        if access < Access::ReadOnly {
+            return Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", target.connection.name));
+        }
+        let session = self.session(target)?;
         if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
             return Err("Run one statement at a time.".into());
         }
-        let query = if guard == Guard::Off { session.query(sql) } else { session.query_read_only(sql) };
+        let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
         let (mut results, mut stopped) = (Vec::<Value>::new(), false);
         while let Ok(ev) = query.events.recv_blocking() {
             match ev {
@@ -208,7 +225,7 @@ impl Server {
                 // Our own stop at max_rows: the rows so far are the answer.
                 Event::Canceled | Event::Error { .. } if stopped => break,
                 Event::Canceled => return Err("Canceled.".into()),
-                Event::Error { message, .. } if guard == Guard::Reads => {
+                Event::Error { message, .. } if access < Access::ReadWrite => {
                     return Err(format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)"));
                 }
                 Event::Error { message, .. } => return Err(message),
@@ -222,7 +239,7 @@ impl Server {
     /// starts the app if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Give the sql to add.")?;
-        let (conn, database) = self.connection(args)?;
+        let Target { connection: conn, database, .. } = self.target(args)?;
         let text = handoff::entry(&self.client, args["title"].as_str(), sql);
         let inbox = handoff::inbox();
         let open = handoff::open_in_app(&inbox);
@@ -260,19 +277,36 @@ fn guard() -> Guard {
     settings::load(&settings::default_path()).agents
 }
 
+/// The saved connections, read on each call. The parser's message quotes the
+/// file, which can name connections closed to agents, so it stays here.
+fn saved() -> Result<Vec<Connection>, String> {
+    connections::load(&connections::default_path()).map(|saved| saved.connections).map_err(|e| {
+        eprintln!("couldn't read the saved connections: {e}");
+        "The saved connections couldn't be read. Opening yadbc shows why.".to_string()
+    })
+}
+
+/// The most agents may do on any connection. With none saved, what a new one
+/// would allow.
+fn most(guard: Guard, saved: &[Connection]) -> Access {
+    saved.iter().map(|c| access::resolve(guard, c)).max().unwrap_or(guard.into())
+}
+
 impl Server {
-    /// The connection a call means and its database, which later calls
-    /// that name none keep to.
-    fn connection(&mut self, args: &Value) -> Result<(Connection, Option<String>), String> {
-        let saved = connections::load(&connections::default_path())?.connections;
+    /// The connection a call means, its database and what the agent may do
+    /// there, which later calls that name none keep to.
+    fn target(&mut self, args: &Value) -> Result<Target, String> {
+        let (guard, saved) = (guard(), saved()?);
+        // Closed to agents or deleted since: its sessions close too.
+        self.sessions.retain(|(id, _), _| saved.iter().any(|c| c.id == *id && access::resolve(guard, c) > Access::Disabled));
         let open = handoff::open_in_app(&handoff::inbox());
-        let (conn, database) = choose(requested(args)?, self.pinned.as_ref(), &saved, &open)?;
-        self.pinned = Some(Pinned { connection: conn.clone(), database: database.clone() });
-        self.used = Some(match &database {
-            Some(d) => format!("{}, database {d}", conn.name),
-            None => conn.name.clone(),
+        let target = choose(requested(args)?, self.pinned.as_ref(), guard, &saved, &open)?;
+        self.pinned = Some(Pinned { connection: target.connection.clone(), database: target.database.clone() });
+        self.used = Some(match &target.database {
+            Some(d) => format!("{}, database {d}", target.connection.name),
+            None => target.connection.name.clone(),
         });
-        Ok((conn, database))
+        Ok(target)
     }
 }
 
@@ -285,39 +319,57 @@ fn requested(args: &Value) -> Result<Option<&str>, String> {
     }
 }
 
+const NONE_AVAILABLE: &str = "No connections are available to agents. In the yadbc app, add one or allow agents on one.";
+
 /// Which saved connection a call means: the one it names; else the one this
 /// agent last used; else the one showing in the app; else the only one open
 /// there; else the only one saved. With it, the database: the pinned one, or
 /// the one the app has switched it to.
+///
+/// Connections closed to agents are left out before any of that, and errors
+/// read the same as if they weren't saved.
 fn choose(
     asked: Option<&str>,
     pinned: Option<&Pinned>,
+    guard: Guard,
     saved: &[Connection],
     open: &[handoff::Open],
-) -> Result<(Connection, Option<String>), String> {
-    // Open connections since deleted from the saved list don't count.
-    let open: Vec<(&Connection, &handoff::Open)> = open.iter().filter_map(|o| Some((saved.iter().find(|c| c.id == o.id)?, o))).collect();
-    let with_database = |c: &Connection| (c.clone(), open.iter().find(|(s, _)| s.id == c.id).and_then(|(_, o)| o.database.clone()));
+) -> Result<Target, String> {
+    let usable: Vec<&Connection> = saved.iter().filter(|c| access::resolve(guard, c) > Access::Disabled).collect();
+    if usable.is_empty() {
+        return Err(NONE_AVAILABLE.into());
+    }
+    let names = || usable.iter().map(|c| format!("{:?}", c.name)).collect::<Vec<_>>().join(", ");
+    let target = |c: &Connection, database: Option<String>| Target { connection: c.clone(), database, access: access::resolve(guard, c) };
+    let as_open = |c: &Connection| target(c, open.iter().find(|o| o.id == c.id).and_then(|o| o.database.clone()));
     if let Some(name) = asked {
-        let found = saved.iter().find(|c| c.name == name);
-        return found.map(with_database).ok_or_else(|| format!("No connection named {name:?}. Saved: {}", names(saved)));
+        let found = usable.iter().find(|c| c.name == name);
+        return found.map(|c| as_open(c)).ok_or_else(|| format!("No connection named {name:?}. Available: {}", names()));
     }
     if let Some(pin) = pinned {
-        if !saved.contains(&pin.connection) {
-            return Err(format!("The last connection changed or was deleted. Name a connection from list_connections. Saved: {}", names(saved)));
-        }
-        return Ok((pin.connection.clone(), pin.database.clone()));
+        // Changing only what agents may do keeps the pin: it's still the same database.
+        let same = |c: &Connection| Connection { agents: c.agents, ..pin.connection.clone() } == *c;
+        return match usable.iter().find(|c| same(c)) {
+            Some(c) => Ok(target(c, pin.database.clone())),
+            None => Err(format!("The last connection changed or is no longer available. Name a connection from list_connections. Available: {}", names())),
+        };
     }
-    if let Some((c, _)) = open.iter().find(|(_, o)| o.active) {
-        return Ok(with_database(c));
+    // Open connections since deleted from the saved list don't count.
+    let showing = open.iter().find(|o| o.active).and_then(|o| saved.iter().find(|c| c.id == o.id));
+    if let Some(showing) = showing {
+        return match usable.iter().find(|c| c.id == showing.id) {
+            Some(c) => Ok(as_open(c)),
+            // The person is looking at a connection closed to agents: ask,
+            // since another one is probably not the one they mean.
+            None => Err(format!("Give a connection. Available: {}", names())),
+        };
     }
-    match (open.as_slice(), saved) {
-        ([(c, _)], _) => Ok(with_database(c)),
-        ([], [c]) => Ok(with_database(c)),
-        ([], []) => Err("No saved connections. Add them in the yadbc app.".into()),
-        ([], _) => Err(format!("Give a connection: yadbc has none open. Saved: {}", names(saved))),
+    let open: Vec<&Connection> = usable.iter().copied().filter(|c| open.iter().any(|o| o.id == c.id)).collect();
+    match (open.as_slice(), usable.as_slice()) {
+        ([c], _) | ([], [c]) => Ok(as_open(c)),
+        ([], _) => Err(format!("Give a connection: yadbc has none open. Available: {}", names())),
         (many, _) => {
-            let open: Vec<String> = many.iter().map(|(c, _)| format!("{:?}", c.name)).collect();
+            let open: Vec<String> = many.iter().map(|c| format!("{:?}", c.name)).collect();
             Err(format!("Give a connection: several are open in yadbc and none is showing: {}", open.join(", ")))
         }
     }
@@ -342,38 +394,23 @@ fn start(app: &std::path::Path) -> std::io::Result<()> {
     yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))
 }
 
-fn instructions(guard: Guard) -> &'static str {
-    match guard {
-        Guard::Strict => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables. Queries don't run here: write them with add_to_scratchpad, and the person runs them in yadbc."
-        }
-        Guard::Reads => {
-            "Reads the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables, then run_query, which can't change anything. For SQL that changes data or schema, use add_to_scratchpad: the person reviews and runs it in yadbc."
-        }
-        Guard::Off => {
-            "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. Then list_tables, then run_query, which runs anything, writes included: be careful, and name the connection for writes. add_to_scratchpad leaves SQL for the person to run instead."
-        }
-    }
-}
-
-fn names(conns: &[Connection]) -> String {
-    conns.iter().map(|c| format!("{:?}", c.name)).collect::<Vec<_>>().join(", ")
-}
+/// Sent once, when the client connects, so it can't say what each connection
+/// allows: that differs between them and changes under a running client.
+const INSTRUCTIONS: &str = "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. It also says what you may do on each. Scratchpad only: list_tables works, but queries don't run; write them with add_to_scratchpad, and the person runs them in yadbc. Read only: run_query works too, and can't change anything; for SQL that changes data or schema, use add_to_scratchpad. Read and write: run_query runs anything, writes included, so be careful, and name the connection for writes.";
 
 fn list_connections() -> Result<String, String> {
-    let conns = connections::load(&connections::default_path())?.connections;
-    Ok(describe(&conns, &handoff::open_in_app(&handoff::inbox())))
+    Ok(describe(guard(), &saved()?, &handoff::open_in_app(&handoff::inbox())))
 }
 
-/// One line per saved connection, saying which are open in the app and
-/// which one is showing: the one a call without a connection uses.
-fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
-    if conns.is_empty() {
-        return "No saved connections. Add them in the yadbc app.".into();
-    }
-    conns
+/// One line per connection agents can use, saying what they may do on it,
+/// whether it's open in the app and whether it's the one showing: the one a
+/// call without a connection uses.
+fn describe(guard: Guard, saved: &[Connection], open: &[handoff::Open]) -> String {
+    let lines: Vec<String> = saved
         .iter()
-        .map(|c| {
+        .map(|c| (c, access::resolve(guard, c)))
+        .filter(|(_, access)| *access > Access::Disabled)
+        .map(|(c, access)| {
             let line = match (&c.kind, c.kind.server()) {
                 (_, Some(s)) => {
                     let via = if s.ssh.is_some() { ", through SSH" } else { "" };
@@ -382,6 +419,7 @@ fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
                 (Kind::Sqlite { path }, None) => format!("{}: SQLite, {path}", c.name),
                 (_, None) => format!("{}: {}", c.name, c.kind.label()),
             };
+            let line = format!("{line} [{}]", access.label().to_lowercase());
             match open.iter().find(|o| o.id == c.id) {
                 None => line,
                 Some(o) => {
@@ -391,16 +429,17 @@ fn describe(conns: &[Connection], open: &[handoff::Open]) -> String {
                 }
             }
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    if lines.is_empty() { NONE_AVAILABLE.into() } else { lines.join("\n") }
 }
 
-fn tools(guard: Guard) -> Value {
+/// The tools to offer when `most` is the most any connection allows.
+fn tools(most: Access) -> Value {
     let connection = json!({"type": "string", "description": "A connection's name, as list_connections gives it. Left out: the one you last used, or at first the one showing in yadbc."});
     let mut tools = vec![
         json!({
             "name": "list_connections",
-            "description": "The database connections saved in yadbc: name, kind, where it points, and whether it's open in the yadbc app and showing there.",
+            "description": "The database connections saved in yadbc: name, kind, where it points, what you may do there, and whether it's open in the yadbc app and showing there.",
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": true}
         }),
@@ -426,13 +465,16 @@ fn tools(guard: Guard) -> Value {
             "annotations": {"readOnlyHint": read_only, "destructiveHint": !read_only}
         })
     };
-    match guard {
-        Guard::Strict => {}
-        Guard::Reads => tools.push(run(
-            "Runs one SQL statement that can't change anything (Postgres, MySQL: in a read-only transaction, rolled back; SQLite: the file opened read-only). For changes, use add_to_scratchpad.",
+    match most {
+        Access::Disabled | Access::Scratchpad => {}
+        Access::ReadOnly => tools.push(run(
+            "Runs one SQL statement that can't change anything (Postgres, MySQL: in a read-only transaction, rolled back; SQLite: the file opened read-only), on connections list_connections marks read only. For changes, use add_to_scratchpad.",
             true,
         )),
-        Guard::Off => tools.push(run("Runs one SQL statement, writes and schema changes included: they take effect at once.", false)),
+        Access::ReadWrite => tools.push(run(
+            "Runs one SQL statement. On connections list_connections marks read and write, writes and schema changes take effect at once; on read only ones it can't change anything, so use add_to_scratchpad for changes.",
+            false,
+        )),
     }
     tools.push(json!({
         "name": "add_to_scratchpad",
@@ -451,23 +493,36 @@ fn tools(guard: Guard) -> Value {
 mod tests {
     use super::*;
 
-    fn names(guard: Guard) -> Vec<String> {
-        tools(guard).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    fn names(most: Access) -> Vec<String> {
+        tools(most).as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
     }
 
     #[test]
-    fn each_mode_offers_its_tools() {
-        assert_eq!(names(Guard::Strict), ["list_connections", "list_tables", "add_to_scratchpad"]);
-        assert_eq!(names(Guard::Reads), ["list_connections", "list_tables", "run_query", "add_to_scratchpad"]);
-        let off = tools(Guard::Off);
-        let run = off.as_array().unwrap().iter().find(|t| t["name"] == "run_query").unwrap();
-        assert_eq!(run["annotations"]["destructiveHint"], true);
+    fn the_tools_fit_the_most_any_connection_allows() {
+        assert_eq!(names(Access::Disabled), ["list_connections", "list_tables", "add_to_scratchpad"]);
+        assert_eq!(names(Access::Scratchpad), names(Access::Disabled));
+        assert_eq!(names(Access::ReadOnly), ["list_connections", "list_tables", "run_query", "add_to_scratchpad"]);
+        for (most, destructive) in [(Access::ReadOnly, false), (Access::ReadWrite, true)] {
+            let tools = tools(most);
+            let run = tools.as_array().unwrap().iter().find(|t| t["name"] == "run_query").unwrap();
+            assert_eq!(run["annotations"], json!({"readOnlyHint": !destructive, "destructiveHint": destructive}));
+        }
+        let (prod, mut local) = (with("prod", Some(Access::Disabled)), with("local", Some(Access::ReadWrite)));
+        assert_eq!(most(Guard::Strict, &[prod.clone(), local.clone()]), Access::ReadWrite, "one writable connection is enough");
+        local.read_only = true;
+        assert_eq!(most(Guard::Off, &[prod.clone(), local]), Access::ReadOnly);
+        assert_eq!(most(Guard::Off, &[prod]), Access::Disabled);
+        assert_eq!(most(Guard::Reads, &[]), Access::ReadOnly);
         assert_eq!(client_label("claude-code"), "Claude Code");
         assert_eq!(client_label("some-new-client"), "some-new-client");
     }
 
     fn saved(id: &str) -> Connection {
-        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, group: None, kind: Kind::Sqlite { path: format!("/{id}.db") } }
+        Connection { id: id.into(), ..Connection::new(format!("{id}-prod"), Kind::Sqlite { path: format!("/{id}.db") }) }
+    }
+
+    fn with(id: &str, agents: Option<Access>) -> Connection {
+        Connection { agents, ..saved(id) }
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {
@@ -475,7 +530,43 @@ mod tests {
     }
 
     fn chosen(asked: Option<&str>, saved: &[Connection], open: &[handoff::Open]) -> Result<(String, Option<String>), String> {
-        choose(asked, None, saved, open).map(|(c, d)| (c.name, d))
+        choose(asked, None, Guard::Reads, saved, open).map(|t| (t.connection.name, t.database))
+    }
+
+    #[test]
+    fn a_disabled_connection_is_never_chosen_or_named() {
+        let all = [with("secret", Some(Access::Disabled)), saved("billing"), saved("orders")];
+        let hidden = |result: Result<Target, String>| {
+            let e = result.unwrap_err();
+            assert!(!e.contains("secret-prod"), "{e}");
+            e
+        };
+        let pick = |asked, pin: Option<&Pinned>, saved: &[Connection], open: &[handoff::Open]| choose(asked, pin, Guard::Off, saved, open);
+        // By name: the same answer as for one that was never saved.
+        let e = hidden(pick(Some("secret-prod"), None, &all, &[]).map_err(|e| e.replace("No connection named \"secret-prod\"", "")));
+        assert_eq!(e, ". Available: \"billing-prod\", \"orders-prod\"");
+        // Pinned while it was still allowed.
+        let pin = Pinned { connection: saved("secret"), database: None };
+        hidden(pick(None, Some(&pin), &all, &[]));
+        // Showing: asks, rather than falling back to the other one open.
+        hidden(pick(None, None, &all, &[open("secret", None, true), open("billing", None, false)]));
+        // The only one open, with others to choose from.
+        hidden(pick(None, None, &all, &[open("secret", None, false)]));
+        // The only one saved.
+        assert_eq!(hidden(pick(None, None, &all[..1], &[open("secret", None, true)])), NONE_AVAILABLE);
+        assert_eq!(hidden(pick(Some("secret-prod"), None, &all[..1], &[])), NONE_AVAILABLE);
+        // Beside a single other one, that one is the only choice.
+        assert_eq!(pick(None, None, &all[..2], &[]).unwrap().connection.id, "billing");
+        assert_eq!(pick(None, None, &all, &[open("secret", None, false), open("billing", None, false)]).unwrap().connection.id, "billing");
+    }
+
+    #[test]
+    fn a_pin_survives_an_access_change_and_follows_it() {
+        let pin = Pinned { connection: saved("billing"), database: Some("archive".into()) };
+        for access in [Access::Scratchpad, Access::ReadOnly, Access::ReadWrite] {
+            let got = choose(None, Some(&pin), Guard::Reads, &[with("billing", Some(access)), saved("orders")], &[]).unwrap();
+            assert_eq!((got.connection.id.as_str(), got.database.as_deref(), got.access), ("billing", Some("archive"), access));
+        }
     }
 
     #[test]
@@ -484,16 +575,16 @@ mod tests {
         let pin = Pinned { connection: saved("billing"), database: Some("archive".into()) };
         // The person clicked over to orders since: the agent stays put.
         let app = [open("billing", None, false), open("orders", None, true)];
-        let got = choose(None, Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
+        let got = choose(None, Some(&pin), Guard::Reads, &all, &app).map(|t| (t.connection.name, t.database));
         assert_eq!(got, Ok(("billing-prod".into(), Some("archive".into()))));
         // Naming one still wins.
-        let got = choose(Some("orders-prod"), Some(&pin), &all, &app).map(|(c, d)| (c.name, d));
+        let got = choose(Some("orders-prod"), Some(&pin), Guard::Reads, &all, &app).map(|t| (t.connection.name, t.database));
         assert_eq!(got, Ok(("orders-prod".into(), None)));
-        assert!(choose(None, Some(&pin), &all[1..], &app).is_err());
+        assert!(choose(None, Some(&pin), Guard::Reads, &all[1..], &app).is_err());
         let mut edited = all.clone();
         edited[0].kind = Kind::Sqlite { path: "/other.db".into() };
-        assert!(choose(None, Some(&pin), &edited, &app).is_err());
-        assert_eq!(choose(Some("orders-prod"), Some(&pin), &all[1..], &app).unwrap().0, all[1]);
+        assert!(choose(None, Some(&pin), Guard::Reads, &edited, &app).is_err());
+        assert_eq!(choose(Some("orders-prod"), Some(&pin), Guard::Reads, &all[1..], &app).unwrap().connection, all[1]);
     }
 
     #[test]
@@ -530,18 +621,19 @@ mod tests {
         let e = chosen(None, &all, &picking).unwrap_err();
         assert!(e.contains("several are open") && e.contains("\"orders-prod\""), "{e}");
         assert!(chosen(None, &all, &[]).unwrap_err().contains("none open"));
-        assert!(chosen(None, &[], &[]).unwrap_err().contains("No saved connections"));
+        assert!(chosen(None, &[], &[]).unwrap_err().contains("No connections are available"));
         // Open but deleted since: not a choice.
         assert!(chosen(None, &all, &[open("gone", None, true), open("billing", None, false)]).is_ok_and(|(n, _)| n == "billing-prod"));
     }
 
     #[test]
     fn the_list_marks_what_is_open_and_showing() {
-        let all = [saved("billing"), saved("orders")];
-        let text = describe(&all, &[open("billing", Some("archive"), false), open("orders", None, true)]);
+        let all = [saved("billing"), with("orders", Some(Access::ReadWrite)), with("secret", Some(Access::Disabled))];
+        let text = describe(Guard::Reads, &all, &[open("billing", Some("archive"), false), open("orders", None, true), open("secret", None, false)]);
         assert_eq!(
             text,
-            "billing-prod: SQLite, /billing.db [open in yadbc on database archive]\norders-prod: SQLite, /orders.db [open in yadbc, showing]"
+            "billing-prod: SQLite, /billing.db [read only] [open in yadbc on database archive]\norders-prod: SQLite, /orders.db [read and write] [open in yadbc, showing]"
         );
+        assert_eq!(describe(Guard::Reads, &all[2..], &[]), describe(Guard::Reads, &[], &[]), "all disabled reads as none saved");
     }
 }

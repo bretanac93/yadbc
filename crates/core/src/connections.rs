@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::access::Access;
 use crate::ssh::SshSettings;
 use crate::{ClientCert, Trust};
 
@@ -21,6 +22,9 @@ pub struct Connection {
     /// The [`Group`] it is filed under, by id; `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// What AI agents may do here; `None` follows the global setting.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "Access::read")]
+    pub agents: Option<Access>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -124,7 +128,7 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, agents: None, kind }
     }
 }
 
@@ -325,6 +329,28 @@ mod tests {
         let text = "[[connection]]\nid = \"1\"\nname = \"x\"\ngroup = \"gone\"\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
         std::fs::write(&path, text).unwrap();
         assert_eq!(load(&path).unwrap().connections[0].group, None);
+    }
+
+    #[test]
+    fn an_unknown_agent_access_shuts_agents_out_and_spares_the_rest() {
+        let path = tmp("agent-access");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entry = |id: &str, agents: &str| format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\n{agents}driver = \"sqlite\"\npath = \"/a.db\"\n");
+        let known = [("disabled", Access::Disabled), ("scratchpad", Access::Scratchpad), ("read-only", Access::ReadOnly), ("read-write", Access::ReadWrite)];
+        for (text, access) in known {
+            let file = entry("1", &format!("agents = \"{text}\"\n"));
+            std::fs::write(&path, &file).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(saved.connections[0].agents, Some(access));
+            save(&path, &saved).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap().replace("\n\n", "\n"), file);
+        }
+        for bad in ["\"readwrite\"", "\"Read-Write\"", "\"\"", "true", "3", "[\"read-write\"]", "{ read-write = 1 }"] {
+            std::fs::write(&path, entry("1", &format!("agents = {bad}\n")) + &entry("2", "")).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!(saved.connections[0].agents, Some(Access::Disabled), "{bad}");
+            assert_eq!(saved.connections[1].agents, None);
+        }
     }
 
     fn with_two_groups() -> (Saved, String, String) {

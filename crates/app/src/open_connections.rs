@@ -17,12 +17,13 @@ pub enum Destination {
 }
 
 /// A saved id survives edits to the server, database and read-only setting.
-/// Filing it under another group changes nothing about the session.
+/// Filing it under another group, or changing what agents may do, changes
+/// nothing about the session.
 pub fn destination<'a>(open: impl Iterator<Item = Option<&'a Connection>>, saved: Option<&Connection>) -> Destination {
     let Some(saved) = saved else { return Destination::New };
     for (i, current) in open.enumerate() {
         if let Some(current) = current && current.id == saved.id {
-            let same = Connection { group: saved.group.clone(), ..current.clone() } == *saved;
+            let same = Connection { group: saved.group.clone(), agents: saved.agents, ..current.clone() } == *saved;
             return if same { Destination::Activate(i) } else { Destination::Replace(i) };
         }
     }
@@ -128,6 +129,8 @@ mod tests {
         assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1));
         saved.group = Some("shop".into());
         assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1), "moved to a group");
+        saved.agents = Some(yadbc_core::access::Access::Disabled);
+        assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1), "closed to agents");
         saved.read_only = true;
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
         saved.read_only = false;

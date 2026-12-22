@@ -1,0 +1,131 @@
+//! What AI agents may do on each saved connection.
+
+use std::path::Path;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::connections::{self, Connection};
+use crate::settings::{self, Guard};
+
+/// What agents may do on a connection, from least to most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Access {
+    /// Agents can't use the connection or learn that it exists.
+    Disabled,
+    /// Agents see its tables; all SQL goes to the scratchpad for the person to run.
+    Scratchpad,
+    /// Reads run too, in a read-only transaction.
+    ReadOnly,
+    /// Anything runs, writes included.
+    ReadWrite,
+}
+
+impl Access {
+    pub const ALL: [Access; 4] = [Access::Disabled, Access::Scratchpad, Access::ReadOnly, Access::ReadWrite];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Access::Disabled => "Disabled",
+            Access::Scratchpad => "Scratchpad only",
+            Access::ReadOnly => "Read only",
+            Access::ReadWrite => "Read and write",
+        }
+    }
+
+    /// Reads a connection's own value. One this version doesn't know shuts
+    /// agents out: failing instead would make every connection unreadable.
+    pub(crate) fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Self>, D::Error> {
+        let value = toml::Value::deserialize(d)?;
+        Ok(Some(value.try_into().unwrap_or(Access::Disabled)))
+    }
+}
+
+impl From<Guard> for Access {
+    fn from(guard: Guard) -> Self {
+        match guard {
+            Guard::Strict => Access::Scratchpad,
+            Guard::Reads => Access::ReadOnly,
+            Guard::Off => Access::ReadWrite,
+        }
+    }
+}
+
+/// What agents may do on `connection`: its own value if it has one, whether
+/// that is more or less than the global setting, else the global setting.
+/// A read-only connection never allows writes.
+pub fn resolve(global: Guard, connection: &Connection) -> Access {
+    let access = connection.agents.unwrap_or(global.into());
+    if connection.read_only { access.min(Access::ReadOnly) } else { access }
+}
+
+/// The saved connection `id` and what agents may do on it, as the files say
+/// now; `None` if it was deleted. Blocking: call off the UI thread.
+///
+/// # Errors
+/// When the connections file can't be read. Treat that as no access.
+pub fn current(connections: &Path, settings: &Path, id: &str) -> Result<Option<(Connection, Access)>, String> {
+    let global = settings::load(settings).agents;
+    let saved = connections::load(connections)?.connections;
+    Ok(saved.into_iter().find(|c| c.id == id).map(|c| {
+        let access = resolve(global, &c);
+        (c, access)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::Kind;
+
+    #[test]
+    fn a_connection_overrides_the_setting_and_read_only_caps_both() {
+        use Access::*;
+        let table = [
+            // global, the connection's own, on a writable connection, on a read-only one
+            (Guard::Strict, None, Scratchpad, Scratchpad),
+            (Guard::Reads, None, ReadOnly, ReadOnly),
+            (Guard::Off, None, ReadWrite, ReadOnly),
+            (Guard::Strict, Some(Disabled), Disabled, Disabled),
+            (Guard::Reads, Some(Disabled), Disabled, Disabled),
+            (Guard::Off, Some(Disabled), Disabled, Disabled),
+            (Guard::Strict, Some(Scratchpad), Scratchpad, Scratchpad),
+            (Guard::Reads, Some(Scratchpad), Scratchpad, Scratchpad),
+            (Guard::Off, Some(Scratchpad), Scratchpad, Scratchpad),
+            (Guard::Strict, Some(ReadOnly), ReadOnly, ReadOnly),
+            (Guard::Reads, Some(ReadOnly), ReadOnly, ReadOnly),
+            (Guard::Off, Some(ReadOnly), ReadOnly, ReadOnly),
+            (Guard::Strict, Some(ReadWrite), ReadWrite, ReadOnly),
+            (Guard::Reads, Some(ReadWrite), ReadWrite, ReadOnly),
+            (Guard::Off, Some(ReadWrite), ReadWrite, ReadOnly),
+        ];
+        let mut conn = Connection::new("x".into(), Kind::Sqlite { path: "/x.db".into() });
+        for (global, own, writable, read_only) in table {
+            conn.agents = own;
+            for (flag, expected) in [(false, writable), (true, read_only)] {
+                conn.read_only = flag;
+                assert_eq!(resolve(global, &conn), expected, "{global:?}, {own:?}, read-only: {flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn current_follows_the_files() {
+        let dir = std::env::temp_dir().join(format!("yadbc-access-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (conns, prefs) = (dir.join("connections.toml"), dir.join("settings.toml"));
+        let now = |id: &str| current(&conns, &prefs, id).map(|found| found.map(|(_, access)| access));
+        let entry = "[[connection]]\nid = \"1\"\nname = \"x\"\ndriver = \"sqlite\"\npath = \"/x.db\"\n";
+        std::fs::write(&conns, entry).unwrap();
+        assert_eq!(now("1"), Ok(Some(Access::ReadOnly)), "no settings file: the default");
+        std::fs::write(&prefs, "agents = \"off\"\n").unwrap();
+        assert_eq!(now("1"), Ok(Some(Access::ReadWrite)));
+        std::fs::write(&conns, format!("{entry}agents = \"disabled\"\n")).unwrap();
+        assert_eq!(now("1"), Ok(Some(Access::Disabled)));
+        assert_eq!(now("2"), Ok(None));
+        std::fs::write(&conns, "[[connection]").unwrap();
+        assert!(now("1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
