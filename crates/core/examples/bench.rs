@@ -5,7 +5,7 @@
 
 use std::time::Instant;
 
-use yadbc_core::{Event, ResultSet, Session};
+use yadbc_core::{Event, Session};
 
 /// Mixed columns, like a real table: ints, text of varied length, a timestamp,
 /// a numeric, a boolean, and some NULLs.
@@ -39,7 +39,7 @@ fn run(label: &str, session: &Session, sql: &str) {
     let (mut rs, mut first, mut chunks) = (None, None, 0);
     while let Ok(ev) = query.events.recv_blocking() {
         match ev {
-            Event::Columns { names, masked } => rs = Some(ResultSet::new(names, masked)),
+            Event::Columns(empty) => rs = Some(empty),
             Event::Rows(chunk) => {
                 first.get_or_insert_with(|| start.elapsed());
                 chunks += 1;

@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::result::{Chunk, Event};
+use crate::result::{Chunk, Event, ResultSet};
 use crate::tls::Tls;
 use crate::{Receiver, Sender};
 
@@ -91,7 +91,7 @@ impl Sink {
     pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
         self.flush();
         self.chunk = Chunk::new(names.len());
-        self.tx.send_blocking(Event::Columns { names, masked }).is_ok() && !self.stopped()
+        self.tx.send_blocking(Event::Columns(ResultSet::new(names, masked))).is_ok() && !self.stopped()
     }
 
     /// Call after each full row.

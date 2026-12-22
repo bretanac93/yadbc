@@ -5,6 +5,7 @@ pub(crate) mod schema;
 pub(crate) mod structure;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -58,6 +59,19 @@ pub struct Pg {
     /// A connection to look at the tables from, kept while this one's open
     /// transaction hides what it changed.
     aside: Arc<tokio::sync::Mutex<Option<Arc<tokio_postgres::Client>>>>,
+    /// Set once SQL may have switched roles, with rules on: the new one may not
+    /// see the catalog, so preparing could fail and abort an open transaction.
+    other_role: Arc<AtomicBool>,
+}
+
+/// What it takes to mask one query's results.
+struct Masking {
+    read: Statement,
+    /// `None` when it may be out of date: everything is masked.
+    known: Option<Arc<Known<Attribute>>>,
+    origins: Vec<Option<Attribute>>,
+    /// Whether schema changes made here may not be known yet.
+    pending: bool,
 }
 
 /// A table's column: the table's oid and the column's number.
@@ -194,7 +208,6 @@ impl Pg {
     async fn refresh_masks(&self) -> Result<(), String> {
         let changes = self.masks.changes();
         let mut aside = self.aside.lock().await;
-        let waited = aside.is_some();
         let client = match &*aside {
             Some(client) if !client.is_closed() => client.clone(),
             _ => aside.insert(self.connect_again(None).await?.client).clone(),
@@ -205,11 +218,7 @@ impl Pg {
         }
         let known = load(&client, &self.masks.rules).await;
         *aside = None;
-        // Other tabs may have looked before that transaction ended.
-        if waited {
-            self.masks.changed();
-        }
-        self.masks.set(if waited { self.masks.changes() } else { changes }, known);
+        self.masks.set(changes, known);
         Ok(())
     }
 
@@ -225,13 +234,22 @@ impl Pg {
         }
     }
 
-    /// What `sql`'s columns show, and how certain that is. Query results don't say
-    /// over the simple protocol, but preparing the statement does. Several
-    /// statements can't be prepared, and trying would abort an open transaction,
-    /// so theirs stay unknown; so do any with a `;` inside.
-    async fn origins(&self, sql: &str) -> Result<(Statement, Vec<Option<Attribute>>), tokio_postgres::Error> {
-        let mut read = Statement::read(sql);
+    /// What `sql`'s columns show. Query results don't say over the simple protocol,
+    /// but preparing the statement does. Several statements can't be prepared, and
+    /// trying would abort an open transaction, so theirs stay unknown; so do any
+    /// with a `;` inside.
+    async fn masking(&self, sql: &str) -> Result<Masking, tokio_postgres::Error> {
+        let read = Statement::read(sql);
+        if mask::changes_role(sql, &read.words) {
+            self.other_role.store(true, Ordering::Relaxed);
+        }
+        if self.other_role.load(Ordering::Relaxed) {
+            return Ok(Masking { read, known: None, origins: vec![], pending: true });
+        }
         self.catch_up().await;
+        // A transaction still open on this connection may have changed the schema.
+        // Whatever this statement is, `commit` included, others look again after it.
+        let pending = self.masks.is_stale();
         let mut origins = vec![];
         // If the catalog can't be read, nor could `prepare` look up types in it.
         if let Some(known) = self.masks.known()
@@ -244,8 +262,7 @@ impl Pg {
                 self.catch_up().await;
             }
         }
-        read.uncertain |= self.masks.is_stale();
-        Ok((read, origins))
+        Ok(Masking { read, known: self.masks.known(), origins, pending })
     }
 
     pub(crate) fn has_masks(&self) -> bool {
@@ -303,7 +320,7 @@ impl Pg {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, masks: Masks::default(), pid: None, aside: Arc::default() })
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, masks: Masks::default(), pid: None, aside: Arc::default(), other_role: Arc::default() })
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -349,7 +366,7 @@ impl Pg {
                 let client = &this.client;
                 use futures_util::StreamExt;
                 use tokio_postgres::SimpleQueryMessage::*;
-                let masking = if this.has_masks() { Some(this.origins(&sql).await?) } else { None };
+                let masking = if this.has_masks() { Some(this.masking(&sql).await?) } else { None };
                 if read_only {
                     // Preparing refuses more than one statement. The `select 1` takes the
                     // snapshot, after which `set transaction read write` is an error.
@@ -368,9 +385,9 @@ impl Pg {
                             CommandComplete(n) => affected = n,
                             RowDescription(cols) => {
                                 has_columns = true;
-                                let masked = masking.as_ref().map_or_else(Vec::new, |(read, origins)| {
-                                    let columns: Vec<_> = cols.iter().enumerate().map(|(i, c)| (c.name().to_owned(), origins.get(i).copied().flatten())).collect();
-                                    mask::masked(this.masks.known().as_deref(), read, &columns)
+                                let masked = masking.as_ref().map_or_else(Vec::new, |m| {
+                                    let columns: Vec<_> = cols.iter().enumerate().map(|(i, c)| (c.name().to_owned(), m.origins.get(i).copied().flatten())).collect();
+                                    mask::masked(m.known.as_deref(), &m.read, &columns)
                                 });
                                 if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect(), masked) {
                                     break;
@@ -394,7 +411,7 @@ impl Pg {
                 if read_only {
                     let _ = client.batch_execute("rollback").await;
                 }
-                if masking.is_some_and(|(read, _)| read.changes_schema()) {
+                if masking.is_some_and(|m| m.pending || m.read.changes_schema()) {
                     this.masks.changed();
                 }
                 result

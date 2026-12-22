@@ -35,6 +35,20 @@ pub struct Mysql {
     /// Set when the connection is lost: queries need a new session.
     closed: Arc<AtomicBool>,
     masks: Masks<Name>,
+    /// Set once this session may have a temporary table, with rules on: only it can
+    /// see those, so what a computed column reads isn't certain any more.
+    temporary: Arc<AtomicBool>,
+}
+
+/// What it takes to mask one query's results.
+struct Masking {
+    read: Statement,
+    /// `None` when it may be out of date: everything is masked.
+    known: Option<Arc<Known<Name>>>,
+    /// The SQL may read something it doesn't name, so origins can't be trusted.
+    indirect: bool,
+    /// This session may have a temporary table.
+    temporary: bool,
 }
 
 /// The server's message and code, as the `mysql` client shows them.
@@ -146,6 +160,7 @@ impl Mysql {
                 read_only: false,
                 closed: Arc::new(AtomicBool::new(false)),
                 masks: Masks::default(),
+                temporary: Arc::default(),
             })
         });
         task.await.map_err(|e| e.to_string())?
@@ -309,10 +324,16 @@ impl Mysql {
             let result = RT.block_on(async {
                 let mut conn = this.conn.lock().await;
                 let masking = if this.has_masks() {
-                    let mut read = Statement::read(&text);
+                    let read = Statement::read(&text);
                     this.catch_up().await;
-                    read.uncertain |= this.masks.is_stale();
-                    Some((read, this.masks.known()))
+                    // A procedure may make one too.
+                    if ["temporary", "call", "execute"].iter().any(|w| read.words.contains(*w)) {
+                        this.temporary.store(true, Ordering::Relaxed);
+                    }
+                    let temporary = this.temporary.load(Ordering::Relaxed);
+                    let indirect = read.uncertain;
+                    let read = Statement { uncertain: indirect || temporary, ..read };
+                    Some(Masking { read, known: this.masks.known(), indirect, temporary })
                 } else {
                     None
                 };
@@ -334,10 +355,11 @@ impl Mysql {
                         let kinds: Vec<Cell> = columns.iter().map(cell).collect();
                         if !columns.is_empty() {
                             has_columns = true;
-                            let masked = masking.as_ref().map_or_else(Vec::new, |(read, known)| {
-                                let origins = if read.uncertain { vec![None; columns.len()] } else { shown(&text, &columns) };
-                                // Made elsewhere since: known for the next query.
-                                if known.as_ref().is_some_and(|k| origins.iter().flatten().any(|o| !k.has(o))) {
+                            let masked = masking.as_ref().map_or_else(Vec::new, |Masking { read, known, indirect, temporary }| {
+                                let origins = if *indirect { vec![None; columns.len()] } else { shown(&text, &columns) };
+                                // Made elsewhere since: known for the next query. A temporary
+                                // table never is, so don't look for it each time.
+                                if !temporary && known.as_ref().is_some_and(|k| origins.iter().flatten().any(|o| !k.has(o))) {
                                     this.masks.changed();
                                 }
                                 let columns: Vec<_> = columns.iter().map(|c| c.name_str().into_owned()).zip(origins).collect();
@@ -375,7 +397,7 @@ impl Mysql {
                 if read_only {
                     let _ = conn.query_drop("rollback").await;
                 }
-                if masking.is_some_and(|(read, _)| read.changes_schema()) {
+                if masking.is_some_and(|m| m.read.changes_schema()) {
                     this.masks.changed();
                 }
                 result

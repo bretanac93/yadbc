@@ -133,10 +133,10 @@ impl Execution {
 
     pub(super) fn apply(&mut self, event: Event) -> Step {
         match event {
-            Event::Columns { names, masked } => {
+            Event::Columns(rs) => {
                 // The grid follows the newest result unless an earlier one was picked.
                 let follow = self.shown.is_none() || self.shown == self.results.len().checked_sub(1);
-                self.results.push(Arc::new(ResultSet::new(names, masked)));
+                self.results.push(Arc::new(rs));
                 self.rows.push(0);
                 if follow { Step::Follow(self.results.len() - 1) } else { Step::Nothing }
             }
@@ -227,7 +227,7 @@ mod tests {
     }
 
     fn cols() -> Event {
-        Event::Columns { names: vec!["x".into()], masked: vec![] }
+        Event::Columns(ResultSet::new(vec!["x".into()], vec![]))
     }
 
     /// Plays the view's part: shows what it's told to, appends grid rows.

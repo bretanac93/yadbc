@@ -89,10 +89,7 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
             use rusqlite::types::ValueRef::*;
             let conn = conn?;
             let sql_read = (!masks.is_empty()).then(|| Statement::read(&sql));
-            let origins = sql_read.as_ref().and_then(|_| {
-                Origins::load(&conn, &masks).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok()
-            });
-            let trusted = sql_read.as_ref().zip(origins.as_ref()).is_some_and(|(read, o)| !holds_union(&read.words, &o.unions));
+            let mut seen: Option<Seen> = None;
             let mut batch = rusqlite::Batch::new(&conn, &sql);
             let (mut last, mut any_columns) = (0u64, false);
             while let Some(mut stmt) = batch.next()? {
@@ -102,9 +99,19 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
                 let n = stmt.column_count();
                 if n > 0 {
                     any_columns = true;
+                    // Again after a statement that changed the schema: the next one may read it.
+                    if sql_read.is_some() {
+                        let version = schema_version(&conn);
+                        if seen.as_ref().is_none_or(|s| s.version.is_err() || s.version != version) {
+                            let origins = Origins::load(&conn, &masks).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+                            seen = Some(Seen { version, origins });
+                        }
+                    }
+                    let origins = seen.as_ref().and_then(|s| s.origins.as_ref());
                     let masked = sql_read.as_ref().map_or_else(Vec::new, |read| {
+                        let trusted = origins.is_some_and(|o| !holds_union(&read.words, &o.unions));
                         let columns: Vec<_> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| trusted))).collect();
-                        mask::masked(origins.as_ref().map(|o| &o.known), read, &columns)
+                        mask::masked(origins.map(|o| &o.known), read, &columns)
                     });
                     if !sink.columns(stmt.column_names().map(String::from).collect(), masked) {
                         return Ok(0);
@@ -190,6 +197,19 @@ pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
     })
     .await
     .map_err(|e| other(e.to_string()))?
+}
+
+/// What was read of the database, and its schema's version then.
+struct Seen {
+    version: rusqlite::Result<[i64; 2]>,
+    /// `None` when that failed.
+    origins: Option<Origins>,
+}
+
+/// Changes with any change to the tables or views, temporary ones included.
+fn schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<[i64; 2]> {
+    let of = |db: &str| conn.query_row(&format!("pragma {db}.schema_version"), [], |r| r.get(0));
+    Ok([of("main")?, of("temp")?])
 }
 
 /// What's known of the main database's columns, and the views that hold a union:

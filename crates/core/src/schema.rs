@@ -101,7 +101,7 @@ pub async fn collect(query: Query) -> Result<ResultSet, String> {
     let mut rs = ResultSet::default();
     while let Ok(ev) = query.events.recv().await {
         match ev {
-            Event::Columns { names, masked } => rs = ResultSet::new(names, masked),
+            Event::Columns(empty) => rs = empty,
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
             Event::Error { message, .. } => return Err(message),

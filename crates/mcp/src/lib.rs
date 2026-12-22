@@ -15,7 +15,7 @@ use yadbc_core::Session;
 use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
-use yadbc_core::{Chunk, handoff, history, log, mask, scripts};
+use yadbc_core::{Query, ResultSet, handoff, history, log, mask, scripts};
 
 const DEFAULT_ROWS: u64 = 100;
 const MAX_ROWS: u64 = 5000;
@@ -184,40 +184,12 @@ impl Server {
             return Err("Run one statement at a time.".into());
         }
         let query = if guard == Guard::Off { session.query(sql) } else { session.query_read_only(sql) };
-        let (mut results, mut masked, mut stopped) = (Vec::<Value>::new(), vec![], false);
-        while let Ok(ev) = query.events.recv_blocking() {
-            match ev {
-                Event::Columns { names, masked: hidden } => {
-                    results.push(result(&names, &hidden));
-                    masked = hidden;
-                }
-                Event::Rows(chunk) => {
-                    let Some(last) = results.last_mut() else { continue };
-                    let rows = last["rows"].as_array_mut().expect("rows is an array");
-                    let room = (max as usize).saturating_sub(rows.len());
-                    rows.extend((0..chunk.rows().min(room)).map(|r| row(&chunk, r, &masked)));
-                    if chunk.rows() > room && !stopped {
-                        last["more_rows"] = json!(true);
-                        query.cancel();
-                        stopped = true;
-                    }
-                }
-                Event::Done { rows, .. } => {
-                    if results.is_empty() {
-                        return Ok(format!("Done: {rows} rows affected."));
-                    }
-                    break;
-                }
-                // Our own stop at max_rows: the rows so far are the answer.
-                Event::Canceled | Event::Error { .. } if stopped => break,
-                Event::Canceled => return Err("Canceled.".into()),
-                Event::Error { message, .. } if guard == Guard::Reads => {
-                    return Err(format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)"));
-                }
-                Event::Error { message, .. } => return Err(message),
+        answer(&query, max as usize).map_err(|e| match guard {
+            Guard::Reads if e != CANCELED => {
+                format!("{e}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)")
             }
-        }
-        serde_json::to_string(&results).map_err(|e| e.to_string())
+            _ => e,
+        })
     }
 
     /// Appends SQL to the person's scratchpad: the open tab when the app is
@@ -259,19 +231,53 @@ impl Server {
     }
 }
 
-/// A result before its rows; `masked` names the columns whose values are hidden.
-fn result(names: &[String], masked: &[bool]) -> Value {
-    let mut result = json!({"columns": names, "rows": []});
-    let hidden: Vec<&String> = names.iter().zip(masked).filter_map(|(name, masked)| masked.then_some(name)).collect();
+const CANCELED: &str = "Canceled.";
+
+/// Waits for `query` and gives its results as JSON, each with up to `max` rows.
+fn answer(query: &Query, max: usize) -> Result<String, String> {
+    let (mut results, mut stopped) = (Vec::<ResultSet>::new(), false);
+    while let Ok(ev) = query.events.recv_blocking() {
+        match ev {
+            Event::Columns(rs) => results.push(rs),
+            Event::Rows(chunk) => {
+                let Some(last) = results.last_mut() else { continue };
+                if !stopped {
+                    last.append(chunk);
+                }
+                if last.rows() > max && !stopped {
+                    query.cancel();
+                    stopped = true;
+                }
+            }
+            Event::Done { rows, .. } => {
+                if results.is_empty() {
+                    return Ok(format!("Done: {rows} rows affected."));
+                }
+                break;
+            }
+            // Our own stop at `max`: the rows so far are the answer.
+            Event::Canceled | Event::Error { .. } if stopped => break,
+            Event::Canceled => return Err(CANCELED.into()),
+            Event::Error { message, .. } => return Err(message),
+        }
+    }
+    let results: Vec<Value> = results.iter().map(|rs| result(rs, max)).collect();
+    serde_json::to_string(&results).map_err(|e| e.to_string())
+}
+
+/// A result as the agent sees it; `masked` names the columns whose values are hidden.
+fn result(rs: &ResultSet, max: usize) -> Value {
+    let columns = 0..rs.columns.len();
+    let rows: Vec<Vec<Option<&str>>> = (0..rs.rows().min(max)).map(|r| columns.clone().map(|c| rs.shown(r, c)).collect()).collect();
+    let mut result = json!({"columns": rs.columns, "rows": rows});
+    let hidden: Vec<&String> = columns.filter(|&c| rs.is_masked(c)).map(|c| &rs.columns[c]).collect();
     if !hidden.is_empty() {
         result["masked"] = json!(hidden);
     }
+    if rs.rows() > max {
+        result["more_rows"] = json!(true);
+    }
     result
-}
-
-/// A row's values, with those of `masked` columns hidden; it has one entry per column.
-fn row(chunk: &Chunk, row: usize, masked: &[bool]) -> Value {
-    masked.iter().enumerate().map(|(c, masked)| chunk.get(row, c).map(|v| if *masked { mask::PLACEHOLDER } else { v })).collect()
 }
 
 /// The current setting, read on each call so a change in the app applies at once.
@@ -490,16 +496,27 @@ mod tests {
     }
 
     #[test]
-    fn masked_values_dont_reach_the_agent() {
-        let mut chunk = Chunk::new(2);
-        for v in [Some("1"), Some("ana@example.com"), Some("2"), None] {
-            chunk.push(v);
-        }
-        assert_eq!(row(&chunk, 0, &[false, true]), json!(["1", "••••••"]));
-        assert_eq!(row(&chunk, 1, &[false, true]), json!(["2", null]));
-        let names = ["id".to_string(), "x".to_string()];
-        assert_eq!(result(&names, &[false, true]), json!({"columns": ["id", "x"], "rows": [], "masked": ["x"]}));
-        assert_eq!(result(&names, &[false, false]), json!({"columns": ["id", "x"], "rows": []}));
+    fn the_agent_gets_every_value_but_the_masked_ones() {
+        let path = std::env::temp_dir().join(format!("yadbc-mcp-{}.db", std::process::id()));
+        // An empty file is an empty SQLite database.
+        std::fs::write(&path, "").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut conn = Connection { kind: Kind::Sqlite { path: path.to_string_lossy().into() }, ..saved("a") };
+        let mut run = |masks: &str, sql: &str, max| {
+            conn.masks = mask::parse(masks).unwrap();
+            let session = rt.block_on(Session::open(&conn, None, None)).unwrap();
+            answer(&session.query(sql.into()), max).map(|text| serde_json::from_str::<Value>(&text).unwrap_or(json!(text)))
+        };
+        let setup = "create table u (id int, email text); insert into u values (1, 'ana@example.com'), (2, null)";
+        assert_eq!(run("", setup, 9), Ok(json!("Done: 2 rows affected.")));
+        let sql = "select id, email as x from u";
+        assert_eq!(run("", sql, 9), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"], ["2", null]]}])));
+        let hidden = json!([{"columns": ["id", "x"], "rows": [["1", "••••••"], ["2", null]], "masked": ["x"]}]);
+        assert_eq!(run("u.email", sql, 9), Ok(hidden));
+        assert_eq!(run("", sql, 1), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"]], "more_rows": true}])));
+        assert_eq!(run("", "select id from u where id > 9", 9), Ok(json!([{"columns": ["id"], "rows": []}])));
+        assert!(run("", "select nope from u", 9).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {

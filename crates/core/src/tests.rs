@@ -11,7 +11,7 @@ fn collect(q: &Query) -> Result<ResultSet, String> {
     let mut rs = ResultSet::default();
     while let Ok(ev) = q.events.recv_blocking() {
         match ev {
-            Event::Columns { names, masked } => rs = ResultSet::new(names, masked),
+            Event::Columns(empty) => rs = empty,
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
             Event::Error { message, .. } => return Err(message),
@@ -59,7 +59,7 @@ fn all_results(q: &Query) -> (Vec<ResultSet>, Option<(String, Option<usize>)>) {
     let mut out: Vec<ResultSet> = vec![];
     while let Ok(ev) = q.events.recv_blocking() {
         match ev {
-            Event::Columns { names, masked } => out.push(ResultSet::new(names, masked)),
+            Event::Columns(rs) => out.push(rs),
             Event::Rows(chunk) => out.last_mut().unwrap().append(chunk),
             Event::Error { message, at } => return (out, Some((message, at))),
             _ => {}
@@ -424,6 +424,25 @@ fn masks_columns(plain: &Session, schema: &str) {
     assert_eq!(masked_in(&session, "select * from yadbc_people"), [[false, true, false]]);
     assert_eq!(masked_in(&session, "select address as x from yadbc_people"), [[true]]);
     assert_eq!(masked_in(&session, "select contact as x from yadbc_outer"), [[true]]);
+    // One made by the script that reads it.
+    run("drop view yadbc_outer");
+    run("drop view yadbc_people");
+    let script = "create view yadbc_people as select id, email as address, name from yadbc_users; select address as x from yadbc_people";
+    assert_eq!(masked_in(&session, script).concat(), [true]);
+    // A temporary table is this session's alone.
+    let session = with_masks(plain, "email");
+    let make = "create temporary table yadbc_temp (email varchar(50)); insert into yadbc_temp values ('ana@example.com')";
+    let union = "select 'public' as x union all select * from yadbc_temp";
+    if matches!(session, Session::Sqlite(_)) {
+        // There it lasts only as long as the script.
+        assert_eq!(masked_in(&session, &format!("{make}; {union}; select email as x from yadbc_temp")), [[true], [true]]);
+    } else {
+        assert_eq!(all_results(&session.query(make.into())).1, None);
+        assert_eq!(masked_in(&session, union), [[true]]);
+        assert_eq!(masked_in(&session, "select email as x from yadbc_temp"), [[true]]);
+        assert_eq!(masked_in(&session, "select id, email as x from yadbc_users"), [[false, true]]);
+        assert_eq!(all_results(&session.query("drop table yadbc_temp".into())).1, None);
+    }
     clean();
 }
 
@@ -454,6 +473,27 @@ fn sqlite_masks_quoted_names_and_unions_in_views() {
         assert_eq!(masked_in(&session, sql), [[true]], "{sql}");
     }
     assert_eq!(masked_in(&session, "select name, rowid from u"), [[false, false]]);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn sqlite_masks_what_reads_a_table_under_a_masked_view() {
+    let (path, plain) = sqlite_file("masks-under");
+    let sql = "create table users (id int, contact text); create table shops (id int); insert into users values (1, 'ana@example.com');
+        create view contacts as select contact as address from users;
+        create view loud as select upper(contact) as l from users;
+        create view louder as select l || '!' as m from loud";
+    RT.block_on(plain.apply(vec![sql.into()])).unwrap();
+    let session = with_masks(&plain, "main.contacts.address");
+    for sql in ["select contact from users", "select contact || '' as x from users", "select l as x from loud", "select m as x from louder", "select max(m) as x from louder"] {
+        assert_eq!(masked_in(&session, sql), [[true]], "{sql}");
+    }
+    assert_eq!(masked_in(&session, "select id from users"), [[false]]);
+    assert_eq!(masked_in(&session, "select count(*) as n from shops"), [[false]]);
+    // Renamed and put back by a script: read again after each step.
+    let session = with_masks(&plain, "shops.email");
+    let script = "begin; alter table shops rename column id to email; select email as x from shops; rollback; select id as y from shops";
+    assert_eq!(masked_in(&session, script), [[true], [false]]);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -495,6 +535,19 @@ fn pg_masks_columns() {
     assert_eq!(run("commit").1, None);
     assert_eq!(masked_in(&pg, "select id from yadbc_copy"), [[false]]);
     assert_eq!(masked_in(&pg, "select 1 + 1 as n"), [[false]]);
+    // A column renamed in an open transaction keeps its number: nothing is sure
+    // until that ends, in any tab, and it's known in the others right after.
+    let tab = RT.block_on(pg.fork()).unwrap();
+    assert_eq!(masked_in(&tab, "select e as x from yadbc_copy"), [[false]]);
+    for sql in ["begin", "alter table yadbc_copy rename column e to email"] {
+        assert_eq!(run(sql).1, None);
+    }
+    assert_eq!(masked_in(&pg, "select email as x, id from yadbc_copy"), [[true, true]]);
+    // The other tab reads the tables again now, too early to see the new name.
+    assert_eq!(masked_in(&tab, "select id from yadbc_doc"), [[false]]);
+    assert_eq!(run("commit").1, None);
+    assert_eq!(masked_in(&tab, "select email as x, id from yadbc_copy"), [[true, false]]);
+    assert_eq!(masked_in(&pg, "select email as x, id from yadbc_copy"), [[true, false]]);
     // Made on another connection: read again when first met.
     RT.block_on(plain.apply(vec!["drop table yadbc_copy; create table yadbc_copy (id int, email text)".into()])).unwrap();
     assert_eq!(masked_in(&pg, "select id, email as e from yadbc_copy"), [[false, true]]);
@@ -513,6 +566,8 @@ fn pg_masks_everything_when_the_catalog_cant_be_read() {
     run(&admin, "drop database if exists yadbc_locked");
     run(&admin, "drop role if exists yadbc_limited");
     run(&admin, "create role yadbc_limited login password 'limited'");
+    run(&admin, "drop role if exists yadbc_reader");
+    run(&admin, "create role yadbc_reader login password 'reader' in role yadbc_limited");
     run(&admin, "create database yadbc_locked");
     let inside = RT.block_on(admin.with_database("yadbc_locked")).unwrap();
     run(&inside, "create table t (id int, email text); insert into t values (1, 'x'); grant all on t to yadbc_limited; revoke select on pg_catalog.pg_attribute from public");
@@ -525,7 +580,20 @@ fn pg_masks_everything_when_the_catalog_cant_be_read() {
     assert_eq!(masked_in(&limited, "select id from t"), [[true]]);
     assert_eq!(all_results(&limited.query("commit".into())).1, None);
     assert_eq!(collect(&inside.query("select id from t".into())).unwrap().get(0, 0), Some("2"), "the change was kept");
-    drop((limited, inside));
+    // A role taken later that can't look up a type it meets.
+    run(&inside, "grant select on pg_catalog.pg_attribute to public; revoke select on pg_catalog.pg_enum from public; grant select on pg_catalog.pg_enum to yadbc_reader;
+        create type mood as enum ('ok'); create table m (id int, mood mood); insert into m values (1, 'ok'); grant all on m to yadbc_limited");
+    let mut config: tokio_postgres::Config = url.parse().unwrap();
+    config.user("yadbc_reader").password("reader").dbname("yadbc_locked");
+    let reader = with_masks(&Session::Pg(RT.block_on(Pg::connect(config, &Trust::System)).unwrap()), "email");
+    for sql in ["begin", "set local role yadbc_limited", "update m set id = 2"] {
+        assert_eq!(all_results(&reader.query(sql.into())).1, None, "{sql}");
+    }
+    assert_eq!(masked_in(&reader, "select id, mood from m"), [[true, true]]);
+    assert_eq!(all_results(&reader.query("commit".into())).1, None);
+    assert_eq!(collect(&inside.query("select id from m".into())).unwrap().get(0, 0), Some("2"), "the change was kept");
+    drop((limited, reader, inside));
     run(&admin, "drop database yadbc_locked with (force)");
+    run(&admin, "drop role yadbc_reader");
     run(&admin, "drop role yadbc_limited");
 }

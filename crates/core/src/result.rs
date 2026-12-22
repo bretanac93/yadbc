@@ -121,9 +121,9 @@ impl ResultSet {
 }
 
 pub enum Event {
-    /// A new result begins. Later `Rows` belong to it, real values included:
-    /// `masked` says which columns must not be shown.
-    Columns { names: Vec<String>, masked: Vec<bool> },
+    /// A new result begins, with no rows yet: append later `Rows` to it. They hold
+    /// real values, so what's shown must come from [`ResultSet::shown`].
+    Columns(ResultSet),
     Rows(Chunk),
     /// `rows`: rows returned, or for a statement with no result columns
     /// (INSERT, UPDATE, DDL…) the rows it affected.

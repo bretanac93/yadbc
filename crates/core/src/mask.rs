@@ -83,6 +83,8 @@ pub(crate) struct Catalog<K> {
     /// The driver reports the table under a view, not the view: a rule on a
     /// view's column has to mask that table's.
     through_views: bool,
+    /// With `through_views`, the table each column is in.
+    tables: HashMap<K, String>,
 }
 
 impl<K: Clone + Eq + Hash> Catalog<K> {
@@ -90,7 +92,7 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
         let names: HashSet<String> = rules.iter().map(|r| r.column.to_lowercase()).collect();
         let telling = names.iter().cloned().chain(rules.iter().filter_map(|r| r.table.as_ref()).map(|t| t.to_lowercase())).collect();
         let known = Known { columns: HashMap::new(), telling, names };
-        Self { rules: rules.clone(), known, views: vec![], index: HashMap::new(), through_views }
+        Self { rules: rules.clone(), known, views: vec![], index: HashMap::new(), through_views, tables: HashMap::new() }
     }
 
     /// A view and the SQL it stands for, given before its columns. `None` when
@@ -109,6 +111,9 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
         }
         if let Some(&i) = self.index.get(&(schema.to_string(), table.to_string())) {
             self.views[i].columns.push(key.clone());
+        }
+        if self.through_views {
+            self.tables.insert(key.clone(), table.to_lowercase());
         }
         // Names differing only by case share a key: either being masked is enough.
         *self.known.columns.entry(key).or_default() |= masked;
@@ -154,6 +159,8 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
                         && columns.get(origin) == Some(&false)
                     {
                         columns.insert(origin.clone(), true);
+                        // Expressions over it, and views on its table, show it too.
+                        telling.extend(self.tables.get(origin).cloned());
                         changed = true;
                     }
                 }
@@ -191,6 +198,19 @@ impl Statement {
     }
 }
 
+/// Whether `sql` may switch to another role, which may see less of the catalog.
+pub(crate) fn changes_role(sql: &str, words: &HashSet<String>) -> bool {
+    let has = |w: &str| words.contains(w);
+    if !["role", "authorization", "session_authorization"].iter().any(|w| has(w)) {
+        return false;
+    }
+    // Not the `role` column in `update users set role = 'admin'`.
+    let sql = sql.to_lowercase();
+    let tokens: Vec<&str> = sql.split_whitespace().collect();
+    let switches = |t: &[&str]| t[0].ends_with("set") && (["local", "session"].contains(&t[1]) || (["role", "authorization"].contains(&t[1]) && !t[2].starts_with('=')));
+    has("set_config") || (has("set") && (!has("update") || tokens.windows(3).any(switches)))
+}
+
 fn changes_schema(words: &HashSet<String>) -> bool {
     let has = |w: &str| words.contains(w);
     ["create", "alter", "drop", "rename", "import", "call", "execute"].iter().any(|w| has(w))
@@ -200,19 +220,17 @@ fn changes_schema(words: &HashSet<String>) -> bool {
 
 /// Which of a result's `columns` to mask. What a column shows decides on its own,
 /// so an alias changes nothing. A computed one is masked when the SQL names
-/// something masked; so is whatever isn't known, and without `known`, everything:
-/// too much rather than too little.
+/// something masked; so is whatever isn't known. Without `known`, or when it may be
+/// out of date, so is everything: pass `None`. Too much rather than too little.
 pub(crate) fn masked<K: Eq + Hash>(known: Option<&Known<K>>, sql: &Statement, columns: &[Column<K>]) -> Vec<bool> {
     let Some(known) = known else { return vec![true; columns.len()] };
     let reads = sql.uncertain || !sql.words.is_disjoint(&known.telling);
     columns
         .iter()
         .map(|(name, origin)| {
-            let named = || known.names.contains(&name.to_lowercase());
             match origin {
-                // A column may have been renamed since.
-                Some(key) => known.columns.get(key).is_none_or(|masked| *masked || (sql.uncertain && named())),
-                None => reads || named(),
+                Some(key) => known.columns.get(key).copied().unwrap_or(true),
+                None => reads || known.names.contains(&name.to_lowercase()),
             }
         })
         .collect()
@@ -288,7 +306,11 @@ impl<K> Masks<K> {
         Self { rules: self.rules.clone(), changes: self.changes.clone(), ..Self::default() }
     }
 
+    /// What was loaded, unless the schema may have changed since.
     pub fn known(&self) -> Option<Arc<Known<K>>> {
+        if self.is_stale() {
+            return None;
+        }
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).1.clone()
     }
 
@@ -513,6 +535,47 @@ mod tests {
         assert!(!check(rule, "", "x", Some(("sales", "id"))));
         assert!(check("people.address", "", "x", Some(("people", "address"))));
         assert!(!check("people.address", "", "x", Some(("users", "email"))));
+    }
+
+    #[test]
+    fn a_rule_seen_through_views_reaches_all_that_reads_the_table() {
+        // As SQLite reports it: the table's column, under any number of views.
+        let rules: Arc<[Rule]> = parse("main.top.c").unwrap().into();
+        let mut catalog = Catalog::new(&rules, true);
+        let views = [
+            ("top", "c", "select b as c from middle", Some("email")),
+            ("middle", "b", "select email as b from users", Some("email")),
+            ("loud", "l", "select upper(email) as l from users", None),
+            ("louder", "m", "select l || '!' as m from loud", None),
+            ("ids", "id", "select id from users", Some("id")),
+        ];
+        for (view, _, sql, _) in views {
+            catalog.view("main", view, Some(sql));
+        }
+        for (table, column) in [("users", "id"), ("users", "email"), ("shops", "id")].into_iter().chain(views.map(|(view, column, ..)| (view, column))) {
+            catalog.column("main", table, column, name("main", table, column));
+        }
+        while let Some((i, _)) = catalog.next_view() {
+            catalog.resolve(i, Ok(vec![views[i].3.map(|column| name("main", "users", column))]));
+        }
+        let known = catalog.finish();
+        let hidden = |sql: &str, origin: Option<&str>| masked(Some(&known), &Statement::read(sql), &[("x".into(), origin.map(|c| name("main", "users", c)))])[0];
+        assert!(hidden("select email from users", Some("email")) && !hidden("select id from users", Some("id")));
+        for sql in ["select email || '' as x from users", "select b || '' as x from middle", "select l as x from loud", "select m as x from louder"] {
+            assert!(hidden(sql, None), "{sql}");
+        }
+        assert!(!hidden("select count(*) as x from shops", None) && !hidden("select id + 1 as x from ids", None));
+    }
+
+    #[test]
+    fn switching_roles_is_told_from_a_column_named_role() {
+        let switches = |sql: &str| changes_role(sql, &words(sql));
+        for sql in ["set role a", "begin; SET LOCAL ROLE a", "set role = 'a'", "/* x */ set session authorization a", "select set_config('role', 'a', true)", "update t set x = 1; set role a"] {
+            assert!(switches(sql), "{sql}");
+        }
+        for sql in ["update users set role = 'admin'", "update users set role='admin' where id = 1", "select role from users", "set search_path to a"] {
+            assert!(!switches(sql), "{sql}");
+        }
     }
 
     #[test]
