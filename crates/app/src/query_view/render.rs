@@ -75,18 +75,15 @@ impl Render for QueryView {
             .on_action(cx.listener(|this, _: &ExplainSql, window, cx| this.explain(window, cx)))
             // Esc cancels a running query; otherwise the editor gets it.
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key != "escape" {
-                    return;
+                if ev.keystroke.key == "escape" && this.escape(window, cx) {
+                    cx.stop_propagation();
                 }
-                if this.table.read(cx).delegate().editing.is_some() {
-                    this.finish_edit(false, window, cx);
-                    cx.stop_propagation();
-                } else if this.running() {
-                    this.cancel();
-                    cx.stop_propagation();
-                } else if this.confirm.is_some() && !this.editor.read(cx).completion_menu_state().open {
-                    this.dismiss_confirm(window, cx);
-                    cx.stop_propagation();
+            }))
+            // The grid binds Esc too, to clear its selection, and a binding comes
+            // before the key itself.
+            .on_action(cx.listener(|this, _: &StopFromGrid, window, cx| {
+                if !this.escape(window, cx) {
+                    cx.propagate();
                 }
             }))
             .children(self.render_transaction_notice(cx))

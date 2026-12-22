@@ -58,7 +58,7 @@ const ROW_CAP: usize = 50_000;
 actions!(
     yadbc,
     [
-        CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
+        StopFromGrid, CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
         RunStatement, RunAll, BeginTransaction, CommitTransaction, RollbackTransaction
     ]
 );
@@ -957,6 +957,20 @@ impl QueryView {
             let pos = e.text().offset_to_position(at);
             e.set_cursor_position(pos, window, cx);
         });
+    }
+
+    /// Ends the innermost thing going on; false if there's none.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.table.read(cx).delegate().editing.is_some() {
+            self.finish_edit(false, window, cx);
+        } else if self.running() {
+            self.cancel();
+        } else if self.confirm.is_some() && !self.editor.read(cx).completion_menu_state().open {
+            self.dismiss_confirm(window, cx);
+        } else {
+            return false;
+        }
+        true
     }
 
     fn cancel(&mut self) {

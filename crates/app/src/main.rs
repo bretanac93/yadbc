@@ -744,6 +744,7 @@ fn main() {
             Some("DataTable"),
         )]);
         cx.bind_keys([
+            KeyBinding::new("escape", query_view::StopFromGrid, Some("DataTable")),
             KeyBinding::new("shift-up", query_view::ExtendUp, Some("DataTable")),
             KeyBinding::new("shift-down", query_view::ExtendDown, Some("DataTable")),
             KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
