@@ -72,8 +72,7 @@ pub struct Column {
 //
 // Its `schema::FOREIGN_KEYS` query gives (schema, table, constraint name, column,
 // referenced schema, table and column): one row per column, a constraint's rows
-// together and in order. A NULL referenced column means the referenced table's
-// primary key (SQLite's `references t`).
+// together and in order. A NULL referenced column means there's none to follow.
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
@@ -185,14 +184,9 @@ fn attach_references(schemas: &mut [Schema], rs: &ResultSet) {
         }
         let fk = &mut keys.last_mut().unwrap().2;
         fk.columns.push(text(3));
-        // Empty: the referenced table's primary key, filled in below.
         fk.ref_columns.extend(rs.get(r, 6).map(String::from));
     }
-    for (schema, table, mut fk) in keys {
-        if fk.ref_columns.is_empty() {
-            let pk = find(schemas, &fk.ref_schema, &fk.ref_table).map(|t| t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect());
-            fk.ref_columns = pk.unwrap_or_default();
-        }
+    for (schema, table, fk) in keys {
         // Not one value per column: nothing to follow.
         if fk.ref_columns.len() != fk.columns.len() {
             continue;
@@ -297,6 +291,8 @@ mod tests {
             "create table users (id integer primary key, email text not null, bio text);
              create table \"we\"\"ird\" (x references users (id));
              create table zlinks (buyer int references users, seller int references users (id));
+             create table zpairs (a int, b int, primary key (b, a));
+             create table zpairs_child (x int, y int, foreign key (x, y) references zpairs);
              create view active as select id from users;
              create unique index users_email on users (email);
              create trigger users_touch after update on users begin select 1; end;",
@@ -310,7 +306,7 @@ mod tests {
         let names: Vec<_> = tables.iter().map(|t| (t.name.as_str(), t.kind)).collect();
         assert_eq!(
             names,
-            [("active", TableKind::View), ("users", TableKind::Table), ("we\"ird", TableKind::Table), ("zlinks", TableKind::Table)]
+            [("active", TableKind::View), ("users", TableKind::Table), ("we\"ird", TableKind::Table), ("zlinks", TableKind::Table), ("zpairs", TableKind::Table), ("zpairs_child", TableKind::Table)]
         );
         assert_eq!(
             tables[1].columns,
@@ -330,6 +326,8 @@ mod tests {
             ref_columns: vec!["id".into()],
         };
         assert_eq!(tables[3].references, [fk("0", "seller"), fk("1", "buyer")]);
+        // In the key's order, not the table's.
+        assert_eq!((&tables[5].references[0].columns[..], &tables[5].references[0].ref_columns[..]), (&["x".to_string(), "y".into()][..], &["b".to_string(), "a".into()][..]));
         let from: Vec<_> = referencing(&schemas, "main", "users").map(|(s, t, fk)| (s, t.name.as_str(), fk.columns[0].as_str())).collect();
         assert_eq!(from, [("main", "we\"ird", "x"), ("main", "zlinks", "seller"), ("main", "zlinks", "buyer")]);
         // The generated SELECT works on the oddly named table.

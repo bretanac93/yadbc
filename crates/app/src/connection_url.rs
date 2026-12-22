@@ -108,11 +108,15 @@ fn sqlite(scheme: &str, rest: &str) -> Result<Imported, &'static str> {
     if scheme == "file" && rest.starts_with("//") && !path.starts_with('/') {
         return Err("Use a local file URL such as file:///tmp/shop.db.");
     }
+    // Split before decoding: a %2F in a password doesn't end the part that holds it.
+    let first = decode(path.split('/').next().unwrap_or_default())?;
     let path = decode(path)?;
     if path.is_empty() || path.trim() != path || path == ":memory:" || path.starts_with("//") || path.starts_with("file:") {
         return Err("Include a local SQLite database file path.");
     }
-    if path.split('/').next().is_some_and(|first| first.contains('@') && first.contains(':')) {
+    // The @ may come later, after a slash someone left unencoded in a password.
+    // Two characters are a Windows drive, as in C:/Users/me@work/shop.db.
+    if first.contains(':') && first.len() > 2 && path.contains('@') {
         return Err("SQLite URLs must use a local path without credentials.");
     }
     #[cfg(windows)]
@@ -165,6 +169,10 @@ mod tests {
         for url in ["sqlite:///tmp/shop.db", "file:///tmp/shop.db", "sqlite:/tmp/shop.db"] {
             assert_eq!(parse(url).unwrap().connection.kind, Kind::Sqlite { path: "/tmp/shop.db".into() });
         }
+        // An @ or a : in a path isn't a credential by itself.
+        for path in ["/tmp/a:b/me@work.db", "me@work/shop.db", "C:/Users/me@work/shop.db"] {
+            assert_eq!(parse(&format!("sqlite://{path}")).unwrap().connection.kind, Kind::Sqlite { path: path.into() });
+        }
     }
 
     #[test]
@@ -173,7 +181,8 @@ mod tests {
             "postgres://me:private@host:99999/db", "mysql://me:private@host:0", "postgres:///private",
             "postgres://host/db?password=private", "mysql://host?sslmode=private",
             "postgres://private@host?sslmode=require&sslmode=disable", "sqlite://private?mode=rw",
-            "file://private/db", "sqlite://me:private@host/db", "sqlite://", "postgres://private%ZZ@host",
+            "file://private/db", "sqlite://me:private@host/db", "sqlite://",
+            "sqlite://me:private%2Fword@host/db", "sqlite://me:private/word@host/db", "sqlite://m%2Fe:private@host/db", "postgres://private%ZZ@host",
             "sqlite://private%00.db", "postgres://db/private/../other", "mysql://db/%20private",
         ] {
             assert!(!parse(url).unwrap_err().contains("private"));

@@ -201,7 +201,12 @@ pub fn load(path: &Path) -> Result<Saved, String> {
 
 /// Writes to a temporary file and renames it over the old one, so a crash
 /// mid-write never leaves a truncated file behind.
+///
+/// # Errors
+/// When the file can't be written, or when the one already there can't be
+/// read: replacing it would lose the connections in it.
 pub fn save(path: &Path, saved: &Saved) -> Result<(), String> {
+    load(path)?;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let text = toml::to_string(saved).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
@@ -299,6 +304,18 @@ mod tests {
         // No groups: the file is written as before.
         save(&path, &saved).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_replaced() {
+        let path = tmp("unreadable");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let broken = "[[connection]]\nid = \"1\"\nname = \"prod\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
+        std::fs::write(&path, broken).unwrap();
+        let mut saved = Saved::default();
+        saved.add_group("New group".into());
+        assert!(save(&path, &saved).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
     }
 
     #[test]
