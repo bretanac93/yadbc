@@ -1,8 +1,9 @@
 //! Saved connections: settings in a TOML file, passwords in the OS keyring.
 
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ssh::SshSettings;
 use crate::{ClientCert, Trust};
@@ -21,8 +22,42 @@ pub struct Connection {
     /// The [`Group`] it is filed under, by id; `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Which SQL waits for a confirmation before it runs.
+    #[serde(default, skip_serializing_if = "Confirm::is_default", deserialize_with = "Confirm::read")]
+    pub confirm: Confirm,
+    /// Seconds a run, save or import may wait for the database; `None` is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_timeout")]
+    pub timeout: Option<NonZeroU32>,
     #[serde(flatten)]
     pub kind: Kind,
+}
+
+/// Which SQL waits for a confirmation before it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Confirm {
+    /// An update or delete with no `where`.
+    #[default]
+    Unfiltered,
+    /// Everything that isn't certain to only read.
+    Writes,
+}
+
+impl Confirm {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// A value this version doesn't know asks about every write: failing
+    /// instead would make every connection unreadable.
+    fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(toml::Value::deserialize(d)?.try_into().unwrap_or(Confirm::Writes))
+    }
+}
+
+/// Zero, or anything else that isn't a number of seconds, is no limit.
+fn read_timeout<'de, D: Deserializer<'de>>(d: D) -> Result<Option<NonZeroU32>, D::Error> {
+    Ok(toml::Value::deserialize(d)?.try_into().ok())
 }
 
 /// A named set of connections, such as a project's local, staging and production.
@@ -124,7 +159,7 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, confirm: Confirm::default(), timeout: None, kind }
     }
 }
 
@@ -325,6 +360,28 @@ mod tests {
         let text = "[[connection]]\nid = \"1\"\nname = \"x\"\ngroup = \"gone\"\ndriver = \"sqlite\"\npath = \"/a.db\"\n";
         std::fs::write(&path, text).unwrap();
         assert_eq!(load(&path).unwrap().connections[0].group, None);
+    }
+
+    #[test]
+    fn unknown_safety_settings_ask_and_spare_the_other_connections() {
+        let path = tmp("safety");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entry = |id: &str, settings: &str| format!("[[connection]]\nid = \"{id}\"\nname = \"{id}\"\n{settings}driver = \"sqlite\"\npath = \"/a.db\"\n");
+        let file = entry("1", "confirm = \"writes\"\ntimeout = 30\n");
+        std::fs::write(&path, &file).unwrap();
+        let saved = load(&path).unwrap();
+        assert_eq!((saved.connections[0].confirm, saved.connections[0].timeout.map(NonZeroU32::get)), (Confirm::Writes, Some(30)));
+        save(&path, &saved).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file);
+        for bad in ["\"never\"", "\"Unfiltered\"", "\"\"", "false", "0", "[]", "{ writes = 1 }"] {
+            std::fs::write(&path, entry("1", &format!("confirm = {bad}\n")) + &entry("2", "")).unwrap();
+            let saved = load(&path).unwrap();
+            assert_eq!((saved.connections[0].confirm, saved.connections[1].confirm), (Confirm::Writes, Confirm::Unfiltered), "{bad}");
+        }
+        for bad in ["0", "-5", "\"30\"", "1.5", "99999999999"] {
+            std::fs::write(&path, entry("1", &format!("timeout = {bad}\n"))).unwrap();
+            assert_eq!(load(&path).unwrap().connections[0].timeout, None, "{bad}");
+        }
     }
 
     fn with_two_groups() -> (Saved, String, String) {

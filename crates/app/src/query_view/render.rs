@@ -84,6 +84,9 @@ impl Render for QueryView {
                 } else if this.running() {
                     this.cancel();
                     cx.stop_propagation();
+                } else if this.confirm.is_some() && !this.editor.read(cx).completion_menu_state().open {
+                    this.dismiss_confirm(window, cx);
+                    cx.stop_propagation();
                 }
             }))
             .children(self.render_transaction_notice(cx))
@@ -205,40 +208,6 @@ impl QueryView {
                     .on_click(cx.listener(|this, ix: &usize, _, cx| this.show_result(*ix, cx)))
                     .children(tabs),
             ),
-        )
-    }
-
-    /// Asks before running an update or delete that has no `where`.
-    pub(super) fn render_confirm(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let (_, _, statements) = self.confirm.as_ref()?;
-        let what = statements.iter().map(|s| format!("`{s}`")).collect::<Vec<_>>().join(", ");
-        Some(
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().warning.opacity(0.15))
-                .child(div().flex_1().min_w(px(200.)).child(format!("{what} has no `where`: it changes every row.")))
-                .child(
-                    Button::new("cancel-run")
-                        .small()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.confirm = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("run-anyway")
-                        .small()
-                        .danger()
-                        .label("Run anyway")
-                        .on_click(cx.listener(|this, _, window, cx| this.run_anyway(window, cx))),
-                ),
         )
     }
 

@@ -1,6 +1,7 @@
 //! SQL text understanding: statements, `:name` parameters, and (in `complete`)
 //! what fits at the cursor. No UI types, so the MCP server can use it too.
 
+pub mod caution;
 pub mod complete;
 
 use std::ops::Range;
@@ -90,19 +91,38 @@ fn words(sql: &str, dialect: Dialect) -> Vec<String> {
 /// Calls `code` with the index of each byte outside quotes, comments and dollar
 /// quotes; it returns where to continue.
 fn scan(sql: &str, dialect: Dialect, mut code: impl FnMut(usize) -> usize) {
+    scan_all(sql, dialect, |part| match part {
+        Part::Code(i) => code(i),
+        Part::Skipped(r) => r.end,
+    });
+}
+
+/// What [`scan_all`] finds: a byte of code, or a whole quoted text or comment.
+enum Part {
+    Code(usize),
+    Skipped(Range<usize>),
+}
+
+/// Calls `part` with each part of `sql` in order; it returns where to continue.
+fn scan_all(sql: &str, dialect: Dialect, mut part: impl FnMut(Part) -> usize) {
     let b = sql.as_bytes();
     let line_end = |i: usize| b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |n| i + n + 1);
     let mut i = 0;
     while i < b.len() {
-        i = match b[i] {
+        let end = match b[i] {
             q @ (b'\'' | b'"') => skip_quoted(b, i + 1, q, dialect.backslash_escapes),
             b'`' => skip_quoted(b, i + 1, b'`', false),
             b'-' if b.get(i + 1) == Some(&b'-') => line_end(i),
             b'#' if dialect.hash_comments => line_end(i),
             b'/' if b.get(i + 1) == Some(&b'*') => sql[i + 2..].find("*/").map_or(b.len(), |n| i + 2 + n + 2),
-            b'$' if dialect.dollar_quotes => skip_dollar_quote(sql, i),
-            _ => code(i),
+            // Alone, as in `$1`, it's code.
+            b'$' if dialect.dollar_quotes && skip_dollar_quote(sql, i) > i + 1 => skip_dollar_quote(sql, i),
+            _ => {
+                i = part(Part::Code(i));
+                continue;
+            }
         };
+        i = part(Part::Skipped(i..end));
     }
 }
 

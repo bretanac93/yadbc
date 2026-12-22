@@ -467,7 +467,7 @@ mod tests {
     }
 
     fn saved(id: &str) -> Connection {
-        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, group: None, kind: Kind::Sqlite { path: format!("/{id}.db") } }
+        Connection { id: id.into(), ..Connection::new(format!("{id}-prod"), Kind::Sqlite { path: format!("/{id}.db") }) }
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {

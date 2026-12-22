@@ -45,6 +45,20 @@ impl Session {
         }
     }
 
+    /// The database a statement without a schema reaches now, to show before
+    /// running one: SQLite's file name, and for MySQL the last `use`, if any.
+    ///
+    /// # Errors
+    /// When MySQL doesn't answer.
+    pub async fn current_database(&self) -> Result<Option<String>, String> {
+        Ok(match self {
+            Session::Pg(pg) => Some(pg.database()),
+            Session::Mysql(my) => crate::schema::collect(my.query("select database()".into())).await?.get(0, 0).map(String::from),
+            Session::Sqlite(lite) => std::path::Path::new(&lite.path).file_name().map(|n| n.to_string_lossy().into_owned()),
+            Session::Synthetic { .. } => None,
+        })
+    }
+
     /// The same connection to another database on the server.
     pub async fn with_database(&self, database: &str) -> Result<Session, String> {
         match self {
@@ -158,7 +172,7 @@ impl Session {
 
     /// Like [`Session::apply`], for work prepared since `before` was looked up:
     /// if a transaction was open then, fails unless it still is.
-    pub(crate) async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
+    pub async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
         if self.is_read_only() {
             return Err("This connection is read-only.".into());
         }

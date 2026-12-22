@@ -29,6 +29,7 @@ use crate::schema_tree::SchemaTree;
 
 mod browsing;
 mod checking;
+mod confirm;
 mod editing;
 mod execution;
 mod grid;
@@ -42,6 +43,8 @@ mod structure;
 mod transaction;
 
 use browsing::Browsing;
+use confirm::{Act, Import, Pending};
+pub use confirm::Safety;
 use execution::{Execution, Step};
 use grid::Grid;
 use crate::vim::VimCursor;
@@ -127,11 +130,9 @@ pub struct QueryView {
     sql_start: usize,
     /// Run again once the paused query has stopped.
     run_after: Option<Run>,
-    /// Waiting for "Run anyway": the run, its SQL, and the starts of the
-    /// statements that would change every row of a table.
-    confirm: Option<(Run, String, Vec<String>)>,
-    /// SQL the user chose to run anyway; it runs without asking again.
-    confirmed: Option<String>,
+    safety: Safety,
+    /// What waits for the user to confirm it.
+    confirm: Option<Pending>,
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Load<yadbc_core::explain::Plan>,
     /// Checks statements as they're typed, on a connection of its own: a failed
@@ -170,6 +171,7 @@ enum Run {
 impl EventEmitter<TabEvent> for QueryView {}
 
 impl QueryView {
+    #[expect(clippy::too_many_arguments, reason = "each is something the workspace shares with its tabs")]
     /// `sidebar` is shared by the workspace's tabs: completions and primary keys come from it.
     pub fn new(
         session: Session,
@@ -177,6 +179,7 @@ impl QueryView {
         name: SharedString,
         recorder: Option<Recorder>,
         params: Entity<ParamStore>,
+        safety: Safety,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -287,8 +290,8 @@ impl QueryView {
             error_at: None,
             sql_start: 0,
             run_after: None,
+            safety,
             confirm: None,
-            confirmed: None,
             plan: Load::Idle,
             checker: None,
             _check: None,
@@ -547,6 +550,13 @@ impl QueryView {
     }
 
     fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_confirmed(what, None, window, cx);
+    }
+
+    /// Like [`Self::run`]. `confirmed` is the SQL the user agreed to, as it's
+    /// sent; if what would run now is anything else, it asks again.
+    fn run_confirmed(&mut self, what: Run, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.exec.is_paused() {
             // Stop the paused query first: a connection runs one query at a time.
             self.run_after = Some(what);
@@ -580,22 +590,19 @@ impl QueryView {
                 sql
             }
         };
-        // An update or delete with no `where` changes every row: ask first. A
-        // read-only connection would refuse it anyway.
-        let unfiltered = if browse.is_some() || self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(&sql, self.session.dialect()) };
-        self.confirm = None;
-        if !unfiltered.is_empty() && self.confirmed.take().as_deref() != Some(sql.as_str()) {
-            self.confirm = Some((what, sql, unfiltered));
-            cx.notify();
-            return;
-        }
         self.last_run = what;
-        self.plan = Load::Idle;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
             Some(sql) => sql,
             None => return,
         };
+        // A browsed table's filter is typed by hand, so it's checked too.
+        if confirmed != Some(sql.as_str())
+            && let Some(caution) = self.caution(&sql)
+        {
+            return self.ask(Act::Run(what), sql, caution.unfiltered, window, cx);
+        }
+        self.plan = Load::Idle;
         self.ran = browse.is_none().then(|| sql.clone());
         if browse.is_none() {
             // Back and Forward move between tables; there's none now.
@@ -742,16 +749,38 @@ impl QueryView {
                 return;
             };
             // Reading and building the inserts can take a while for a big file.
-            let result = cx
+            let import = cx
                 .background_executor()
-                .spawn({
-                    let (path, table) = (path.clone(), table.clone());
-                    async move {
-                        let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-                        session.import(&schema, &table, &yadbc_core::csv::read(&text)?, within).await
-                    }
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+                    let rows = yadbc_core::csv::read(&text)?;
+                    let statements = session.import_statements(&schema, &table, &rows)?;
+                    Ok::<_, String>(Import { table, path, rows: rows.len() - 1, statements, within })
                 })
                 .await;
+            let _ = this.update_in(cx, |this, window, cx| match import {
+                Ok(import) if this.asks_about_writes() => {
+                    (this.tx.work, this.notice) = (None, None);
+                    let sql = import.preview();
+                    this.ask(Act::Import(import), sql, vec![], window, cx);
+                }
+                Ok(import) => this.import(import, window, cx),
+                Err(e) => {
+                    this.tx.work = None;
+                    this.notice = Some(Err(format!("Nothing imported: {e}")));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn import(&mut self, import: Import, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        self.tx.work = Some("import");
+        self.notice = Some(Ok("Importing…".into()));
+        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+            let Import { table, path, rows, statements, within } = import;
+            let result = session.apply_within(statements, within).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tx.work = None;
                 this.follow_transaction(false, cx);
@@ -760,12 +789,13 @@ impl QueryView {
                     this.run(Run::Browse, window, cx);
                 }
                 this.notice = Some(match result {
-                    Ok(rows) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
+                    Ok(()) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
                     Err(e) => Err(format!("Nothing imported: {e}")),
                 });
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     /// Where a browsed table's layout is kept, and its key there; none for
@@ -915,13 +945,6 @@ impl QueryView {
             let pos = e.text().offset_to_position(at);
             e.set_cursor_position(pos, window, cx);
         });
-    }
-
-    /// "Run anyway" on the warning about a statement with no `where`.
-    fn run_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((what, sql, _)) = self.confirm.take() else { return };
-        self.confirmed = Some(sql);
-        self.run(what, window, cx);
     }
 
     fn cancel(&mut self) {

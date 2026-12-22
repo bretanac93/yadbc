@@ -196,6 +196,8 @@ impl QueryView {
                 let notice = Some(match result {
                     Ok(session) => {
                         (this.session, this.checker) = (session, None);
+                        // What waits to be confirmed was for the old connection.
+                        this.confirm = None;
                         this.follow_transaction(false, cx);
                         Ok("Reconnected.".into())
                     }
