@@ -39,6 +39,13 @@ pub(crate) enum Interrupt {
 }
 
 impl Query {
+    /// A query refused before running.
+    pub(crate) fn refused(message: String) -> Self {
+        let (sink, events, stop) = Sink::new();
+        sink.finish(Err(message), None);
+        Self { events, stop, interrupt: Interrupt::None }
+    }
+
     /// Stops the query: on the server too, not just the stream we read.
     pub fn cancel(&self) {
         // Producer gone: the query already finished. Sending a Postgres cancel
@@ -96,7 +103,9 @@ impl Sink {
         true
     }
 
-    fn stopped(&self) -> bool {
+    /// Whether it was canceled: check after any work of ours, before sending the
+    /// person's SQL, as the server only stops what is already running.
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 

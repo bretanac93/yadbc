@@ -5,8 +5,12 @@
 //! This keeps values off screens and out of files. It isn't access control:
 //! whoever writes the SQL can still filter or sort by a masked column.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::hash::Hash;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -23,83 +27,289 @@ pub struct Rule {
     column: String,
 }
 
-/// The table or view column that a result's column shows, as the database reports it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Origin {
-    pub schema: String,
-    pub table: String,
-    pub column: String,
-    /// What the view's own column is computed from isn't known.
-    pub view: bool,
-}
+/// A result's column: its name, and the table or view column it shows, by the
+/// key `K` the driver knows it by. `None` when it's computed, or not to be trusted.
+pub(crate) type Column<K> = (String, Option<K>);
 
-/// A result's column: its name, and its origin unless it's computed or unknown.
-pub(crate) type Column = (String, Option<Origin>);
+/// A column's key where the driver reports names: schema, table and column, in lowercase.
+pub(crate) type Name = (String, String, String);
 
-/// Statements that run SQL written elsewhere, so theirs says nothing about what they read.
-const INDIRECT: [&str; 3] = ["execute", "fetch", "call"];
-
-fn same(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+pub(crate) fn name(schema: &str, table: &str, column: &str) -> Name {
+    (schema.to_lowercase(), table.to_lowercase(), column.to_lowercase())
 }
 
 impl Rule {
-    fn covers(&self, o: &Origin) -> bool {
+    fn covers(&self, schema: &str, table: &str, column: &str) -> bool {
+        let same = |rule: &str, name: &str| rule.to_lowercase() == name.to_lowercase();
         let part = |rule: &Option<String>, name: &str| rule.as_deref().is_none_or(|r| same(r, name));
-        part(&self.schema, &o.schema) && part(&self.table, &o.table) && same(&self.column, &o.column)
+        part(&self.schema, schema) && part(&self.table, table) && same(&self.column, column)
+    }
+}
+
+/// What's known of the database: every table and view column, and whether it's masked.
+pub(crate) struct Known<K> {
+    columns: HashMap<K, bool>,
+    /// What SQL that reads a masked value has to name, in lowercase: the rules'
+    /// columns, and the tables and views having a masked one.
+    telling: HashSet<String>,
+    /// The rules' columns, in lowercase.
+    names: HashSet<String>,
+}
+
+impl<K: Eq + Hash> Known<K> {
+    pub fn has(&self, key: &K) -> bool {
+        self.columns.contains_key(key)
+    }
+}
+
+/// A view being resolved to what it reads.
+struct View<K> {
+    name: String,
+    columns: Vec<K>,
+    sql: String,
+    words: HashSet<String>,
+    /// What each column shows, once asked for; `Err` when the database couldn't say.
+    origins: Option<Result<Vec<Option<K>>, ()>>,
+}
+
+/// Builds a [`Known`]: give it the views, then every column, then answer
+/// [`Catalog::next_view`] until it has no more questions.
+pub(crate) struct Catalog<K> {
+    rules: Arc<[Rule]>,
+    known: Known<K>,
+    views: Vec<View<K>>,
+    /// Where a view is in `views`, by schema and name.
+    index: HashMap<(String, String), usize>,
+    /// The driver reports the table under a view, not the view: a rule on a
+    /// view's column has to mask that table's.
+    through_views: bool,
+}
+
+impl<K: Clone + Eq + Hash> Catalog<K> {
+    pub fn new(rules: &Arc<[Rule]>, through_views: bool) -> Self {
+        let names: HashSet<String> = rules.iter().map(|r| r.column.to_lowercase()).collect();
+        let telling = names.iter().cloned().chain(rules.iter().filter_map(|r| r.table.as_ref()).map(|t| t.to_lowercase())).collect();
+        let known = Known { columns: HashMap::new(), telling, names };
+        Self { rules: rules.clone(), known, views: vec![], index: HashMap::new(), through_views }
     }
 
-    /// Whether `sql` (lowercase) names this rule's column or table.
-    fn mentioned(&self, sql: &str) -> bool {
-        has_word(sql, &self.column) || self.table.as_deref().is_some_and(|t| has_word(sql, t))
+    /// A view and the SQL it stands for, given before its columns. `None` when
+    /// that can't be read, which masks them all.
+    pub fn view(&mut self, schema: &str, name: &str, sql: Option<&str>) {
+        self.index.insert((schema.into(), name.into()), self.views.len());
+        let origins = if sql.is_some() { None } else { Some(Err(())) };
+        let sql = sql.unwrap_or_default();
+        self.views.push(View { name: name.to_lowercase(), columns: vec![], sql: sql.into(), words: words(sql), origins });
     }
 
-    fn masks(&self, name: &str, origin: Option<&Origin>, sql: &str) -> bool {
-        match origin {
-            Some(o) => self.covers(o) || (o.view && same(&self.column, &o.column)),
-            None => same(&self.column, name) || self.mentioned(sql),
+    pub fn column(&mut self, schema: &str, table: &str, column: &str, key: K) {
+        let masked = self.rules.iter().any(|r| r.covers(schema, table, column));
+        if masked {
+            self.known.telling.insert(table.to_lowercase());
+        }
+        if let Some(&i) = self.index.get(&(schema.to_string(), table.to_string())) {
+            self.views[i].columns.push(key.clone());
+        }
+        // Names differing only by case share a key: either being masked is enough.
+        *self.known.columns.entry(key).or_default() |= masked;
+    }
+
+    /// A view that may read something masked, and its SQL: answer with [`Catalog::resolve`].
+    pub fn next_view(&mut self) -> Option<(usize, String)> {
+        self.settle();
+        let known = &self.known;
+        let asks = |v: &View<K>| v.origins.is_none() && (!v.words.is_disjoint(&known.telling) || v.columns.iter().any(|k| known.columns[k]));
+        self.views.iter().position(asks).map(|i| (i, self.views[i].sql.clone()))
+    }
+
+    /// What each column of view `i` shows, `None` for a computed one; `Err` when
+    /// the database couldn't say, which masks them all.
+    pub fn resolve(&mut self, i: usize, origins: Result<Vec<Option<K>>, ()>) {
+        self.views[i].origins = Some(origins);
+    }
+
+    /// Masks the view columns that read masked ones, until there are no more.
+    fn settle(&mut self) {
+        let Known { columns, telling, .. } = &mut self.known;
+        loop {
+            let mut changed = false;
+            for view in &self.views {
+                let Some(origins) = &view.origins else { continue };
+                let reads = !view.words.is_disjoint(telling);
+                for (i, key) in view.columns.iter().enumerate() {
+                    let origin = origins.as_ref().map(|o| o.get(i).and_then(Option::as_ref));
+                    let masked = match origin {
+                        Err(()) => true,
+                        Ok(Some(origin)) => columns.get(origin).copied().unwrap_or(true),
+                        Ok(None) => reads,
+                    };
+                    if masked && !columns[key] {
+                        columns.insert(key.clone(), true);
+                        telling.insert(view.name.clone());
+                        changed = true;
+                    }
+                    if let Ok(Some(origin)) = origin
+                        && self.through_views
+                        && columns[key]
+                        && columns.get(origin) == Some(&false)
+                    {
+                        columns.insert(origin.clone(), true);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                return;
+            }
         }
     }
-}
 
-/// Whether `sql` runs SQL written elsewhere: a prepared statement, a cursor, a procedure.
-pub(crate) fn is_indirect(sql: &str) -> bool {
-    INDIRECT.iter().any(|w| has_word(sql, w))
-}
-
-/// Whether `sql` (lowercase) can show a column `rules` name, and by its name.
-pub(crate) fn may_name(rules: &[Rule], sql: &str) -> bool {
-    sql.contains('*') || has_word(sql, "table") || rules.iter().any(|r| has_word(sql, &r.column))
-}
-
-/// Which of a result's `columns` to mask. An origin decides on its own, so an
-/// alias changes nothing. A computed column is masked when `sql` names a masked
-/// column or its table anywhere, or runs SQL that can't be seen: too much rather
-/// than too little.
-pub(crate) fn masked(rules: &[Rule], sql: &str, columns: &[Column]) -> Vec<bool> {
-    if rules.is_empty() {
-        return vec![false; columns.len()];
+    pub fn finish(mut self) -> Known<K> {
+        self.settle();
+        self.known
     }
-    let sql = sql.to_lowercase();
-    let indirect = is_indirect(&sql);
+}
+
+/// The SQL about to run, as far as masking its results needs.
+pub(crate) struct Statement {
+    pub words: HashSet<String>,
+    /// It may read what isn't known: SQL written elsewhere, or tables just made.
+    pub uncertain: bool,
+}
+
+impl Statement {
+    pub fn read(sql: &str) -> Self {
+        let words = words(sql);
+        // A prepared statement, a cursor, a procedure, another file, an identifier in escapes.
+        let elsewhere = ["execute", "fetch", "call", "attach"].iter().any(|w| words.contains(*w)) || sql.to_lowercase().contains("u&\"");
+        Self { uncertain: elsewhere || changes_schema(&words), words }
+    }
+
+    /// Whether it may add, rename or remove tables or columns.
+    pub fn changes_schema(&self) -> bool {
+        changes_schema(&self.words)
+    }
+}
+
+fn changes_schema(words: &HashSet<String>) -> bool {
+    let has = |w: &str| words.contains(w);
+    ["create", "alter", "drop", "rename", "import", "call", "execute"].iter().any(|w| has(w))
+        || (has("do") && !has("conflict"))
+        || (has("select") && has("into") && !has("insert"))
+}
+
+/// Which of a result's `columns` to mask. What a column shows decides on its own,
+/// so an alias changes nothing. A computed one is masked when the SQL names
+/// something masked; so is whatever isn't known, and without `known`, everything:
+/// too much rather than too little.
+pub(crate) fn masked<K: Eq + Hash>(known: Option<&Known<K>>, sql: &Statement, columns: &[Column<K>]) -> Vec<bool> {
+    let Some(known) = known else { return vec![true; columns.len()] };
+    let reads = sql.uncertain || !sql.words.is_disjoint(&known.telling);
     columns
         .iter()
-        .map(|(name, origin)| (origin.is_none() && indirect) || rules.iter().any(|r| r.masks(name, origin.as_ref(), &sql)))
+        .map(|(name, origin)| {
+            let named = || known.names.contains(&name.to_lowercase());
+            match origin {
+                // A column may have been renamed since.
+                Some(key) => known.columns.get(key).is_none_or(|masked| *masked || (sql.uncertain && named())),
+                None => reads || named(),
+            }
+        })
         .collect()
 }
 
-/// Whether `text` (lowercase) has `word` on its own, not inside a longer name.
-pub(crate) fn has_word(text: &str, word: &str) -> bool {
-    count_word(text, word) > 0
+/// Every word and quoted name in `sql`, in lowercase and without the quoting. Each
+/// quote is tried as an opening one, so one in a string or comment hides nothing.
+pub(crate) fn words(sql: &str) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for run in sql.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).filter(|w| !w.is_empty()) {
+        out.insert(run.to_lowercase());
+        out.extend(run.split('$').filter(|w| !w.is_empty()).map(str::to_lowercase));
+    }
+    for (i, open) in sql.char_indices() {
+        let close = match open {
+            '"' | '`' | '\'' => open,
+            '[' => ']',
+            _ => continue,
+        };
+        let mut name = String::new();
+        let mut rest = sql[i + 1..].chars().peekable();
+        while let Some(c) = rest.next() {
+            if c == close && rest.next_if_eq(&close).is_none() {
+                out.insert(name.to_lowercase());
+                break;
+            }
+            name.push(c);
+            if name.len() > MAX_NAME {
+                break;
+            }
+        }
+    }
+    out
 }
 
-/// How many times `text` (lowercase) has `word` on its own.
-pub(crate) fn count_word(text: &str, word: &str) -> usize {
-    let word = word.to_lowercase();
-    let part = |c: char| c.is_alphanumeric() || c == '_';
-    text.match_indices(&word)
-        .filter(|(i, _)| !text[..*i].chars().next_back().is_some_and(part) && !text[*i + word.len()..].chars().next().is_some_and(part))
-        .count()
+/// Longer than any database's names, in bytes: what's quoted past it is text.
+const MAX_NAME: usize = 1024;
+
+/// How many times `sql` has `word`, given in lowercase, on its own.
+pub(crate) fn count_word(sql: &str, word: &str) -> usize {
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| w.eq_ignore_ascii_case(word)).count()
+}
+
+/// A session's rules, and what it knows of the database they apply to.
+#[derive(Clone)]
+pub(crate) struct Masks<K> {
+    pub rules: Arc<[Rule]>,
+    /// Counts the schema changes made through this connection and those opened from it.
+    changes: Arc<AtomicU64>,
+    /// `changes` as of the last load, and what it found; `None` if it failed.
+    loaded: Arc<Mutex<Loaded<K>>>,
+}
+
+type Loaded<K> = (u64, Option<Arc<Known<K>>>);
+
+impl<K> Default for Masks<K> {
+    fn default() -> Self {
+        Self { rules: Arc::default(), changes: Arc::default(), loaded: Arc::new(Mutex::new((0, None))) }
+    }
+}
+
+impl<K> Masks<K> {
+    pub fn new(rules: &[Rule]) -> Self {
+        Self { rules: rules.into(), ..Self::default() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    /// The same rules for another session, which loads for itself.
+    pub fn fork(&self) -> Self {
+        Self { rules: self.rules.clone(), changes: self.changes.clone(), ..Self::default() }
+    }
+
+    pub fn known(&self) -> Option<Arc<Known<K>>> {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).1.clone()
+    }
+
+    /// Notes that the schema may have changed, here or in another session.
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.loaded.lock().unwrap_or_else(PoisonError::into_inner).0 != self.changes()
+    }
+
+    /// Keeps what a load found; `changes` is the count from before it started.
+    pub fn set(&self, changes: u64, known: Result<Known<K>, String>) {
+        let known = known.map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+        *self.loaded.lock().unwrap_or_else(PoisonError::into_inner) = (changes, known.map(Arc::new));
+    }
 }
 
 /// Refuses a value or SQL holding [`PLACEHOLDER`], as when a masked value was
@@ -218,61 +428,109 @@ impl fmt::Display for Rule {
 mod tests {
     use super::*;
 
-    fn from(name: &str, schema: &str, table: &str, column: &str, view: bool) -> Column {
-        (name.into(), Some(Origin { schema: schema.into(), table: table.into(), column: column.into(), view }))
+    /// `users`, `shops` and views over them: `people` renames a column, `shouting`
+    /// computes one, `outer` reads `people`, `broken` can't be resolved.
+    fn known(rules: &str) -> Known<Name> {
+        let rules: Arc<[Rule]> = parse(rules).unwrap().into();
+        let mut catalog = Catalog::new(&rules, false);
+        catalog.view("public", "people", Some("select id, email as address from users"));
+        catalog.view("public", "shouting", Some("select id, upper(email) as loud from users"));
+        catalog.view("public", "outer", Some("select address as a, id from people"));
+        catalog.view("public", "broken", Some("select id from users"));
+        catalog.view("public", "sales", Some("select id from shops"));
+        let tables: [(&str, &[&str]); 7] = [
+            ("users", &["id", "email"]),
+            ("shops", &["id", "city"]),
+            ("people", &["id", "address"]),
+            ("shouting", &["id", "loud"]),
+            ("outer", &["a", "id"]),
+            ("broken", &["id"]),
+            ("sales", &["id"]),
+        ];
+        for (table, columns) in tables {
+            for column in columns {
+                catalog.column("public", table, column, name("public", table, column));
+            }
+        }
+        let of = |table: &str, column: &str| Some(name("public", table, column));
+        while let Some((i, sql)) = catalog.next_view() {
+            catalog.resolve(i, match i {
+                0 => Ok(vec![of("users", "id"), of("users", "email")]),
+                1 => Ok(vec![of("users", "id"), None]),
+                2 => Ok(vec![of("people", "address"), of("people", "id")]),
+                3 => Err(()),
+                _ => panic!("nothing masked in {sql}"),
+            });
+        }
+        catalog.finish()
     }
 
-    fn computed(name: &str) -> Column {
-        (name.into(), None)
-    }
-
-    fn check(rules: &str, sql: &str, column: Column) -> bool {
-        masked(&parse(rules).unwrap(), sql, &[column])[0]
+    fn check(rules: &str, sql: &str, as_name: &str, origin: Option<(&str, &str)>) -> bool {
+        let column = (as_name.to_string(), origin.map(|(table, column)| name("public", table, column)));
+        masked(Some(&known(rules)), &Statement::read(sql), &[column])[0]
     }
 
     #[test]
-    fn an_origin_decides_whatever_the_alias() {
-        let rule = "public.users.email";
-        assert!(check(rule, "select email as x from users", from("x", "public", "users", "email", false)));
-        assert!(check(rule, "", from("Email", "PUBLIC", "Users", "EMAIL", false)));
-        // Another column under the masked one's name is still that other column.
-        assert!(!check(rule, "select id as email from users", from("email", "public", "users", "id", false)));
-        assert!(!check(rule, "", from("email", "public", "shops", "email", false)));
-        assert!(!check(rule, "", from("email", "audit", "users", "email", false)));
-        for any in ["email", "users.email", "*.users.email", "*.*.email", "public.*.email"] {
-            assert!(check(any, "", from("x", "public", "users", "email", false)), "{any}");
+    fn what_a_column_shows_decides_whatever_the_alias() {
+        for rule in ["email", "users.email", "public.users.email", "*.*.EMAIL", "PUBLIC.Users.email"] {
+            assert!(check(rule, "", "x", Some(("users", "email"))), "{rule}");
+            assert!(!check(rule, "select id as email from users", "email", Some(("users", "id"))), "{rule}");
         }
-        assert!(!check("users.email", "", from("email", "public", "shops", "email", false)));
+        assert!(!check("audit.users.email", "", "x", Some(("users", "email"))));
+        assert!(check("email", "", "x", Some(("made_since", "id"))), "what isn't known is masked");
     }
 
     #[test]
     fn computed_columns_are_masked_when_the_sql_names_what_is_masked() {
-        let rule = "public.users.email";
-        for sql in [
-            "select lower(EMAIL) as x from u",
-            "select row_to_json(u) as x from public.\"Users\" u",
-            "select x from (select 1 as x union select email from users) t",
-            "execute find_someone",
-            "fetch all from c",
-        ] {
-            assert!(check(rule, sql, computed("x")), "{sql}");
+        for rule in ["email", "public.users.email"] {
+            for sql in [
+                "select lower(EMAIL) as x from u",
+                "select row_to_json(u) as x from public.\"Users\" u",
+                "select 'public' as x union all select * from users",
+                "with t(x) as (select * from users) select lower(x) from t",
+                "select 'it\"s' as x from \"users\"",
+                "select max(loud) as x from shouting",
+                "execute find_someone",
+                "fetch all from c",
+                "select U&\"\\0065mail\"",
+                "create table t as select 1; select x from t",
+            ] {
+                assert!(check(rule, sql, "x", None), "{rule}: {sql}");
+            }
+            assert!(check(rule, "select * from people_of()", "email", None), "by its own name");
+            assert!(!check(rule, "select count(*) as x from shops", "x", None));
+            assert!(!check(rule, "select user_emails, email2 from users_old", "x", None), "longer names are others");
         }
-        assert!(check(rule, "select * from people()", computed("email")), "by its own name");
-        assert!(!check(rule, "select count(*) as x from orders", computed("x")));
-        assert!(!check(rule, "select user_emails, email2 from users_old", computed("x")), "longer names are others");
     }
 
     #[test]
-    fn a_views_column_is_masked_by_name() {
+    fn views_are_masked_by_what_they_read() {
         let rule = "public.users.email";
-        assert!(check(rule, "", from("x", "public", "active_users", "email", true)));
-        assert!(!check(rule, "", from("x", "public", "active_users", "id", true)));
-        assert!(check("active_users.contact", "", from("x", "public", "active_users", "contact", true)));
+        assert!(check(rule, "", "x", Some(("people", "address"))) && !check(rule, "", "x", Some(("people", "id"))));
+        assert!(check(rule, "", "x", Some(("shouting", "loud"))) && !check(rule, "", "x", Some(("shouting", "id"))));
+        assert!(check(rule, "", "x", Some(("outer", "a"))) && !check(rule, "", "x", Some(("outer", "id"))));
+        assert!(check(rule, "", "x", Some(("broken", "id"))), "a view that can't be read");
+        assert!(!check(rule, "", "x", Some(("sales", "id"))));
+        assert!(check("people.address", "", "x", Some(("people", "address"))));
+        assert!(!check("people.address", "", "x", Some(("users", "email"))));
     }
 
     #[test]
-    fn nothing_is_masked_without_rules() {
-        assert_eq!(masked(&[], "execute x", &[computed("email")]), [false]);
+    fn quoted_names_are_read_without_their_quoting() {
+        let rules: Arc<[Rule]> = parse(r#""private""email""#).unwrap().into();
+        let mut catalog = Catalog::new(&rules, false);
+        catalog.column("main", "t", "id", name("main", "t", "id"));
+        let known = catalog.finish();
+        let hidden = |sql: &str| masked(Some(&known), &Statement::read(sql), &[("x".into(), None)])[0];
+        assert!(hidden(r#"select lower("private""email") as x from u"#));
+        assert!(hidden(r#"select 'a "' || lower("Private""Email") as x from u"#), "after a stray quote");
+        assert!(!hidden(r#"select "email" as x from u"#));
+        assert!(words("select `a``b`, [c d], e$f").is_superset(&HashSet::from(["a`b", "c d", "e$f"].map(String::from))));
+    }
+
+    #[test]
+    fn everything_is_masked_when_nothing_could_be_loaded() {
+        assert_eq!(masked::<Name>(None, &Statement::read("select 1"), &[("x".into(), None)]), [true]);
     }
 
     #[test]

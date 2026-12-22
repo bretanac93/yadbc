@@ -4,18 +4,18 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
 use tokio::sync::Mutex;
 
 use crate::check::CheckError;
-use crate::mask::{self, Origin, Rule};
 use crate::connections::{ServerSettings, SslMode};
+use crate::mask::{self, Catalog, Known, Masks, Name, Rule, Statement};
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::Trust;
 use crate::{auth, ssh};
@@ -34,7 +34,7 @@ pub struct Mysql {
     read_only: bool,
     /// Set when the connection is lost: queries need a new session.
     closed: Arc<AtomicBool>,
-    masks: Arc<[Rule]>,
+    masks: Masks<Name>,
 }
 
 /// The server's message and code, as the `mysql` client shows them.
@@ -145,7 +145,7 @@ impl Mysql {
                 password_command: None,
                 read_only: false,
                 closed: Arc::new(AtomicBool::new(false)),
-                masks: Arc::default(),
+                masks: Masks::default(),
             })
         });
         task.await.map_err(|e| e.to_string())?
@@ -158,13 +158,53 @@ impl Mysql {
 
     /// Marks the columns `rules` cover as masked in every result, here and on
     /// connections opened from this one.
-    pub(crate) fn with_masks(mut self, rules: &[Rule]) -> Self {
-        self.masks = rules.into();
+    pub(crate) async fn with_masks(mut self, rules: &[Rule]) -> Self {
+        self.masks = Masks::new(rules);
+        self.load_masks().await
+    }
+
+    /// Reads the tables to mask over this connection, before anything else runs on it.
+    async fn load_masks(self) -> Self {
+        if self.has_masks() {
+            let changes = self.masks.changes();
+            let known = load(&mut *self.conn.lock().await, &self.masks.rules).await;
+            self.masks.set(changes, known.map_err(err));
+        }
         self
+    }
+
+    /// Reads the tables again if the schema changed, from another connection: a
+    /// query of ours on this one would reset what `row_count()` and `show warnings` say.
+    async fn catch_up(&self) {
+        if !self.masks.is_stale() {
+            return;
+        }
+        let changes = self.masks.changes();
+        let refresh = async {
+            let aside = self.connect_again().await?;
+            let known = load(&mut *aside.conn.lock().await, &self.masks.rules).await;
+            self.masks.set(changes, known.map_err(err));
+            Ok::<_, String>(())
+        };
+        match tokio::time::timeout(REFRESH_WITHIN, refresh).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
+            Err(_) => eprintln!("couldn't read the tables to mask in time"),
+        }
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        !self.masks.is_empty()
     }
 
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Mysql, String> {
+        let mut mysql = self.connect_again().await?;
+        mysql.masks = self.masks.fork();
+        Ok(mysql.load_masks().await)
+    }
+
+    async fn connect_again(&self) -> Result<Mysql, String> {
         let mut opts = OptsBuilder::from_opts(self.opts.clone());
         if let Some(command) = &self.password_command {
             let command = command.clone();
@@ -175,7 +215,6 @@ impl Mysql {
         mysql.tunnel = self.tunnel.clone();
         mysql.password_command = self.password_command.clone();
         mysql.read_only = self.read_only;
-        mysql.masks = self.masks.clone();
         Ok(mysql)
     }
 
@@ -269,7 +308,14 @@ impl Mysql {
         thread::spawn(move || {
             let result = RT.block_on(async {
                 let mut conn = this.conn.lock().await;
-                let origins = if this.masks.is_empty() { None } else { Origins::load(&mut conn, &this.masks, &sql).await? };
+                let masking = if this.has_masks() {
+                    let mut read = Statement::read(&text);
+                    this.catch_up().await;
+                    read.uncertain |= this.masks.is_stale();
+                    Some((read, this.masks.known()))
+                } else {
+                    None
+                };
                 if read_only {
                     // Preparing refuses more than one statement.
                     let stmt = conn.prep(&sql).await?;
@@ -277,6 +323,9 @@ impl Mysql {
                     conn.query_drop("start transaction read only").await?;
                 }
                 let result = async {
+                    if sink.stopped() {
+                        return Ok(0);
+                    }
                     let mut result = conn.query_iter(sql).await?;
                     // A statement without rows has already reported its count.
                     let (mut rows, mut affected, mut has_columns) = (0u64, result.affected_rows(), false);
@@ -285,9 +334,16 @@ impl Mysql {
                         let kinds: Vec<Cell> = columns.iter().map(cell).collect();
                         if !columns.is_empty() {
                             has_columns = true;
-                            let columns: Vec<mask::Column> = columns.iter().map(|c| (c.name_str().into_owned(), origins.as_ref().and_then(|o| o.of(c)))).collect();
-                            let masked = mask::masked(&this.masks, &text, &columns);
-                            if !sink.columns(columns.into_iter().map(|(name, _)| name).collect(), masked) {
+                            let masked = masking.as_ref().map_or_else(Vec::new, |(read, known)| {
+                                let origins = if read.uncertain { vec![None; columns.len()] } else { shown(&text, &columns) };
+                                // Made elsewhere since: known for the next query.
+                                if known.as_ref().is_some_and(|k| origins.iter().flatten().any(|o| !k.has(o))) {
+                                    this.masks.changed();
+                                }
+                                let columns: Vec<_> = columns.iter().map(|c| c.name_str().into_owned()).zip(origins).collect();
+                                mask::masked(known.as_deref(), read, &columns)
+                            });
+                            if !sink.columns(columns.iter().map(|c| c.name_str().into_owned()).collect(), masked) {
                                 return Ok(rows);
                             }
                         }
@@ -318,6 +374,9 @@ impl Mysql {
                 .await;
                 if read_only {
                     let _ = conn.query_drop("rollback").await;
+                }
+                if masking.is_some_and(|(read, _)| read.changes_schema()) {
+                    this.masks.changed();
                 }
                 result
             });
@@ -363,36 +422,69 @@ pub(crate) fn cancel(opts: Opts, id: u32) {
     });
 }
 
-/// What it takes to trust the origins MySQL reports for a query's columns.
-struct Origins {
-    /// Every view's schema and name, in lowercase: MySQL gives a view's columns
-    /// the view as their table, without saying it's one.
-    views: HashSet<(String, String)>,
+/// Longest a query waits for the tables to be read again.
+const REFRESH_WITHIN: Duration = Duration::from_secs(10);
+
+/// The table columns `sql`'s result columns show; `None` for computed ones, and
+/// for all when it has a nested query: a column's original name is then the one
+/// that query gave it.
+fn shown(sql: &str, columns: &[mysql_async::Column]) -> Vec<Option<Name>> {
+    let nested = mask::count_word(sql, "select") + mask::count_word(sql, "table") > 1;
+    let origin = |c: &mysql_async::Column| {
+        let (schema, table, column) = (c.schema_str(), c.org_table_str(), c.org_name_str());
+        (!nested && ![&schema, &table, &column].iter().any(|s| s.is_empty())).then(|| mask::name(&schema, &table, &column))
+    };
+    columns.iter().map(origin).collect()
 }
 
-impl Origins {
-    /// `None` when the origins of `sql`'s columns can't be trusted: with a nested
-    /// query, a column's original name is the one that query gave it.
-    async fn load(conn: &mut Conn, masks: &[Rule], sql: &str) -> mysql_async::Result<Option<Self>> {
-        let sql = sql.to_lowercase();
-        if mask::count_word(&sql, "select") + mask::count_word(&sql, "table") > 1 || mask::is_indirect(&sql) {
-            return Ok(None);
-        }
-        // Only when it matters: any query resets `row_count()` and `show warnings`.
-        let views = match mask::may_name(masks, &sql) {
-            true => conn.query("select lower(table_schema), lower(table_name) from information_schema.views").await?,
-            false => vec![],
-        };
-        Ok(Some(Self { views: views.into_iter().collect() }))
+/// Reads every table and view column, and what the views that matter read.
+async fn load(conn: &mut Conn, rules: &Arc<[Rule]>) -> mysql_async::Result<Known<Name>> {
+    let mut catalog = Catalog::new(rules, false);
+    let views: Vec<(String, String, Option<String>)> = conn
+        .query(
+            "select table_schema, table_name, view_definition from information_schema.views \
+             where table_schema not in ('sys', 'mysql', 'performance_schema', 'information_schema')",
+        )
+        .await?;
+    for (schema, name, sql) in &views {
+        // Empty without the right to see it.
+        catalog.view(schema, name, sql.as_deref().filter(|s| !s.is_empty()));
     }
+    let columns: Vec<(String, String, String)> =
+        conn.query("select table_schema, table_name, column_name from information_schema.columns order by table_schema, table_name, ordinal_position").await?;
+    for (schema, table, column) in &columns {
+        catalog.column(schema, table, column, mask::name(schema, table, column));
+    }
+    while let Some((i, sql)) = catalog.next_view() {
+        let origins = match conn.prep(&sql).await {
+            Ok(stmt) => {
+                let origins = shown(&sql, &stmt.columns());
+                conn.close(stmt).await?;
+                Ok(origins)
+            }
+            Err(_) => Err(()),
+        };
+        catalog.resolve(i, origins);
+    }
+    Ok(catalog.finish())
+}
 
-    /// The table column `c` shows; `None` when it's computed.
-    fn of(&self, c: &mysql_async::Column) -> Option<Origin> {
-        let (schema, table, column) = (c.schema_str().into_owned(), c.org_table_str().into_owned(), c.org_name_str().into_owned());
-        if [&schema, &table, &column].iter().any(|s| s.is_empty()) {
-            return None;
-        }
-        let view = self.views.contains(&(schema.to_lowercase(), table.to_lowercase()));
-        Some(Origin { schema, table, column, view })
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Event;
+
+    #[test]
+    fn a_statement_canceled_before_it_is_sent_never_runs() {
+        let Some(my) = crate::tests::mysql() else { return };
+        RT.block_on(my.execute_atomically("drop table if exists yadbc_stop; create table yadbc_stop (x int)".into())).unwrap();
+        let held = RT.block_on(my.conn.lock());
+        let query = my.query("insert into yadbc_stop values (1)".into());
+        query.stop.store(true, Ordering::Relaxed);
+        drop(held);
+        assert!(matches!(query.events.recv_blocking(), Ok(Event::Canceled)));
+        let rs = RT.block_on(crate::schema::collect(my.query("select count(*) from yadbc_stop".into()))).unwrap();
+        assert_eq!(rs.get(0, 0), Some("0"));
+        RT.block_on(my.execute_atomically("drop table yadbc_stop".into())).unwrap();
     }
 }

@@ -200,19 +200,21 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 
 List a connection's sensitive columns under **Masking**, separated by commas: `public.users.email`, `users.phone` (any schema) or `ssn` (any table). On MySQL the schema is the database; on SQLite, `main`. Quote names holding a dot, comma or space. Changes apply the next time you connect.
 
-Their values show as `••••••` in the grid, cell preview, copies, CSV exports and `run_query` over MCP, which also lists them as `masked`. NULL still shows as NULL. Masked cells can't be edited, foreign keys on them can't be followed, and saving, importing or an agent's SQL is refused if it holds `••••••`. Rows are still saved by their real primary key, masked or not.
+Their values show as `••••••` in the grid, cell preview, copies, CSV exports and `run_query` over MCP, which also lists them as `masked`. NULL still shows as NULL. Masked cells can't be edited, foreign keys on them can't be followed, and SQL holding `••••••` is refused, whether typed, bound as a parameter, imported, saved or sent by an agent. Rows are still saved by their real primary key, masked or not.
 
 In a query's results the database says which table column each one shows, so an alias doesn't unmask it. Where it can't say, too much is masked rather than too little:
 
-- A computed column (`lower(email)`, `row_to_json(users)`, a `union`) is masked if the SQL names a masked column or its table anywhere, even `count(*)` from that table. So is every computed column of an `execute`, `fetch` or `call`.
+- A computed column (`lower(email)`, `row_to_json(users)`, a `union`) is masked if the SQL names a masked column, or a table or view that has one, even `count(*)` from that table. So is every computed column of an `execute`, `fetch` or `call`.
 - This also goes for every column of several PostgreSQL statements run at once, and of MySQL queries with a nested `select`. Run one statement at a time to see the rest.
-- A view's column is masked if it has a masked column's name. SQLite sees through views to the table.
+- A view's column is masked if it shows or is computed from a masked one, or has a rule of its own. On SQLite, a rule on a view's column masks the table's column under it too.
+- The tables are read when you connect, and again after SQL that changes them. Until that's possible, such as inside a transaction, more is masked. If they can't be read at all, everything is: reconnect to try again.
 
 Masking keeps values off the screen and out of shared output. It isn't access control:
 
 - Anyone who writes SQL can still filter, sort or join by a masked column, and so learn about its values.
 - A rule covers a whole column, not a key inside it: an address kept in another column's JSON shows unless that column is masked too.
-- A view or function that renames or computes from a masked column gives it away, unless you mask the view's column too. So does a partition queried by its own name.
+- A function that returns a masked column under another name gives it away. So does a table it was copied to under another name, or a partition queried by its own name.
+- A column that another client renames keeps its old rule until you reconnect.
 - Database error messages, and SQL you type (kept in the editor and history), are shown as they are.
 - To keep data from someone, or from an agent, connect as a role that can't read it.
 

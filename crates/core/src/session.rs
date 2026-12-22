@@ -56,13 +56,16 @@ impl Session {
     /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
     pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
         match &conn.kind {
-            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks))),
-            Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks))),
+            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks).await)),
+            Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks).await)),
             Kind::Sqlite { path } => Ok(Session::Sqlite(Sqlite::open(path, conn.read_only).await?.with_masks(&conn.masks))),
         }
     }
 
     pub fn query(&self, sql: String) -> Query {
+        if let Err(e) = self.check_placeholder(&sql) {
+            return Query::refused(e);
+        }
         match self {
             Session::Pg(pg) => pg.query(sql),
             Session::Mysql(my) => my.query(sql),
@@ -74,12 +77,27 @@ impl Session {
     /// Runs `sql` without letting it change the database. Postgres takes one
     /// statement; see [`Pg::query_read_only`].
     pub fn query_read_only(&self, sql: String) -> Query {
+        if let Err(e) = self.check_placeholder(&sql) {
+            return Query::refused(e);
+        }
         match self {
             Session::Pg(pg) => pg.query_read_only(sql),
             Session::Mysql(my) => my.query_read_only(sql),
             Session::Sqlite(lite) => lite.query_read_only(sql),
             Session::Synthetic { .. } => self.query(sql),
         }
+    }
+
+    /// Where columns are masked, SQL holding the placeholder is refused, however
+    /// it got there: running it could write it over the real value.
+    fn check_placeholder(&self, sql: &str) -> Result<(), String> {
+        let masks = match self {
+            Session::Pg(pg) => pg.has_masks(),
+            Session::Mysql(my) => my.has_masks(),
+            Session::Sqlite(lite) => lite.has_masks(),
+            Session::Synthetic { .. } => false,
+        };
+        if masks { crate::mask::refuse_placeholder(sql) } else { Ok(()) }
     }
 
     /// How this database spells the SQL yadbc writes.

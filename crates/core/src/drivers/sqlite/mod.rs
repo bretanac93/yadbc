@@ -4,12 +4,13 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::thread;
 
 use crate::Event;
 use crate::check::CheckError;
-use crate::mask::{self, Origin, Rule};
+use crate::mask::{self, Catalog, Known, Name, Rule, Statement};
 use crate::query::{Interrupt, Query, RT, Sink};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
@@ -48,6 +49,10 @@ impl Sqlite {
         self
     }
 
+    pub(crate) fn has_masks(&self) -> bool {
+        !self.masks.is_empty()
+    }
+
     pub(crate) fn query(&self, sql: String) -> Query {
         sqlite_query(self.path.clone(), sql, self.read_only, self.masks.clone())
     }
@@ -83,17 +88,25 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
             use rusqlite::fallible_iterator::FallibleIterator as _;
             use rusqlite::types::ValueRef::*;
             let conn = conn?;
-            // SQLite gives a union's columns the origins of its first query alone.
-            let union = !masks.is_empty() && mask::has_word(&sql.to_lowercase(), "union");
+            let sql_read = (!masks.is_empty()).then(|| Statement::read(&sql));
+            let origins = sql_read.as_ref().and_then(|_| {
+                Origins::load(&conn, &masks).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok()
+            });
+            let trusted = sql_read.as_ref().zip(origins.as_ref()).is_some_and(|(read, o)| !holds_union(&read.words, &o.unions));
             let mut batch = rusqlite::Batch::new(&conn, &sql);
             let (mut last, mut any_columns) = (0u64, false);
             while let Some(mut stmt) = batch.next()? {
+                if sink.stopped() {
+                    return Ok(0);
+                }
                 let n = stmt.column_count();
                 if n > 0 {
                     any_columns = true;
-                    let columns: Vec<mask::Column> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| !union))).collect();
-                    let masked = mask::masked(&masks, &sql, &columns);
-                    if !sink.columns(columns.into_iter().map(|(name, _)| name).collect(), masked) {
+                    let masked = sql_read.as_ref().map_or_else(Vec::new, |read| {
+                        let columns: Vec<_> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| trusted))).collect();
+                        mask::masked(origins.as_ref().map(|o| &o.known), read, &columns)
+                    });
+                    if !sink.columns(stmt.column_names().map(String::from).collect(), masked) {
                         return Ok(0);
                     }
                 }
@@ -131,7 +144,6 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
     });
     Query { events, stop, interrupt }
 }
-
 
 /// Runs `sql`, several statements, as one transaction on the file at `path`.
 pub(crate) async fn execute_atomically(path: String, sql: String) -> Result<(), String> {
@@ -180,7 +192,57 @@ pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
     .map_err(|e| other(e.to_string()))?
 }
 
+/// What's known of the main database's columns, and the views that hold a union:
+/// SQLite gives a union's columns the origins of its first query alone.
+struct Origins {
+    known: Known<Name>,
+    unions: HashSet<String>,
+}
+
+impl Origins {
+    fn load(conn: &rusqlite::Connection, rules: &Arc<[Rule]>) -> rusqlite::Result<Self> {
+        let mut catalog = Catalog::new(rules, true);
+        let list = |kind: &str| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = conn.prepare("select name, coalesce(sql, '') from main.sqlite_master where type = ?1")?;
+            stmt.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        };
+        let mut columns = conn.prepare("select name from pragma_table_xinfo(?1, 'main')")?;
+        for table in list("table")?.into_iter().map(|(name, _)| name).chain(["sqlite_master".into()]) {
+            // A table whose extension isn't loaded can't be read; its columns stay unknown.
+            let Ok(names) = columns.query_map([&table], |r| r.get::<_, String>(0)).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>) else { continue };
+            for column in names.iter().map(String::as_str).chain(["rowid"]) {
+                catalog.column("main", &table, column, mask::name("main", &table, column));
+            }
+        }
+        let views: Vec<_> = list("view")?.into_iter().map(|(name, sql)| (mask::words(&sql), name, sql)).collect();
+        let mut unions = HashSet::new();
+        // Views over one of those hold it too.
+        while let Some((_, name, _)) = views.iter().find(|(words, name, _)| !unions.contains(&name.to_lowercase()) && holds_union(words, &unions)) {
+            unions.insert(name.to_lowercase());
+        }
+        let mut origins = HashMap::new();
+        for (words, view, sql) in &views {
+            // One that no longer works can't be queried either.
+            let Ok(stmt) = conn.prepare(&format!("select * from main.{}", crate::Dialect::SQLITE.ident(view))) else { continue };
+            let trusted = !holds_union(words, &unions);
+            catalog.view("main", view, Some(sql));
+            for c in stmt.columns_with_metadata() {
+                catalog.column("main", view, c.name(), mask::name("main", view, c.name()));
+            }
+            origins.insert(sql.clone(), stmt.columns_with_metadata().map(|c| origin(&c).filter(|_| trusted)).collect::<Vec<_>>());
+        }
+        while let Some((i, sql)) = catalog.next_view() {
+            catalog.resolve(i, origins.get(&sql).cloned().ok_or(()));
+        }
+        Ok(Self { known: catalog.finish(), unions })
+    }
+}
+
+fn holds_union(words: &HashSet<String>, unions: &HashSet<String>) -> bool {
+    words.contains("union") || !words.is_disjoint(unions)
+}
+
 /// The table column `c` shows, seen through views and subqueries; `None` when it's computed.
-fn origin(c: &rusqlite::ColumnMetadata<'_>) -> Option<Origin> {
-    Some(Origin { schema: c.database_name()?.into(), table: c.table_name()?.into(), column: c.origin_name()?.into(), view: false })
+fn origin(c: &rusqlite::ColumnMetadata<'_>) -> Option<Name> {
+    Some(mask::name(c.database_name()?, c.table_name()?, c.origin_name()?))
 }
