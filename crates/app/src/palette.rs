@@ -17,9 +17,9 @@ use yadbc_core::{history, scripts};
 use crate::query_view::{CopySelection, ExplainSql, FollowReference, FormatSql, GoBack, GoForward, PreviewCell, RunAll, RunStatement};
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowHistory, ShowSchema, ShowScripts, Workspace};
-use crate::{OpenSettings, Screen, Shell};
+use crate::{OpenSettings, Screen, Shell, theme};
 
-actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim]);
+actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]);
 
 /// Rows shown; typing more reaches the rest.
 const SHOWN: usize = 50;
@@ -64,14 +64,17 @@ fn commands() -> Vec<Listed> {
         own("Open another connection", NewConnection),
         own("Close connection", CloseConnection),
         own("Toggle Vim keys", ToggleVim),
+        own("Change theme", ChangeTheme),
         own("Open settings", OpenSettings),
     ]
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub enum Mode {
     Open,
     Commands,
+    /// Each theme shows as it's highlighted; Enter keeps it.
+    Themes,
 }
 
 /// An item was chosen; the palette has closed and focus is back where it was.
@@ -93,6 +96,9 @@ pub struct Palette {
     catalog: Vec<Item>,
     /// Scripts and history, read from disk after the palette shows.
     files: Vec<Item>,
+    themes: Vec<Item>,
+    /// The theme to go back to unless another is chosen; `None` when not choosing.
+    theme_before: Option<Option<String>>,
     /// The rows showing, best first.
     found: Rc<Vec<Item>>,
     /// A schema is still loading, so a table may be missing.
@@ -105,11 +111,14 @@ impl EventEmitter<Picked> for Palette {}
 impl Palette {
     fn search(&mut self, cx: &mut Context<Self>) {
         let query = self.state.read(cx).query(cx);
-        let find = |items: &[Item]| -> Vec<Item> { quick_open::rank(items, &query, SHOWN).into_iter().map(|i| items[i].clone()).collect() };
+        let best = |items: &[Item], limit| -> Vec<Item> { quick_open::rank(items, &query, limit).into_iter().map(|i| items[i].clone()).collect() };
+        let find = |items: &[Item]| best(items, SHOWN);
         self.found = Rc::new(match self.mode {
             Mode::Commands => find(&self.commands),
             // The best of each, then the best of those: no copy of a large catalog.
             Mode::Open => find(&[find(&self.catalog), find(&self.files)].concat()),
+            // All of them, to go through with the arrows.
+            Mode::Themes => best(&self.themes, self.themes.len()),
         });
         cx.notify();
     }
@@ -117,11 +126,52 @@ impl Palette {
     /// Changes what the palette lists; its own shortcut closes it.
     fn switch(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode {
-            return window.close_dialog(cx);
+            return self.close(window, cx);
         }
+        self.restore_theme(cx);
         self.mode = mode;
-        self.state.update(cx, |s, cx| s.set_query("", window, cx));
+        self.state.update(cx, |s, cx| {
+            s.set_query("", window, cx);
+            // With nothing typed, the highlight would stay on the old list's row.
+            s.set_selected_index(Some(IndexPath::default()), window, cx);
+        });
+        if mode == Mode::Themes {
+            self.list_themes(cx);
+        }
         self.search(cx);
+    }
+
+    /// Closes without choosing anything.
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_theme(cx);
+        window.close_dialog(cx);
+    }
+
+    fn list_themes(&mut self, cx: &App) {
+        let current = theme::chosen(cx);
+        self.themes = quick_open::themes(theme::names(cx).into_iter().map(String::from), current.as_deref());
+        self.theme_before = Some(current);
+    }
+
+    /// Shows the highlighted theme, or the one before when nothing matches.
+    fn try_theme(&self, row: usize, cx: &mut Context<Self>) {
+        // Not choosing, or already closed and fading out under the mouse.
+        let Some(before) = &self.theme_before else { return };
+        let theme = match self.found.get(row).map(|i| &i.target) {
+            Some(Target::Theme(theme)) => theme,
+            _ => before,
+        };
+        if theme::chosen(cx) != *theme {
+            theme::preview(theme.clone(), cx);
+        }
+    }
+
+    fn restore_theme(&mut self, cx: &mut Context<Self>) {
+        if let Some(before) = self.theme_before.take()
+            && theme::chosen(cx) != before
+        {
+            theme::preview(before, cx);
+        }
     }
 
     fn pick(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -133,9 +183,17 @@ impl Palette {
             if action.partial_eq(&QuickOpen) {
                 return self.switch(Mode::Open, window, cx);
             }
+            if action.partial_eq(&ChangeTheme) {
+                return self.switch(Mode::Themes, window, cx);
+            }
             // Focus goes back first, so the command reaches what it would from the keyboard.
             window.close_dialog(cx);
             return window.dispatch_action(action, cx);
+        }
+        if let Target::Theme(theme) = target {
+            self.theme_before = None;
+            theme::choose(theme, cx);
+            return window.close_dialog(cx);
         }
         window.close_dialog(cx);
         cx.emit(Picked { target, workspace: source.and_then(|i| self.workspaces.get(i).cloned()) });
@@ -153,6 +211,7 @@ fn icon(kind: Kind) -> &'static str {
         Kind::Database => "database",
         Kind::Schema => "folder",
         Kind::History => "clock",
+        Kind::Theme => "palette",
     }
 }
 
@@ -182,7 +241,7 @@ fn render_item(item: &Item, keys: Option<Kbd>, cx: &App) -> AnyElement {
 
 impl Render for Palette {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (view, picked) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let (view, picked, highlighted) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
         let rows = (0..self.found.len()).map(|i| {
             let item = &self.found[i];
             let keys = match item.target {
@@ -191,6 +250,7 @@ impl Render for Palette {
             };
             let label = match item.kind {
                 Kind::Command => item.name.clone(),
+                kind if item.place.text.is_empty() => format!("{}, {}", item.name, kind.label()),
                 kind => format!("{}, {}, {}", item.name, kind.label(), item.place.text),
             };
             let found = self.found.clone();
@@ -199,18 +259,19 @@ impl Render for Palette {
         let (placeholder, label) = match self.mode {
             Mode::Open => ("Go to a connection, table, script…", "Quick open"),
             Mode::Commands => ("Run a command…", "Commands"),
+            Mode::Themes => ("Choose a theme…", "Themes"),
         };
         let empty = if self.loading && self.mode == Mode::Open { "Loading the schema…" } else { "Nothing matches." };
         div()
             .w_full()
             // One Escape closes it, whatever is typed.
-            .capture_action(|_: &Cancel, window, cx| {
-                window.close_dialog(cx);
+            .capture_action(cx.listener(|this, _: &Cancel, window, cx| {
+                this.close(window, cx);
                 cx.stop_propagation();
-            })
+            }))
             // The dialog's own way of closing on a click outside leaves nothing
             // focused for a moment, and the shell would take the focus for good.
-            .on_mouse_down_out(|_, window, cx| window.close_dialog(cx))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close(window, cx)))
             .on_action(cx.listener(|this, _: &QuickOpen, window, cx| this.switch(Mode::Open, window, cx)))
             .on_action(cx.listener(|this, _: &ShowCommands, window, cx| this.switch(Mode::Commands, window, cx)))
             .child(
@@ -227,7 +288,15 @@ impl Render for Palette {
                     .max_h(px(400.))
                     .empty(move |_, _, cx| div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(empty))
                     .on_query(move |_, _, cx| {
-                        let _ = view.update(cx, |this, cx| this.search(cx));
+                        let _ = view.update(cx, |this, cx| {
+                            this.search(cx);
+                            // Typing highlights the first match, which `on_select`
+                            // doesn't report when the first row already was.
+                            this.try_theme(0, cx);
+                        });
+                    })
+                    .on_select(move |ix, _, cx| {
+                        let _ = highlighted.update(cx, |this, cx| this.try_theme(ix.row, cx));
                     })
                     .on_confirm(move |ix, window, cx| {
                         let _ = picked.update(cx, |this, cx| this.pick(ix.row, window, cx));
@@ -253,12 +322,11 @@ fn database_of(connection: &Connection) -> String {
 }
 
 impl Shell {
-    pub(crate) fn open_palette(&mut self, commands_first: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         // Focus on something that's gone would leave commands nowhere to go.
         if window.focused(cx).is_none_or(|f| !f.is_rendered(window)) {
             self.focus.focus(window, cx);
         }
-        let mode = if commands_first { Mode::Commands } else { Mode::Open };
         // Asked now, while focus is still where the command would go.
         let focused = window.focused(cx);
         let everywhere = Place::new(&[], None);
@@ -285,6 +353,8 @@ impl Shell {
             keys,
             catalog: vec![],
             files: vec![],
+            themes: vec![],
+            theme_before: None,
             found: Rc::default(),
             loading: false,
             _subscriptions: vec![],
@@ -302,7 +372,12 @@ impl Shell {
                 }
             }));
         }
-        palette.update(cx, |p, _| p._subscriptions = subscriptions);
+        palette.update(cx, |p, cx| {
+            p._subscriptions = subscriptions;
+            if mode == Mode::Themes {
+                p.list_themes(cx);
+            }
+        });
         self.fill_palette(&palette, cx);
         self.read_files(&palette, cx);
 
@@ -414,4 +489,20 @@ fn file_items(source: usize, place: &str, scripts: Vec<scripts::Script>, past: V
         .filter(|e| seen.insert(e.sql.clone()))
         .map(|e| Item::statement(e.sql, &place, source));
     scripts.chain(past).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, icon};
+    use gpui_kit::AssetSource as _;
+
+    // An icon that isn't embedded draws nothing, and nothing reports it.
+    #[test]
+    fn every_kind_has_an_embedded_icon() {
+        use Kind::*;
+        let kinds = [Command, Connection, Script, Table, View, Function, Database, Schema, History, Theme];
+        let embedded = |name: &str| crate::Assets.load(&format!("icons/{name}.svg")).is_ok_and(|found| found.is_some());
+        let missing: Vec<&str> = kinds.into_iter().map(icon).filter(|name| !embedded(name)).collect();
+        assert!(missing.is_empty(), "add to assets/icons and `Assets`: {missing:?}");
+    }
 }

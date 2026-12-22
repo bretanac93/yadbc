@@ -53,6 +53,9 @@ impl AssetSource for Assets {
             "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
             "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
             "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
+            "icons/file-code.svg" => Some(include_bytes!("../assets/icons/file-code.svg")),
+            "icons/database.svg" => Some(include_bytes!("../assets/icons/database.svg")),
+            "icons/clock.svg" => Some(include_bytes!("../assets/icons/clock.svg")),
             "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
             _ => None,
         };
@@ -390,9 +393,13 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
-            .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(false, window, cx)))
-            .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(true, window, cx)))
+            .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(palette::Mode::Open, window, cx)))
+            .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(palette::Mode::Commands, window, cx)))
             .on_action(|_: &palette::ToggleVim, _, cx| vim::toggle(cx))
+            // Settings previews and saves themes itself, with its own unsaved draft.
+            .when(self.settings.is_none(), |el| {
+                el.on_action(cx.listener(|this, _: &palette::ChangeTheme, window, cx| this.open_palette(palette::Mode::Themes, window, cx)))
+            })
             // Nothing to do while Settings covers the screen, or already picking one.
             .when(self.settings.is_none() && !matches!(self.screen, Screen::Connections(_)), |el| {
                 el.on_action(cx.listener(|this, _: &palette::NewConnection, window, cx| this.show_connections(window, cx)))

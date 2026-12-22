@@ -304,7 +304,7 @@ impl Workspace {
                 self.sidebar.update(cx, |s, cx| s.reveal_schema(&name, window, cx));
             }
             // Showing the workspace was all there was to do.
-            Target::Connection | Target::Database(_) | Target::Command(_) | Target::Saved(_) => {}
+            Target::Connection | Target::Database(_) | Target::Command(_) | Target::Saved(_) | Target::Theme(_) => {}
         }
     }
 

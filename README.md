@@ -201,7 +201,7 @@ In **Settings → Fonts**, choose a family and size for the interface, SQL edito
 
 **Text rendering** applies to the whole app. Choose **System default**, **Grayscale** or **Subpixel**. If subpixel rendering is unavailable, GPUI uses grayscale.
 
-The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. The choice is kept in `~/.config/yadbc/settings.toml`.
+The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. Change theme, in the commands (Ctrl+Shift+P), shows each theme as you move through the list: Enter keeps it, Esc goes back to the one before. The choice is kept in `~/.config/yadbc/settings.toml`.
 
 Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are added to the list and reload when they change.
 

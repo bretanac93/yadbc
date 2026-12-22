@@ -109,6 +109,11 @@ fn apply(cx: &mut App) {
     crate::fonts::apply_ui(cx);
 }
 
+/// The themes' names, in the order they're listed.
+pub fn names(cx: &App) -> Vec<SharedString> {
+    ThemeRegistry::global(cx).sorted_themes().iter().map(|t| t.name.clone()).collect()
+}
+
 /// Shows a theme without saving it; `None` follows the system.
 pub fn preview(name: Option<String>, cx: &mut App) {
     cx.set_global(Choice(name));
@@ -132,8 +137,7 @@ pub fn picker(id: &'static str) -> impl IntoElement {
             PopupMenuItem::new("System light or dark").checked(current.is_none()).on_click(|_, _, cx| choose(None, cx)),
         );
         menu = menu.separator();
-        let names: Vec<SharedString> = ThemeRegistry::global(cx).sorted_themes().iter().map(|t| t.name.clone()).collect();
-        for name in names {
+        for name in names(cx) {
             let checked = current.as_deref() == Some(name.as_ref());
             let pick = name.to_string();
             menu = menu.item(PopupMenuItem::new(name).checked(checked).on_click(move |_, _, cx| choose(Some(pick.clone()), cx)));

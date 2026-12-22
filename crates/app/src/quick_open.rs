@@ -18,6 +18,7 @@ pub enum Kind {
     Database,
     Schema,
     History,
+    Theme,
 }
 
 impl Kind {
@@ -33,6 +34,7 @@ impl Kind {
             Kind::Database => "database",
             Kind::Schema => "schema",
             Kind::History => "history",
+            Kind::Theme => "theme",
         }
     }
 }
@@ -52,6 +54,8 @@ pub enum Target {
     Script(PathBuf),
     /// Puts SQL in a new tab, to review: a function's definition, a past statement.
     Sql(String),
+    /// Applies and saves a theme; `None` follows the system.
+    Theme(Option<String>),
 }
 
 /// Where items are: shared by every item there, as a catalog has thousands.
@@ -207,6 +211,23 @@ pub fn objects(schemas: &[Schema], place: &[&str], source: usize) -> Vec<Item> {
     items
 }
 
+/// The themes to choose from, the `current` one first: the list opens on it, so
+/// opening changes nothing.
+pub fn themes(names: impl Iterator<Item = String>, current: Option<&str>) -> Vec<Item> {
+    let (elsewhere, here) = (Place::new(&[], None), Place::new(&["Current"], None));
+    let mut items: Vec<Item> = std::iter::once(None)
+        .chain(names.map(Some))
+        .map(|theme| {
+            let place = if theme.as_deref() == current { &here } else { &elsewhere };
+            let name = theme.clone().unwrap_or("System light or dark".into());
+            Item::new(Kind::Theme, name, place, None, Target::Theme(theme))
+        })
+        .collect();
+    // Stable: the rest keep their order.
+    items.sort_by_key(|i| !Rc::ptr_eq(&i.place, &here));
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +354,18 @@ mod tests {
             ]
         );
         assert_eq!(items[3].target, Target::Sql("create function total()".into()));
+    }
+
+    #[test]
+    fn themes_start_with_the_current_one() {
+        let list = |current| themes(["Ayu", "Nord", "Nord Light"].map(String::from).into_iter(), current);
+        assert_eq!(names(&list(Some("Nord")), ""), ["Nord", "System light or dark", "Ayu", "Nord Light"]);
+        assert_eq!(names(&list(None), ""), ["System light or dark", "Ayu", "Nord", "Nord Light"]);
+        // A theme whose file is gone: nothing to put first.
+        assert_eq!(names(&list(Some("Gone")), ""), ["System light or dark", "Ayu", "Nord", "Nord Light"]);
+        let nord = list(Some("Nord"));
+        assert_eq!((nord[0].place.text.as_str(), nord[1].place.text.as_str()), ("Current", ""));
+        assert_eq!(nord[1].target, Target::Theme(None));
     }
 
     #[test]
