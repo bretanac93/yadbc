@@ -195,8 +195,8 @@ mod tests {
         let (shown, hidden) = hide_masked(&changes, &rs);
         let sql = script(&session.statements("main", "t", &shown).unwrap());
         assert!(hidden);
-        for secret in ["ana@old.com", "bo@old.com", "cy@new.com", "555"] {
-            assert!(!sql.contains(secret), "{secret} in {sql}");
+        for value in ["ana@old.com", "bo@old.com", "cy@new.com", "555"] {
+            assert!(!sql.contains(value), "{value} in {sql}");
         }
         for part in ["'Anna'", "'Cy'", "NULL", PLACEHOLDER] {
             assert!(sql.contains(part), "no {part} in {sql}");
