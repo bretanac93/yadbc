@@ -33,7 +33,9 @@ pub struct Connected {
 }
 
 pub struct ConnectionsView {
-    file: PathBuf,
+    /// Where `saved` is written, or why it can't be: when the file couldn't be
+    /// read, `saved` lacks its connections, even if the file is repaired since.
+    file: Result<PathBuf, String>,
     saved: Saved,
     /// Filters the list by name, group, engine, host, database or file.
     search: Entity<InputState>,
@@ -84,9 +86,12 @@ impl EventEmitter<Connected> for ConnectionsView {}
 impl ConnectionsView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let file = connections::default_path();
-        let (saved, status) = match connections::load(&file) {
-            Ok(saved) => (saved, None),
-            Err(e) => (Saved::default(), Some(Err(format!("Couldn't read saved connections: {e}")))),
+        let (saved, file, status) = match connections::load(&file) {
+            Ok(saved) => (saved, Ok(file), None),
+            Err(e) => {
+                let blocked = format!("{} couldn't be read, and saving would erase its connections. Repair the file, then restart yadbc.", file.display());
+                (Saved::default(), Err(blocked), Some(Err(format!("Couldn't read saved connections: {e}"))))
+            }
         };
         let mut input = |placeholder: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let (name, host, port, user, database, ca_file, sqlite_path) = (
@@ -404,7 +409,7 @@ impl ConnectionsView {
 
     /// Writes the file, then keeps `saved`; on failure nothing changes.
     fn persist(&mut self, saved: Saved) -> Result<(), String> {
-        connections::save(&self.file, &saved)?;
+        connections::save(self.file.as_ref().map_err(Clone::clone)?, &saved)?;
         self.saved = saved;
         Ok(())
     }

@@ -27,9 +27,12 @@ union all
 select 'main', tbl_name, 'trigger', name, '', sql || ';' from sqlite_master where type = 'trigger'
 order by 1, 2, 3, 4";
 
-// Foreign keys have no names here: `id` tells them apart.
+// Foreign keys have no names here: `id` tells them apart. `references t` names
+// no columns (a NULL "to") and means t's primary key, in the key's own order,
+// which can differ from the order of the table's columns.
 pub(crate) const FOREIGN_KEYS: &str = "
-select 'main', m.name, fk.id, fk.\"from\", 'main', fk.\"table\", fk.\"to\"
+select 'main', m.name, fk.id, fk.\"from\", 'main', fk.\"table\",
+       coalesce(fk.\"to\", (select p.name from pragma_table_info(fk.\"table\") p where p.pk = fk.seq + 1))
 from sqlite_master m join pragma_foreign_key_list(m.name) fk
 where m.type = 'table'
 order by m.name, fk.id, fk.seq";
