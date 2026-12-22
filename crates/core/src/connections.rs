@@ -133,11 +133,22 @@ impl Connection {
 }
 
 impl Connection {
-    /// Whether a session opened from `self` is still one to `saved`: only what
-    /// it's called, how it's filed and what agents may do can differ.
+    /// What it points to, apart from what it's called, how it's filed and what
+    /// agents may do.
+    fn target(&self) -> Connection {
+        Connection { name: String::new(), color: None, group: None, agents: None, ..self.clone() }
+    }
+
+    /// Whether a session opened from `self` is still one to `saved`.
     pub fn same_target(&self, saved: &Connection) -> bool {
-        let Connection { name, color, group, agents, .. } = saved.clone();
-        Connection { name, color, group, agents, ..self.clone() } == *saved
+        self.target() == saved.target()
+    }
+
+    /// Tells targets apart across processes, without giving their settings away.
+    pub fn fingerprint(&self) -> String {
+        use sha2::Digest;
+        let text = toml::to_string(&self.target()).expect("a connection is written as TOML");
+        sha2::Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
     }
 }
 
@@ -218,17 +229,57 @@ pub(crate) fn load_existing(path: &Path) -> Result<Option<Saved>, String> {
 }
 
 /// Writes to a temporary file and renames it over the old one, so neither a
-/// crash nor another process reading ever meets a truncated file. A link, as
-/// dotfile managers make, stays one: the file it points to is replaced.
+/// crash nor another process reading ever meets a truncated file. Keeps the
+/// old one's permissions, and a link, as dotfile managers make, stays one.
+///
+/// # Errors
+/// When the file can't be written, or is marked read-only.
 pub(crate) fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(err)?;
+    let target = link_target(path).map_err(err)?;
+    let dir = target.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(err)?;
+    let existing = match std::fs::metadata(&target) {
+        Ok(meta) if meta.permissions().readonly() => return Err(format!("{}: the file is read-only", path.display())),
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(err(e)),
+    };
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".yadbc-");
+    // A new file gets what the umask allows, not tempfile's owner-only.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let mut tmp = builder.tempfile_in(dir).map_err(err)?;
+    if let Some(permissions) = existing {
+        tmp.as_file().set_permissions(permissions).map_err(err)?;
     }
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let tmp = target.with_extension("toml.tmp");
-    std::fs::write(&tmp, text).map_err(err)?;
-    std::fs::rename(&tmp, &target).map_err(err)
+    tmp.write_all(text.as_bytes()).map_err(err)?;
+    // Not tempfile's own rename: on Windows it fails while someone reads the old file.
+    let (_, tmp) = tmp.keep().map_err(|e| err(e.error))?;
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        err(e)
+    })
+}
+
+/// Where `path` ends up after following links, even if nothing is there yet.
+fn link_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    // As many as Linux follows; more is a loop.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_symlink() => {
+                let link = std::fs::read_link(&target)?;
+                target = target.parent().unwrap_or(Path::new("")).join(link);
+            }
+            Ok(_) => return Ok(target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(target),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many links"))
 }
 
 /// Replaces the file whole.
@@ -344,17 +395,43 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn saving_through_a_link_keeps_it() {
+    fn saving_keeps_links_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
         let path = tmp("link");
-        let real = path.with_file_name("dotfiles.toml");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&real, "").unwrap();
-        std::os::unix::fs::symlink(&real, &path).unwrap();
-        let mut saved = Saved::default();
-        saved.add_group("shop".into());
-        save(&path, &saved).unwrap();
-        assert!(path.is_symlink());
-        assert_eq!(load(&real).unwrap(), saved);
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        // Relative and nested, with nothing at the end yet.
+        symlink("middle.toml", &path).unwrap();
+        symlink("dotfiles/real.toml", dir.join("middle.toml")).unwrap();
+        let real = dir.join("dotfiles/real.toml");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        replace_file(&path, "one").unwrap();
+        assert!(path.is_symlink() && dir.join("middle.toml").is_symlink());
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o600)).unwrap();
+        replace_file(&path, "two").unwrap();
+        assert_eq!((std::fs::read_to_string(&real).unwrap().as_str(), mode(&real)), ("two", 0o600));
+        std::fs::set_permissions(&real, PermissionsExt::from_mode(0o400)).unwrap();
+        assert!(replace_file(&path, "three").is_err());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "two");
+        // A new file is as readable as any other the person makes.
+        let (new, plain) = (dir.join("new.toml"), dir.join("plain"));
+        replace_file(&new, "").unwrap();
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(mode(&new), mode(&plain));
+        symlink("loop.toml", dir.join("loop.toml")).unwrap();
+        assert!(replace_file(&dir.join("loop.toml"), "").is_err());
+        assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1, "no temporary files left");
+    }
+
+    #[test]
+    fn a_fingerprint_changes_only_with_the_target() {
+        let conn = Connection { id: "1".into(), ..Connection::new("prod".into(), Kind::Postgres(ServerSettings::default())) };
+        let relabeled = Connection { name: "x".into(), color: Some("red".into()), group: Some("g".into()), agents: Some(Access::Disabled), ..conn.clone() };
+        assert_eq!(conn.fingerprint(), relabeled.fingerprint());
+        let moved = Kind::Postgres(ServerSettings { host: "elsewhere".into(), ..ServerSettings::default() });
+        for other in [Connection { kind: moved, ..conn.clone() }, Connection { read_only: true, ..conn.clone() }] {
+            assert_ne!(conn.fingerprint(), other.fingerprint());
+        }
     }
 
     #[test]

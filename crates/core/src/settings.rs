@@ -193,12 +193,14 @@ mod tests {
         let settings = Settings { agents: Guard::Strict, ..Settings::default() };
         save(&path, &settings).unwrap();
         std::thread::scope(|s| {
-            let writer = s.spawn(|| (0..500).for_each(|_| save(&path, &settings).unwrap()));
-            while !writer.is_finished() {
+            let write = || (0..200).for_each(|_| save(&path, &settings).unwrap());
+            let writers = [s.spawn(write), s.spawn(write)];
+            while !writers.iter().all(|w| w.is_finished()) {
                 // The file itself: `load` would also say Strict for a torn one.
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "agents = \"strict\"\n");
             }
         });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary files left");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
