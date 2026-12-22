@@ -187,7 +187,7 @@ impl QueryView {
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
                     this.follow_transaction(false, cx);
-                    this.notice = Some(Err(format!("Nothing saved: {e}")));
+                    this.notice = Some(Err(transaction::work_failed("save", &e, &this.session.transaction(), this.session.is_closed())));
                     cx.notify();
                 }
             });

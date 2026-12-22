@@ -26,6 +26,7 @@ pub mod update;
 mod drivers;
 mod query;
 mod result;
+mod timeout;
 mod tls;
 #[cfg(test)]
 mod tests;

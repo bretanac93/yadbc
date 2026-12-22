@@ -6,12 +6,13 @@ pub(crate) mod structure;
 
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::Event;
+use crate::{Event, timeout};
 use crate::check::CheckError;
-use crate::query::{Interrupt, Query, RT, Sink};
+use crate::query::{Interrupt, Query, RT, Sink, Turn};
 use crate::transaction::{Step, Tracker, Transaction, TxState};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
@@ -55,6 +56,8 @@ pub struct Sqlite {
     pub read_only: bool,
     /// Opened by the first query.
     conn: Arc<Mutex<Option<Open>>>,
+    /// See [`crate::Session::with_timeout`].
+    pub(crate) limit: Option<Duration>,
     pub(crate) tx: Tracker,
 }
 
@@ -65,7 +68,7 @@ impl Sqlite {
     }
 
     fn with_access(path: String, read_only: bool) -> Self {
-        Self { path, read_only, conn: Arc::default(), tx: Tracker::default() }
+        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default() }
     }
 
     /// Fails unless the file at `path` exists and is a SQLite database.
@@ -76,19 +79,21 @@ impl Sqlite {
 
     /// Another connection to the same file.
     pub(crate) fn reconnect(&self) -> Self {
-        Self::with_access(self.path.clone(), self.read_only)
+        Self { limit: self.limit, ..Self::with_access(self.path.clone(), self.read_only) }
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
         let (mut sink, events, turn) = Sink::new();
         let (this, this_turn) = (self.clone(), turn.clone());
-        let interrupt = Arc::new(OnceLock::new());
-        let handle = interrupt.clone();
+        let handle = Arc::new(OnceLock::new());
+        let interrupt = Arc::new(Interrupt::Sqlite(handle.clone()));
+        let stop = interrupt.clone();
         thread::spawn(move || {
             let result = match RT.block_on(this_turn.wait(&this.conn)) {
                 Some(mut slot) => {
                     let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
                         let _ = handle.set(conn.get_interrupt_handle());
+                        let _watch = timeout::watch(&this_turn, &stop, this.limit);
                         let result = run(conn, &sql, &mut sink, &this.tx, replaced);
                         this.track(conn);
                         result
@@ -108,9 +113,10 @@ impl Sqlite {
                 }
                 _ => None,
             };
+            sink.interrupted = result.as_ref().is_err_and(interrupted);
             sink.finish(result.map_err(|e| e.to_string()), at);
         });
-        Query { events, turn, interrupt: Interrupt::Sqlite(interrupt) }
+        Query { events, turn, interrupt }
     }
 
     /// On a read-only connection of its own.
@@ -144,7 +150,8 @@ impl Sqlite {
     pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
         let this = self.clone();
         RT.spawn_blocking(move || {
-            let mut slot = this.conn.clone().blocking_lock_owned();
+            let turn = Arc::<Turn>::default();
+            let mut slot = RT.block_on(turn.wait(&this.conn)).ok_or("canceled")?;
             before.check_same(&this.tx.get())?;
             let (conn, replaced) = this.connection(&mut slot).map_err(|e| e.to_string())?;
             if replaced {
@@ -152,14 +159,20 @@ impl Sqlite {
             }
             let (joins, step) = (!conn.is_autocommit(), Step::new());
             let (begin, end) = if joins { (step.begin(), step.release()) } else { ("begin".into(), "commit".into()) };
-            let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql)).and_then(|()| conn.execute_batch(&end));
+            let handle = Arc::new(OnceLock::from(conn.get_interrupt_handle()));
+            let watch = timeout::watch(&turn, &Arc::new(Interrupt::Sqlite(handle)), this.limit);
+            let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql));
+            drop(watch);
+            // Nothing after the work is stopped, the commit least of all.
+            RT.block_on(turn.end());
+            let result = result.and_then(|()| conn.execute_batch(&end));
             // Some errors, such as a full disk, have already undone everything.
             if result.is_err() && !conn.is_autocommit() {
                 let undo = if joins { format!("{}; {}", step.undo(), step.release()) } else { "rollback".into() };
                 let _ = conn.execute_batch(&undo);
             }
             this.track(conn);
-            result.map_err(|e| e.to_string())
+            result.map_err(|e| turn.clock.late(interrupted(&e)).map_or_else(|| e.to_string(), |late| late.to_string()))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -168,6 +181,11 @@ impl Sqlite {
     pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
         check(self.path.clone(), sql).await
     }
+}
+
+/// Whether an interrupt stopped it.
+fn interrupted(e: &rusqlite::Error) -> bool {
+    e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
 }
 
 fn state(conn: &rusqlite::Connection) -> TxState {

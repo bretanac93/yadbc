@@ -6,11 +6,13 @@ use yadbc_sql::caution::{Caution, caution};
 
 use super::*;
 
-/// What the connection asks about, and its name to show when it does.
+/// What the connection asks about, its name to show when it does, and its time limit.
 #[derive(Clone)]
 pub struct Safety {
     connection: SharedString,
     confirm: Confirm,
+    /// How long a run may wait for the database.
+    pub(super) timeout: Option<Duration>,
 }
 
 impl Safety {
@@ -19,6 +21,7 @@ impl Safety {
         Self {
             connection: saved.map_or("this connection".into(), |c| c.name.clone().into()),
             confirm: saved.map(|c| c.confirm).unwrap_or_default(),
+            timeout: saved.and_then(|c| c.timeout).map(|s| Duration::from_secs(s.get().into())),
         }
     }
 }

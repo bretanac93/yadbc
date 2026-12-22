@@ -184,6 +184,7 @@ impl QueryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let session = session.with_timeout(safety.timeout);
         let dialect = session.dialect();
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -802,7 +803,7 @@ impl QueryView {
                 }
                 this.notice = Some(match result {
                     Ok(()) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
-                    Err(e) => Err(format!("Nothing imported: {e}")),
+                    Err(e) => Err(transaction::work_failed("import", &e, &this.session.transaction(), this.session.is_closed())),
                 });
                 cx.notify();
             });
@@ -982,6 +983,7 @@ impl QueryView {
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
         let mut stopped = false;
         for ev in batch {
+            let timed_out = matches!(ev, Event::TimedOut { .. });
             match self.exec.apply(ev) {
                 Step::Nothing => {}
                 Step::Follow(i) => self.show_result(i, cx),
@@ -1011,7 +1013,13 @@ impl QueryView {
                     if let Some(b) = &mut self.browsing {
                         b.restore = None;
                     }
+                    let script = self.ran.as_ref().is_some_and(|sql| yadbc_sql::statements(sql, self.session.dialect()).len() > 1);
                     self.record(None, Some(message.clone()), cx);
+                    if timed_out {
+                        let as_one = matches!(self.session, Session::Pg(_));
+                        let next = self.after_timeout(script, as_one);
+                        self.exec.explain_timeout(format!("{message} {next}"));
+                    }
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
                     self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {

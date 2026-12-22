@@ -72,6 +72,33 @@ fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: b
     }
 }
 
+/// What became of a run that timed out, and how to go on. `ended`: it took the
+/// open transaction with it. `script`: it had several statements, which
+/// Postgres (`as_one`) runs as one.
+pub(super) fn after_timeout(tx: &Transaction, ended: bool, script: bool, as_one: bool) -> String {
+    let now = match tx.state {
+        TxState::Failed => "The transaction failed with it. Roll it back to go on.",
+        TxState::Open => "The transaction is still open, with everything that finished before. Commit it, or roll it back.",
+        _ if ended => "The database rolled the open transaction back too.",
+        _ if script && as_one => "Nothing from this run was kept, except what it committed itself.",
+        _ if script => "Statements that finished before that are kept.",
+        _ => "You can run it again.",
+    };
+    format!("{now}\nThe limit is under Safety in the connection's settings.")
+}
+
+/// What to say when a `save` or an `import` failed. `closed`: the connection
+/// was lost, so the commit may have arrived; not if it was part of a
+/// transaction, which is lost whole.
+pub(super) fn work_failed(work: &str, error: &str, tx: &Transaction, closed: bool) -> String {
+    let done = if work == "import" { "imported" } else { "saved" };
+    if closed && tx.state != TxState::Lost {
+        format!("The rows may or may not have been {done}: check after reconnecting. {error}")
+    } else {
+        format!("Nothing {done}: {error}")
+    }
+}
+
 impl QueryView {
     /// Stops a paused query to make way for `next`. Canceling it would fail the
     /// transaction it's in, so there its rows are left unread instead, unless
@@ -123,6 +150,11 @@ impl QueryView {
             });
         }));
         cx.notify();
+    }
+
+    pub(super) fn after_timeout(&self, script: bool, as_one: bool) -> String {
+        let tx = self.session.transaction();
+        after_timeout(&tx, tx.ended_since(&self.tx.seen), script, as_one)
     }
 
     /// Looks at the state again after anything that may have changed it.
@@ -334,7 +366,28 @@ impl QueryView {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
-    use super::{Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+    use super::{after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+
+    #[test]
+    fn a_timeout_says_how_to_go_on() {
+        let tx = |state| Transaction { state, ..Default::default() };
+        let auto = tx(TxState::AutoCommit);
+        assert!(after_timeout(&tx(TxState::Failed), false, true, true).contains("Roll it back"));
+        assert!(after_timeout(&tx(TxState::Open), false, false, false).contains("still open"));
+        assert!(after_timeout(&auto, true, true, false).contains("rolled the open transaction back"));
+        assert!(after_timeout(&auto, false, true, true).starts_with("Nothing from this run was kept"));
+        assert!(after_timeout(&auto, false, true, false).contains("are kept"));
+        assert!(after_timeout(&auto, false, false, true).starts_with("You can run it again."));
+    }
+
+    #[test]
+    fn a_save_without_an_answer_isnt_called_unsaved() {
+        let auto = Transaction::default();
+        let lost = Transaction { state: TxState::Lost, ..Default::default() };
+        assert_eq!(work_failed("save", "bad", &auto, false), "Nothing saved: bad");
+        assert_eq!(work_failed("import", "bad", &auto, true), "The rows may or may not have been imported: check after reconnecting. bad");
+        assert_eq!(work_failed("import", "bad", &lost, true), "Nothing imported: bad", "it went with the transaction");
+    }
 
     #[test]
     fn the_label_counts_from_begin() {

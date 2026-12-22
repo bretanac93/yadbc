@@ -1,6 +1,8 @@
 //! An open connection: connecting from saved settings, running queries, and
 //! everything that differs between the drivers.
 
+use std::time::Duration;
+
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
 use crate::drivers::sqlite::Sqlite;
@@ -27,6 +29,19 @@ impl Session {
             Session::Sqlite(lite) => Session::Sqlite(lite.reconnect()),
             Session::Synthetic { .. } => self.clone(),
         })
+    }
+
+    /// Runs, saves, imports and plans on this session, and on ones forked from
+    /// it, are stopped once they have waited this long for the database. Clones
+    /// made before keep their own limit.
+    pub fn with_timeout(mut self, limit: Option<Duration>) -> Session {
+        match &mut self {
+            Session::Pg(pg) => pg.limit = limit,
+            Session::Mysql(my) => my.limit = limit,
+            Session::Sqlite(lite) => lite.limit = limit,
+            Session::Synthetic { .. } => {}
+        }
+        self
     }
 
     /// For Postgres: the database connected to, and the others on the server
@@ -160,7 +175,8 @@ impl Session {
             (TxCommand::Commit, _) => "commit",
             (TxCommand::Rollback, _) => "rollback",
         };
-        crate::schema::collect(self.query(sql.into())).await.map(|_| ())
+        // Without a limit: a commit that's stopped may or may not have happened.
+        crate::schema::collect(self.clone().with_timeout(None).query(sql.into())).await.map(|_| ())
     }
 
     /// Runs `statements`, all of them, or none if one fails. With a transaction
