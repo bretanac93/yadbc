@@ -16,6 +16,7 @@ use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::Trust;
+use crate::transaction::{self, Tracker, TxState};
 use crate::{auth, ssh};
 
 /// An open MySQL connection. Cheap to clone; queries run one at a time.
@@ -32,6 +33,7 @@ pub struct Mysql {
     read_only: bool,
     /// Set when the connection is lost: queries need a new session.
     closed: Arc<AtomicBool>,
+    pub(crate) tx: Tracker,
 }
 
 /// The server's message and code, as the `mysql` client shows them.
@@ -134,6 +136,9 @@ impl Mysql {
     async fn connect(opts: Opts) -> Result<Mysql, String> {
         let task = RT.spawn(async move {
             let conn = Conn::new(opts.clone()).await.map_err(err)?;
+            let tx = Tracker::default();
+            // The server may start connections with auto-commit off.
+            track(&tx, &conn);
             Ok(Mysql {
                 id: conn.id(),
                 conn: Arc::new(Mutex::new(conn)),
@@ -142,6 +147,7 @@ impl Mysql {
                 password_command: None,
                 read_only: false,
                 closed: Arc::new(AtomicBool::new(false)),
+                tx,
             })
         });
         task.await.map_err(|e| e.to_string())?
@@ -182,19 +188,50 @@ impl Mysql {
         err(e)
     }
 
-    /// Runs `sql`, several statements, as one transaction. Statements such as
-    /// `create table` commit on their own in MySQL, so only data changes undo.
+    /// Like [`track`] after an error or a cancel, which come without the
+    /// state: a deadlock ends the transaction, most errors don't.
+    async fn ask_state(&self, conn: &mut Conn) {
+        // The first reads what the stopped query left, and may get its error.
+        if conn.ping().await.is_ok() || conn.ping().await.is_ok() {
+            track(&self.tx, conn);
+        }
+    }
+
+    /// Runs `sql`, several statements, all or none. Inside an open transaction
+    /// they stay uncommitted with the rest of it. Statements such as `create
+    /// table` commit on their own in MySQL, so only data changes undo.
     pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
+        self.within(|conn| conn.query_drop(sql), true).await
+    }
+
+    /// Runs `work` in a transaction, or in part of the one open now, and keeps
+    /// what it did if it succeeds and `keep` says so.
+    async fn within<T: Send + 'static>(
+        &self,
+        work: impl for<'a> FnOnce(&'a mut Conn) -> futures_util::future::BoxFuture<'a, mysql_async::Result<T>> + Send + 'static,
+        keep: bool,
+    ) -> Result<T, String> {
         let this = self.clone();
         RT.spawn(async move {
             let mut conn = this.conn.lock().await;
-            conn.query_drop("start transaction").await.map_err(|e| this.note(e))?;
-            match conn.query_drop(sql).await {
-                Ok(()) => conn.query_drop("commit").await.map_err(|e| this.note(e)),
-                Err(e) => {
-                    let _ = conn.query_drop("rollback").await;
-                    Err(this.note(e))
-                }
+            // `start transaction` would commit the one that's open.
+            let joins = this.tx.get().holds_writes();
+            conn.query_drop(if joins { transaction::SAVEPOINT } else { "start transaction" }).await.map_err(|e| this.note(e))?;
+            let result = work(&mut conn).await;
+            let end = match (joins, keep && result.is_ok()) {
+                (true, true) => transaction::RELEASE,
+                (true, false) => transaction::UNDO,
+                (false, true) => "commit",
+                (false, false) => "rollback",
+            };
+            let ended = conn.query_drop(end).await;
+            this.ask_state(&mut conn).await;
+            let value = result.map_err(|e| this.note(e))?;
+            match ended {
+                // Nothing to undo or release: a statement such as `create table`
+                // committed, which ends the savepoint too.
+                Err(mysql_async::Error::Server(e)) if joins && e.code == 1305 => Ok(value),
+                ended => ended.map(|()| value).map_err(|e| this.note(e)),
             }
         })
         .await
@@ -224,16 +261,8 @@ impl Mysql {
     /// The first column of each row of `sql`'s last result, inside a transaction
     /// that is always rolled back: for EXPLAIN ANALYZE, which runs the statement.
     pub(crate) async fn rolled_back(&self, sql: String) -> Result<Vec<String>, String> {
-        let this = self.clone();
-        RT.spawn(async move {
-            let mut conn = this.conn.lock().await;
-            conn.query_drop("start transaction").await.map_err(|e| this.note(e))?;
-            let result = conn.query::<Option<String>, _>(sql).await;
-            let _ = conn.query_drop("rollback").await;
-            Ok(result.map_err(|e| this.note(e))?.into_iter().flatten().collect())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+        let rows = self.within(|conn| conn.query::<Option<String>, _>(sql), false).await?;
+        Ok(rows.into_iter().flatten().collect())
     }
 
     /// Streams `sql`'s results as text.
@@ -304,6 +333,11 @@ impl Mysql {
                 if read_only {
                     let _ = conn.query_drop("rollback").await;
                 }
+                if result.is_err() || sink.stopped() {
+                    this.ask_state(&mut conn).await;
+                } else {
+                    track(&this.tx, &conn);
+                }
                 result
             });
             let result = result.map_err(|e| this.note(e));
@@ -312,6 +346,20 @@ impl Mysql {
         });
         Query { events, stop, interrupt: Interrupt::Mysql(self.opts.clone(), self.id) }
     }
+}
+
+/// Notes the transaction state the server gave with its last answer.
+fn track(tx: &Tracker, conn: &Conn) {
+    use mysql_async::consts::StatusFlags;
+    let Some(ok) = conn.last_ok_packet() else { return };
+    let flags = ok.status_flags();
+    tx.set(if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+        TxState::Open
+    } else if flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
+        TxState::AutoCommit
+    } else {
+        TxState::Manual
+    });
 }
 
 #[derive(Clone, Copy)]

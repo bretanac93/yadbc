@@ -20,6 +20,7 @@ pub mod session;
 pub mod settings;
 pub mod structure;
 pub mod ssh;
+pub mod transaction;
 pub mod update;
 
 mod drivers;
@@ -37,5 +38,6 @@ pub use query::{Query, synthetic};
 pub use result::{Chunk, Event, ResultSet};
 pub use drivers::sqlite::{Sqlite, sqlite};
 pub use tls::{ClientCert, Trust};
+pub use transaction::{Transaction, TxCommand, TxState};
 
 pub use async_channel::{Receiver, Sender};

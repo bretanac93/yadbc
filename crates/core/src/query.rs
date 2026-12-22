@@ -1,12 +1,11 @@
 //! A running query: its event stream, cancel, and the sink drivers fill it from.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::result::{Chunk, Event};
-use crate::tls::Tls;
 use crate::{Receiver, Sender};
 
 const CHUNK_ROWS: usize = 4096;
@@ -33,8 +32,8 @@ pub struct Query {
 
 pub(crate) enum Interrupt {
     None,
-    Pg(tokio_postgres::CancelToken, Tls),
-    Sqlite(rusqlite::InterruptHandle),
+    Pg(Box<crate::drivers::pg::Canceler>),
+    Sqlite(Arc<OnceLock<rusqlite::InterruptHandle>>),
     Mysql(mysql_async::Opts, u32),
 }
 
@@ -49,15 +48,21 @@ impl Query {
         self.stop.store(true, Ordering::Relaxed);
         match &self.interrupt {
             Interrupt::None => {}
-            Interrupt::Pg(token, tls) => {
-                let (token, tls) = (token.clone(), tls.clone());
-                RT.spawn(async move {
-                    let _ = token.cancel_query(tls).await;
-                });
+            Interrupt::Pg(canceler) => canceler.cancel(),
+            Interrupt::Sqlite(handle) => {
+                if let Some(handle) = handle.get() {
+                    handle.interrupt();
+                }
             }
-            Interrupt::Sqlite(handle) => handle.interrupt(),
             Interrupt::Mysql(opts, id) => crate::drivers::mysql::cancel(opts.clone(), *id),
         }
+    }
+
+    /// Drops the rows still to come, letting the database finish: it ends as
+    /// canceled. Interrupting a query fails the transaction around it in
+    /// Postgres; this keeps it.
+    pub fn skip_rest(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -96,7 +101,7 @@ impl Sink {
         true
     }
 
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
 

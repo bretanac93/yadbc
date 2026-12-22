@@ -3,6 +3,7 @@
 pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
+mod wire;
 
 use std::sync::Arc;
 use std::thread;
@@ -11,6 +12,7 @@ use crate::check::CheckError;
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
 use crate::connections::{ServerSettings, SslMode};
+use crate::transaction::{self, Tracker};
 use crate::{auth, ssh};
 
 /// Postgres reports a 1-based character position; turn it into a byte offset.
@@ -50,6 +52,7 @@ pub struct Pg {
     /// The SSH forwarding the connections go through, kept open while any use it.
     tunnel: Option<Arc<ssh::Tunnel>>,
     password_command: Option<String>,
+    pub(crate) tx: Tracker,
 }
 
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
@@ -196,13 +199,20 @@ impl Pg {
 
     async fn connect_with(config: Arc<tokio_postgres::Config>, tls: Tls) -> Result<Pg, String> {
         let task = RT.spawn(async move {
-            let (client, conn) = config.connect(tls.clone()).await.map_err(pg_err)?;
-            tokio::spawn(async move {
-                if let Err(e) = conn.await {
-                    eprintln!("postgres connection closed: {e}");
-                }
-            });
-            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None })
+            let tx = Tracker::default();
+            #[cfg(unix)]
+            if let Some(path) = wire::unix_socket(&config) {
+                let stream = wire::connect_unix(&path, tx.clone()).await.map_err(|e| format!("error connecting to server: {e}"))?;
+                let mut plain = (*config).clone();
+                plain.ssl_mode(tokio_postgres::config::SslMode::Disable);
+                let (client, conn) = plain.connect_raw(stream, tokio_postgres::NoTls).await.map_err(pg_err)?;
+                drive(conn);
+                return Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, tx });
+            }
+            let connector = wire::Connector::new(tls.clone(), &config, tx.clone());
+            let (client, conn) = wire::config(&config).connect(connector).await.map_err(pg_err)?;
+            drive(conn);
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, tx })
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -213,12 +223,29 @@ impl Pg {
         Self::connect(config, &Trust::System).await
     }
 
-    /// Runs `sql`, several statements, as one transaction. Awaitable from any executor.
+    /// Runs `sql`, several statements, all or none. Inside an open transaction
+    /// they stay uncommitted with the rest of it. Awaitable from any executor.
     pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
-        // Several statements in one simple query run as a single transaction,
-        // and roll back together on error, leaving the connection clean.
-        let client = self.client.clone();
-        RT.spawn(async move { client.simple_query(&sql).await.map(|_| ()).map_err(pg_err) }).await.map_err(|e| e.to_string())?
+        let (client, open) = (self.client.clone(), self.tx.get().is_open());
+        RT.spawn(async move {
+            if !open {
+                // Several statements in one simple query run as a single transaction,
+                // and roll back together on error, leaving the connection clean.
+                return client.simple_query(&sql).await.map(|_| ()).map_err(pg_err);
+            }
+            client.batch_execute(transaction::SAVEPOINT).await.map_err(pg_err)?;
+            let result = client.simple_query(&sql).await.map(|_| ()).map_err(pg_err);
+            let end = if result.is_ok() { transaction::RELEASE.into() } else { format!("{}; {}", transaction::UNDO, transaction::RELEASE) };
+            let ended = client.batch_execute(&end).await.map_err(pg_err);
+            result.and(ended)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Cancels the query running on this connection, from another one.
+    pub(crate) fn canceler(&self) -> Canceler {
+        Canceler { token: self.client.cancel_token(), tls: self.tls.clone(), config: self.config.clone() }
     }
 
     /// Streams `sql` over the simple (text) protocol: cells arrive as text,
@@ -258,7 +285,15 @@ impl Pg {
                     futures_util::pin_mut!(stream);
                     let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
                     while let Some(msg) = stream.next().await {
-                        match msg? {
+                        let msg = match msg {
+                            Ok(msg) => msg,
+                            Err(e) => {
+                                // The transaction's state comes right after the error.
+                                let _ = stream.next().await;
+                                return Err(e);
+                            }
+                        };
+                        match msg {
                             CommandComplete(n) => affected = n,
                             RowDescription(cols) => {
                                 has_columns = true;
@@ -278,6 +313,16 @@ impl Pg {
                             _ => {}
                         }
                     }
+                    if sink.stopped() {
+                        // Read to the end, dropping the rows: only then has the
+                        // server said what became of the transaction.
+                        while let Some(msg) = stream.next().await {
+                            if msg.is_err() {
+                                let _ = stream.next().await;
+                                break;
+                            }
+                        }
+                    }
                     Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
                 }
                 .await;
@@ -289,7 +334,43 @@ impl Pg {
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
             sink.finish(result.map_err(pg_err), at);
         });
-        Query { events, stop, interrupt: Interrupt::Pg(self.client.cancel_token(), self.tls.clone()) }
+        Query { events, stop, interrupt: Interrupt::Pg(Box::new(self.canceler())) }
     }
 }
 
+/// What stops a query from outside its connection.
+pub(crate) struct Canceler {
+    token: tokio_postgres::CancelToken,
+    tls: Tls,
+    config: Arc<tokio_postgres::Config>,
+}
+
+impl Canceler {
+    pub(crate) fn cancel(&self) {
+        let (token, config) = (self.token.clone(), self.config.clone());
+        let connector = wire::Connector::new(self.tls.clone(), &config, Tracker::default());
+        RT.spawn(async move {
+            #[cfg(unix)]
+            if let Some(path) = wire::unix_socket(&config) {
+                if let Ok(stream) = tokio::net::UnixStream::connect(path).await {
+                    let _ = token.cancel_query_raw(stream, tokio_postgres::NoTls).await;
+                }
+                return;
+            }
+            let _ = token.cancel_query(connector).await;
+        });
+    }
+}
+
+/// Reads and writes for the connection until it closes.
+fn drive<S, T>(conn: tokio_postgres::Connection<S, T>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio_postgres::tls::TlsStream + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(e) = conn.await {
+            eprintln!("postgres connection closed: {e}");
+        }
+    });
+}
