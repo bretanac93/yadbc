@@ -118,6 +118,10 @@ impl QueryView {
                             if !open {
                                 this.tx.clock = None;
                             }
+                            // Whatever it said about the transaction no longer holds.
+                            if this.session.is_closed() {
+                                this.notice = None;
+                            }
                             open
                         });
                         if !open.unwrap_or(false) {
@@ -136,7 +140,7 @@ impl QueryView {
 
     /// Ends the note about saved rows: whether they're committed yet.
     pub(super) fn saved_where(&self) -> &'static str {
-        if self.session.transaction().is_open() { " in the open transaction. Commit to keep them." } else { "." }
+        if self.session.transaction().is_open() { " in the open transaction, not committed yet." } else { "." }
     }
 
     pub fn has_transaction(&self) -> bool {
@@ -160,9 +164,11 @@ impl QueryView {
         self.notice = Some(Ok("Reconnecting…".into()));
         self.tx.busy = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.fork().await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.tx.busy = None;
-                this.notice = Some(match result {
+                // The rows may be from the transaction that was lost.
+                let reload = result.is_ok() && this.browsing.is_some() && !this.has_changes(cx);
+                let notice = Some(match result {
                     Ok(session) => {
                         (this.session, this.checker) = (session, None);
                         this.follow_transaction(false, cx);
@@ -170,6 +176,10 @@ impl QueryView {
                     }
                     Err(e) => Err(format!("Couldn't reconnect: {e}")),
                 });
+                if reload {
+                    this.run(Run::Browse, window, cx);
+                }
+                this.notice = notice;
                 cx.notify();
             });
         }));
