@@ -15,6 +15,7 @@ pub mod handoff;
 pub mod history;
 pub mod layout;
 pub mod log;
+pub mod mask;
 pub mod params;
 mod private;
 pub mod proposals;

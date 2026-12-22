@@ -19,7 +19,7 @@ use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
 use yadbc_core::activity::{self, Entry, Outcome};
-use yadbc_core::{handoff, history, log, proposals};
+use yadbc_core::{Query, ResultSet, handoff, history, log, mask, proposals};
 use yadbc_sql::redact;
 
 const DEFAULT_ROWS: u64 = 100;
@@ -241,6 +241,7 @@ impl Server {
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
         let mut target = self.target(args).map_err(Failure::ours)?;
+        mask::refuse_placeholder(&sql).map_err(Failure::ours)?;
         let runs = |target: &Target| match target.access {
             Access::ReadOnly | Access::ReadWrite => Ok(target.access),
             _ => Err(Failure::ours(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person decides whether to run it.", target.connection.name))),
@@ -253,49 +254,22 @@ impl Server {
         let session = self.session(&mut target)?;
         let access = runs(&target)?;
         let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
-        let (mut results, mut stopped) = (Vec::<Value>::new(), false);
-        while let Ok(ev) = query.events.recv_blocking() {
-            match ev {
-                Event::Columns(columns) => results.push(json!({"columns": columns, "rows": []})),
-                Event::Rows(chunk) => {
-                    let Some(last) = results.last_mut() else { continue };
-                    let cols = last["columns"].as_array().map_or(0, Vec::len);
-                    let rows = last["rows"].as_array_mut().expect("rows is an array");
-                    let room = (max as usize).saturating_sub(rows.len());
-                    rows.extend((0..chunk.rows().min(room)).map(|r| (0..cols).map(|c| chunk.get(r, c)).collect::<Value>()));
-                    if chunk.rows() > room && !stopped {
-                        last["more_rows"] = json!(true);
-                        query.cancel();
-                        stopped = true;
-                    }
-                }
-                Event::Done { rows, .. } => {
-                    if results.is_empty() {
-                        return Ok(format!("Done: {rows} rows affected."));
-                    }
-                    break;
-                }
-                // Our own stop at max_rows: the rows so far are the answer.
-                Event::Canceled | Event::Error { .. } if stopped => break,
-                // Its sessions have no limit.
-                Event::Canceled | Event::TimedOut { .. } => return Err("Canceled.".into()),
-                Event::Error { message, code, .. } if access < Access::ReadWrite => {
-                    let message = format!("{message}\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)");
-                    return Err(Failure::database(message, code.as_deref()));
-                }
-                Event::Error { message, code, .. } => return Err(Failure::database(message, code.as_deref())),
+        answer(&query, max as usize).map_err(|mut e| {
+            if access < Access::ReadWrite && e.message != CANCELED {
+                e.message += "\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)";
             }
-        }
-        serde_json::to_string(&results).map_err(|e| Failure::ours(e.to_string()))
+            e
+        })
     }
 
     /// Leaves SQL for the person to review in the app, starting it if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, Failure> {
         let sql = args["sql"].as_str().map(tidy).filter(|s| !s.is_empty()).ok_or("Give the sql to add.")?;
         let target = self.target(args).map_err(Failure::ours)?;
+        let note = proposal(&self.client, args["title"].as_str(), sql.clone(), &target).map_err(Failure::ours)?;
         let inbox = handoff::inbox();
         proposals::room(&inbox, &proposals::default_path(), &sql).map_err(Failure::ours)?;
-        handoff::send(&inbox, &proposal(&self.client, args["title"].as_str(), sql, &target)).map_err(Failure::ours)?;
+        handoff::send(&inbox, &note).map_err(Failure::ours)?;
         let state = if handoff::app_running(&inbox) {
             "It's waiting for review in yadbc"
         } else {
@@ -321,8 +295,11 @@ fn tidy(sql: &str) -> String {
     sql.replace("\r\n", "\n").trim().to_string()
 }
 
-fn proposal(client: &str, title: Option<&str>, sql: String, target: &Target) -> handoff::Note {
-    handoff::Note {
+/// # Errors
+/// When the SQL holds a masked value's placeholder, which approving it would write.
+fn proposal(client: &str, title: Option<&str>, sql: String, target: &Target) -> Result<handoff::Note, String> {
+    mask::refuse_placeholder(&sql)?;
+    Ok(handoff::Note {
         connection: target.connection.id.clone(),
         database: target.database.clone(),
         text: handoff::entry(client, title, &sql),
@@ -333,7 +310,7 @@ fn proposal(client: &str, title: Option<&str>, sql: String, target: &Target) -> 
             target: target.connection.clone(),
             at: history::now(),
         }),
-    }
+    })
 }
 
 /// The activity log's entry for a call. SQL is only logged for a connection
@@ -362,6 +339,62 @@ fn logged(client: &str, tool: &str, args: &Value, used: Option<&Target>, result:
 /// The first `max` characters, any run of white space as one space.
 fn one_line(text: &str, max: usize) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+const CANCELED: &str = "Canceled.";
+
+/// Waits for `query` and gives its results as JSON, each with up to `max` rows.
+fn answer(query: &Query, max: usize) -> Result<String, Failure> {
+    let (mut results, mut stopped) = (Vec::<ResultSet>::new(), false);
+    let mut left_out = false;
+    while let Ok(ev) = query.events.recv_blocking() {
+        match ev {
+            // Already on its way when we stopped.
+            Event::Columns(_) if stopped => left_out = true,
+            Event::Columns(rs) => results.push(rs),
+            Event::Rows(chunk) => {
+                let Some(last) = results.last_mut() else { continue };
+                if !stopped {
+                    last.append(chunk);
+                }
+                if last.rows() > max && !stopped {
+                    query.cancel();
+                    stopped = true;
+                }
+            }
+            Event::Done { rows, .. } => {
+                if results.is_empty() {
+                    return Ok(format!("Done: {rows} rows affected."));
+                }
+                break;
+            }
+            // Our own stop at `max`: the rows so far are the answer.
+            Event::Canceled | Event::Error { .. } if stopped => break,
+            // Its sessions have no limit.
+            Event::Canceled | Event::TimedOut { .. } => return Err(CANCELED.into()),
+            Event::Error { message, code, .. } => return Err(Failure::database(message, code.as_deref())),
+        }
+    }
+    let mut results: Vec<Value> = results.iter().map(|rs| result(rs, max)).collect();
+    if left_out && let Some(last) = results.last_mut() {
+        last["later_results"] = json!("Left out: this result reached max_rows.");
+    }
+    serde_json::to_string(&results).map_err(|e| Failure::ours(e.to_string()))
+}
+
+/// A result as the agent sees it; `masked` names the columns whose values are hidden.
+fn result(rs: &ResultSet, max: usize) -> Value {
+    let columns = 0..rs.columns.len();
+    let rows: Vec<Vec<Option<&str>>> = (0..rs.rows().min(max)).map(|r| columns.clone().map(|c| rs.shown(r, c)).collect()).collect();
+    let mut result = json!({"columns": rs.columns, "rows": rows});
+    let hidden: Vec<&String> = columns.filter(|&c| rs.is_masked(c)).map(|c| &rs.columns[c]).collect();
+    if !hidden.is_empty() {
+        result["masked"] = json!(hidden);
+    }
+    if rs.rows() > max {
+        result["more_rows"] = json!(true);
+    }
+    result
 }
 
 /// The current setting, read on each call so a change in the app applies at once.
@@ -570,7 +603,7 @@ fn tools(most: Access) -> Value {
     let run = |description: &str, read_only: bool| {
         json!({
             "name": "run_query",
-            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), and more_rows when cut at max_rows."),
+            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), more_rows when cut at max_rows, later_results when results after it were left out, and masked: the columns whose values the person hid, given as {}.", mask::PLACEHOLDER),
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
                 "sql": {"type": "string"},
@@ -633,6 +666,32 @@ mod tests {
 
     fn saved(id: &str) -> Connection {
         Connection { id: id.into(), ..Connection::new(format!("{id}-prod"), Kind::Sqlite { path: format!("/{id}.db") }) }
+    }
+
+    #[test]
+    fn the_agent_gets_every_value_but_the_masked_ones() {
+        let path = std::env::temp_dir().join(format!("yadbc-mcp-{}.db", std::process::id()));
+        // An empty file is an empty SQLite database.
+        std::fs::write(&path, "").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut conn = Connection { kind: Kind::Sqlite { path: path.to_string_lossy().into() }, ..saved("a") };
+        let mut run = |masks: &str, sql: &str, max| {
+            conn.masks = mask::parse(masks).unwrap();
+            let session = rt.block_on(Session::open(&conn, None, None)).unwrap();
+            answer(&session.query(sql.into()), max).map(|text| serde_json::from_str::<Value>(&text).unwrap_or(json!(text)))
+        };
+        let setup = "create table u (id int, email text); insert into u values (1, 'ana@example.com'), (2, null)";
+        assert_eq!(run("", setup, 9), Ok(json!("Done: 2 rows affected.")));
+        let sql = "select id, email as x from u";
+        assert_eq!(run("", sql, 9), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"], ["2", null]]}])));
+        let hidden = json!([{"columns": ["id", "x"], "rows": [["1", "••••••"], ["2", null]], "masked": ["x"]}]);
+        assert_eq!(run("u.email", sql, 9), Ok(hidden));
+        assert_eq!(run("", sql, 1), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"]], "more_rows": true}])));
+        assert_eq!(run("", "select id from u where id > 9", 9), Ok(json!([{"columns": ["id"], "rows": []}])));
+        let cut = json!([{"columns": ["id"], "rows": [["1"]], "more_rows": true, "later_results": "Left out: this result reached max_rows."}]);
+        assert_eq!(run("", "select id from u; select email from u", 1), Ok(cut));
+        assert!(run("", "select nope from u", 9).is_err());
+        std::fs::remove_file(&path).unwrap();
     }
 
     fn with(id: &str, agents: Option<Access>) -> Connection {
@@ -758,7 +817,8 @@ mod tests {
     #[test]
     fn a_proposal_is_the_sql_alone_and_names_its_target() {
         let target = Target { connection: saved("shop"), database: None, access: Access::Scratchpad };
-        let sent = proposal(&client_label("x\ndrop table t; --"), Some(" Fix\nit "), tidy(" update t\r\nset a = 1; "), &target);
+        let sent = proposal(&client_label("x\ndrop table t; --"), Some(" Fix\nit "), tidy(" update t\r\nset a = 1; "), &target).unwrap();
+        assert!(proposal("x", None, format!("update t set email = '{}'", mask::PLACEHOLDER), &target).is_err());
         assert_eq!(sent.text, "-- x drop table t; --: Fix it\nupdate t\nset a = 1;\n", "nothing gets out of the comment");
         let p = sent.proposal.unwrap();
         assert_eq!((p.sql.as_str(), p.title.as_deref()), ("update t\nset a = 1;", Some("Fix it")));

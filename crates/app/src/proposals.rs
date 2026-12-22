@@ -501,6 +501,10 @@ mod tests {
         // Renamed, regrouped or given other access: the same place.
         let filed = Connection { name: "Shop".into(), group: Some("g".into()), agents: Some(Access::Scratchpad), ..shop() };
         assert_eq!(refusal(&p, &Ok(Some((filed, writable))), Some(&here)), None);
+        // A column masked since counts as an edit: it changes what a run shows.
+        let masked = Connection { masks: yadbc_core::mask::parse("email").unwrap(), ..shop() };
+        refused(Ok(Some((masked.clone(), writable))), Some(&here), "earlier settings");
+        refused(Ok(Some((masked.clone(), writable))), Some(&place(masked, None)), "has changed");
         // An older server's note doesn't say what it was for.
         assert!(refusal(&Proposal { target: None, ..p }, &ok(writable), Some(&here)).is_some());
     }

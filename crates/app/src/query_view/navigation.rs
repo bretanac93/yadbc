@@ -22,7 +22,10 @@ impl QueryView {
             return Default::default(); // a new row isn't saved, so nothing refers to it yet
         }
         let values: Vec<_> = (0..grid.rs.columns.len()).map(|c| grid.rs.get(row, c).map(String::from)).collect();
-        relations::links(schemas, &b.browse.schema, &b.browse.table, &grid.rs.columns, &values, self.session.dialect())
+        let (mut outgoing, mut incoming) = relations::links(schemas, &b.browse.schema, &b.browse.table, &grid.rs.columns, &values, self.session.dialect());
+        relations::hide_masked(&mut outgoing, &grid.rs);
+        relations::hide_masked(&mut incoming, &grid.rs);
+        (outgoing, incoming)
     }
 
     /// Whether the browsed table has foreign keys, either way.

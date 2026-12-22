@@ -74,6 +74,8 @@ impl Chunk {
 #[derive(Clone, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
+    /// Whether each column's values are hidden, see [`crate::mask`].
+    masked: Vec<bool>,
     chunks: Vec<Chunk>,
     /// First row index of each chunk, for binary search.
     starts: Vec<usize>,
@@ -81,8 +83,20 @@ pub struct ResultSet {
 }
 
 impl ResultSet {
-    pub fn new(columns: Vec<String>) -> Self {
-        Self { columns, ..Default::default() }
+    /// `masked` says which of `columns` are; ones past its end aren't.
+    pub fn new(columns: Vec<String>, masked: Vec<bool>) -> Self {
+        Self { columns, masked, ..Default::default() }
+    }
+
+    /// Whether column `col`'s values must not be shown, copied or exported.
+    pub fn is_masked(&self, col: usize) -> bool {
+        self.masked.get(col).copied().unwrap_or(false)
+    }
+
+    /// A cell as it may be shown: a masked value as [`crate::mask::PLACEHOLDER`].
+    pub fn shown(&self, row: usize, col: usize) -> Option<&str> {
+        let value = self.get(row, col)?;
+        Some(if self.is_masked(col) { crate::mask::PLACEHOLDER } else { value })
     }
 
     pub fn append(&mut self, chunk: Chunk) {
@@ -95,6 +109,7 @@ impl ResultSet {
         self.rows
     }
 
+    /// A cell's real value, even in a masked column: for saving and links, never to show.
     pub fn get(&self, row: usize, col: usize) -> Option<&str> {
         let c = self.starts.partition_point(|&s| s <= row) - 1;
         self.chunks[c].get(row - self.starts[c], col)
@@ -106,8 +121,9 @@ impl ResultSet {
 }
 
 pub enum Event {
-    /// A new result begins. Later `Rows` belong to it.
-    Columns(Vec<String>),
+    /// A new result begins, with no rows yet: append later `Rows` to it. They hold
+    /// real values, so what's shown must come from [`ResultSet::shown`].
+    Columns(ResultSet),
     Rows(Chunk),
     /// `rows`: rows returned, or for a statement with no result columns
     /// (INSERT, UPDATE, DDL…) the rows it affected.

@@ -159,6 +159,31 @@ fn every_call_follows_the_files() {
 }
 
 #[test]
+fn a_masking_rule_applies_from_the_next_call() {
+    let mut c = Client::start("masks");
+    c.save("", "agents = \"read-write\"");
+    for sql in ["create table u (id int, email text)", "insert into u values (1, 'ana@example.com')"] {
+        c.call("run_query", json!({"connection": "local", "sql": sql})).unwrap();
+    }
+    let read = json!({"connection": "local", "sql": "select id, email as x from u"});
+    assert!(c.call("run_query", read.clone()).unwrap().contains("ana@example.com"));
+    // Its session is open, without the rule.
+    for access in ["read-write", "read-only"] {
+        c.save("", &format!("agents = \"{access}\"\nmasks = [\"u.email\"]"));
+        let hidden = c.call("run_query", read.clone()).unwrap();
+        assert!(hidden.contains("••••••") && !hidden.contains("ana@"), "{access}: {hidden}");
+        let e = c.call("add_to_scratchpad", json!({"connection": "local", "sql": "delete from u where email = '••••••'"})).unwrap_err();
+        assert!(e.contains("masked value"), "{e}");
+    }
+    assert_eq!(handoff::pending(&c.inbox).len(), 0);
+    // Nor does the log keep a value: an agent that knows one, or a refusal.
+    let known = json!({"connection": "local", "sql": "select count(*) from u where email = 'ana@example.com'"});
+    c.call("run_query", known).unwrap();
+    let log = std::fs::read_to_string(log(&c.inbox)).unwrap();
+    assert!(log.contains("masked value") && !log.contains("ana@"), "{log}");
+}
+
+#[test]
 fn an_open_transaction_doesnt_outlive_write_access() {
     let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
     // postgres://user:password@host:port/database

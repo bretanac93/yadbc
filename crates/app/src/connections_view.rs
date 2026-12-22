@@ -74,6 +74,7 @@ pub struct ConnectionsView {
     ssh_port: Entity<InputState>,
     ssh_user: Entity<InputState>,
     ssh_key: Entity<InputState>,
+    masks: Entity<InputState>,
     /// The SSH key's passphrase or the SSH password; kept in the keyring.
     ssh_secret: Entity<InputState>,
     /// Outcome of the last action, shown under the form.
@@ -110,6 +111,7 @@ impl ConnectionsView {
         let (ssh_host, ssh_port, ssh_user, ssh_key) =
             (input("bastion.example.com"), input("22"), input("Your SSH user"), input("Empty: the SSH agent, then ~/.ssh keys"));
         let (client_cert, client_key) = (input("Empty: none"), input("/path/to/client.key"));
+        let masks = input("public.users.email, users.phone, ssn");
         let password_command = input("aws rds generate-db-auth-token --hostname … --port 5432 --username …");
         let timeout = input("No limit");
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
@@ -177,6 +179,7 @@ impl ConnectionsView {
             ssh_port,
             ssh_user,
             ssh_key,
+            masks,
             ssh_secret,
             status,
             untrusted: None,
@@ -338,7 +341,7 @@ impl ConnectionsView {
     }
 
     /// The text inputs, in [`ConnectionForm::texts`] order.
-    fn inputs(&self) -> [&Entity<InputState>; 15] {
+    fn inputs(&self) -> [&Entity<InputState>; 16] {
         [
             &self.name,
             &self.host,
@@ -354,6 +357,7 @@ impl ConnectionsView {
             &self.ssh_port,
             &self.ssh_user,
             &self.ssh_key,
+            &self.masks,
             &self.timeout,
         ]
     }
@@ -813,6 +817,14 @@ impl Render for ConnectionsView {
                                     .child(Input::new(&self.ssh_secret).aria_label("SSH passphrase or password").mask_toggle()),
                             )
                     })
+                    .into_any_element(),
+                Section::Masking => Form::new()
+                    .child(
+                        Field::new()
+                            .label("Masked columns")
+                            .description("Values show as •••••• in grids, copies, exports and what agents read. Write schema.table.column, table.column or column, separated by commas.")
+                            .child(Input::new(&self.masks).aria_label("Masked columns")),
+                    )
                     .into_any_element(),
                 Section::Organize => Form::new()
                     .columns(2)

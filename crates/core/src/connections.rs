@@ -23,6 +23,9 @@ pub struct Connection {
     /// The [`Group`] it is filed under, by id; `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Columns whose values are hidden, as `schema.table.column`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<crate::mask::Rule>,
     /// Which SQL waits for a confirmation before it runs.
     #[serde(default, skip_serializing_if = "Confirm::is_default", deserialize_with = "Confirm::read")]
     pub confirm: Confirm,
@@ -172,7 +175,7 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, confirm: Confirm::default(), timeout: None, agents: None, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, confirm: Confirm::default(), timeout: None, agents: None, masks: vec![], kind }
     }
 }
 
@@ -422,6 +425,7 @@ mod tests {
         let mut saved = Saved { groups: vec![], connections };
         let shop = saved.add_group("shop".into());
         saved.connections[1].group = Some(shop);
+        saved.connections[1].masks = crate::mask::parse("public.users.email, ssn").unwrap();
         save(&path, &saved).unwrap();
         assert_eq!(load(&path).unwrap(), saved);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -501,9 +505,11 @@ mod tests {
         let relabeled = Connection { name: "x".into(), color: Some("red".into()), group: Some("g".into()), agents: Some(Access::Disabled), ..conn.clone() };
         assert_eq!(conn.fingerprint(), relabeled.fingerprint());
         let moved = Kind::Postgres(ServerSettings { host: "elsewhere".into(), ..ServerSettings::default() });
+        // Masking rules count: a session opened without one shows what it hides.
+        let masked = Connection { masks: crate::mask::parse("email").unwrap(), ..conn.clone() };
         // What asks first and times out is the session's too: it keeps what it was opened with.
         let safer = [Connection { confirm: Confirm::Writes, ..conn.clone() }, Connection { timeout: NonZeroU32::new(5), ..conn.clone() }];
-        for other in [Connection { kind: moved, ..conn.clone() }, Connection { read_only: true, ..conn.clone() }].into_iter().chain(safer) {
+        for other in [Connection { kind: moved, ..conn.clone() }, Connection { read_only: true, ..conn.clone() }].into_iter().chain(safer).chain([masked]) {
             assert_ne!(conn.fingerprint(), other.fingerprint());
         }
     }

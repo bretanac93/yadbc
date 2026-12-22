@@ -39,6 +39,7 @@ Read [AGENTS.md](../../../AGENTS.md) first: workflow, checks, quality bar.
 | `reconnect()` | An independent connection with the same settings (`Session::fork`: the as-you-type checker and each tab get their own). |
 | `query(sql) -> Query` | Spawns on `RT`, streams `Event`s through `Sink`: columns, row chunks, affected rows, one result per statement, errors with byte offsets. Several statements in one run. |
 | `query_read_only(sql)` | One statement in a read-only transaction that's rolled back (the MCP server relies on it). |
+| `with_masks(rules)` | Load a `mask::Known` (every column, and what views read) with `mask::Catalog`, before the session runs anything and never inside it later. Pass `mask::masked` each result's columns with the table column they show, so `Sink::columns` can mark the masked ones. Give no origin where the engine's can't be trusted: test unions, views and renamed columns of nested queries. Do none of this without rules. |
 | `execute_atomically(sql)` | Grid edits and CSV import: all or nothing. |
 | `check(sql) -> Result<(), CheckError>` | Prepare without running. Set `CheckError::missing` from the engine's **error codes** for undefined table/column/schema. Never match English text. |
 | `is_closed()`, `is_read_only()` | Closed means the next query needs a reconnect. |

@@ -166,6 +166,8 @@ mod tests {
         let moved = Connection { kind: Kind::Sqlite { path: "/prod.db".into() }, ..conn.clone() };
         assert_eq!(after(ReadWrite, &moved, ReadWrite), None);
         assert_eq!(after(ReadWrite, &Connection { read_only: true, ..conn.clone() }, ReadOnly), None);
+        let masked = Connection { masks: crate::mask::parse("email").unwrap(), ..conn.clone() };
+        assert_eq!(after(ReadOnly, &masked, ReadOnly), None, "the session doesn't hide what's now masked");
         assert_eq!(recheck(&conn, ReadWrite, &Ok(None)), None);
         assert_eq!(recheck(&conn, ReadWrite, &Err("unreadable".into())), None);
     }

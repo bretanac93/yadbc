@@ -2,7 +2,7 @@
 //! links to, and the places left behind. No GPUI.
 
 use gpui_kit::component::table::TableSelection;
-use yadbc_core::Dialect;
+use yadbc_core::{Dialect, ResultSet};
 use yadbc_core::schema::{self, Browse, ForeignKey, Schema};
 
 /// Where a link goes from one row: the rows it references, or that reference it.
@@ -48,6 +48,17 @@ pub(super) fn links(
         })
         .collect();
     (outgoing, incoming)
+}
+
+/// Closes the links that read a masked column of `rs`: their label, and the
+/// filter and SQL they open, would show its value.
+pub(super) fn hide_masked(links: &mut [Link], rs: &ResultSet) {
+    for link in links {
+        if let Some(name) = link.columns.iter().find(|name| rs.columns.iter().position(|c| c == *name).is_some_and(|i| rs.is_masked(i))) {
+            let table = link.label.split([' ', ':']).next().unwrap_or_default();
+            (link.label, link.target) = (format!("{table}: {name} is masked"), None);
+        }
+    }
 }
 
 /// The link to the rows of `to_schema.to_table` whose `to_columns` equal
@@ -246,6 +257,16 @@ mod tests {
         assert_eq!(inc[1].target.as_ref().unwrap().schema, "audit");
         assert_eq!(out[2].columns, strings(&["cust", "n"]));
         assert_eq!(inc[0].columns, strings(&["id"]));
+    }
+
+    #[test]
+    fn links_through_a_masked_column_show_nothing_and_lead_nowhere() {
+        let columns = strings(&["id", "buyer", "seller", "cust", "n", "code"]);
+        let values: Vec<_> = ["7", "1", "2", "4242", "2", "x"].map(|v| Some(v.to_string())).to_vec();
+        let (mut out, _) = links(&shop(), "public", "orders", &columns, &values, Dialect::POSTGRES);
+        hide_masked(&mut out, &ResultSet::new(columns, vec![false, false, false, true, false, false]));
+        assert_eq!((out[2].label.as_str(), &out[2].target), ("addresses: cust is masked", &None));
+        assert!(out[0].target.is_some() && out[1].target.is_some(), "other keys still open");
     }
 
     #[test]

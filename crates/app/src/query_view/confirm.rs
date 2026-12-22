@@ -34,7 +34,12 @@ pub(super) enum Act {
     /// which notes that it didn't run.
     Approved(Box<Approved>),
     /// The staged edits, which are read again when it's confirmed.
-    Save { table: String, rows: usize },
+    Save {
+        table: String,
+        rows: usize,
+        /// What to show instead of the SQL, if it has masked values.
+        shown: Option<String>,
+    },
     Import(Import),
     Explain,
 }
@@ -45,6 +50,8 @@ pub(super) struct Import {
     pub path: PathBuf,
     pub rows: usize,
     pub statements: Vec<String>,
+    /// The first statement as shown, if some values are masked.
+    pub shown: Option<String>,
     /// The transaction open when the file was chosen, which it must still join.
     pub within: yadbc_core::Transaction,
 }
@@ -55,10 +62,10 @@ const PREVIEW: usize = 20_000;
 
 impl Import {
     pub(super) fn preview(&self) -> String {
-        let total: usize = self.statements.iter().map(String::len).sum();
-        let first = self.statements.first().map_or("", String::as_str);
+        let first = self.shown.as_ref().or(self.statements.first()).map_or("", String::as_str);
         let shown = &first[..first.floor_char_boundary(PREVIEW)];
-        match total - shown.len() {
+        let others: usize = self.statements.iter().skip(1).map(String::len).sum();
+        match first.len() - shown.len() + others {
             0 => shown.to_string(),
             rest => format!("{shown}\n-- … and {} more bytes of rows like these", fmt_count(rest)),
         }
@@ -87,7 +94,7 @@ fn question(act: &Act, connection: &str, database: Option<&str>) -> String {
     let place = database.map_or(connection.to_string(), |d| format!("{connection} · {d}"));
     match act {
         Act::Run(_) | Act::Approved(_) => format!("Run on {place}?"),
-        Act::Save { table, rows } => format!("Save {} to {table} on {place}?", counted(*rows)),
+        Act::Save { table, rows, .. } => format!("Save {} to {table} on {place}?", counted(*rows)),
         Act::Import(i) => {
             let file = i.path.file_name().unwrap_or_default().to_string_lossy();
             let statements = match i.statements.len() {
@@ -110,6 +117,16 @@ fn warning(unfiltered: &[String]) -> Option<String> {
     (!unfiltered.is_empty()).then(|| format!("{what} has no `where`: it changes every row."))
 }
 
+impl Act {
+    /// What's shown in place of the SQL that runs, when that has masked values.
+    fn shown(&self) -> Option<&String> {
+        match self {
+            Act::Save { shown, .. } | Act::Import(Import { shown, .. }) => shown.as_ref(),
+            Act::Run(_) | Act::Approved(_) | Act::Explain => None,
+        }
+    }
+}
+
 impl QueryView {
     /// Whether everything that writes waits for a confirmation. A read-only
     /// connection refuses it anyway.
@@ -125,8 +142,12 @@ impl QueryView {
     /// Shows what `act` would do and waits. The focus stays where it is, so a
     /// key pressed too many times can't confirm.
     pub(super) fn ask(&mut self, act: Act, sql: String, unfiltered: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = match &act {
+            Act::Save { shown: Some(shown), .. } => shown.clone(),
+            _ => sql.clone(),
+        };
         let details = self.asks_about_writes().then(|| {
-            let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(true).default_value(sql.clone()));
+            let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").soft_wrap(true).default_value(shown));
             let session = self.session.clone();
             let database = Load::Loading(cx.spawn(async move |this, cx| {
                 let database = session.current_database().await;
@@ -192,6 +213,7 @@ impl QueryView {
             .flex_1()
             .min_w(px(200.))
             .children(title.map(|t| div().id("confirm-title").test_support().font_weight(FontWeight::MEDIUM).child(t)))
+            .when(act.shown().is_some(), |text| text.child(div().id("confirm-hidden").test_support().child("Masked values are hidden. The real ones are used.")))
             .children(warning(unfiltered).map(|w| div().child(w)))
             .when(matches!(act, Act::Explain), |text| {
                 text.child("The database may run the statement to measure it, and then rolls it back. Sequences, and anything outside the database, stay changed.")
@@ -237,7 +259,7 @@ mod tests {
     use super::{Act, Import, PREVIEW, Run, question, warning};
 
     fn import(statements: &[&str]) -> Import {
-        Import { table: "users".into(), path: "x.csv".into(), rows: 1200, statements: statements.iter().map(|s| s.to_string()).collect(), within: Default::default() }
+        Import { table: "users".into(), path: "x.csv".into(), rows: 1200, statements: statements.iter().map(|s| s.to_string()).collect(), shown: None, within: Default::default() }
     }
 
     #[test]
@@ -246,7 +268,7 @@ mod tests {
         assert_eq!(question(&run, "prod", Some("shop")), "Run on prod · shop?");
         assert_eq!(question(&run, "prod", None), "Run on prod?");
         assert_eq!(question(&Act::Import(import(&["a", "b", "c"])), "prod", Some("shop")), "Import 1,200 rows from x.csv into users on prod · shop, in 3 statements?");
-        assert_eq!(question(&Act::Save { table: "users".into(), rows: 1 }, "prod", Some("shop")), "Save 1 row to users on prod · shop?");
+        assert_eq!(question(&Act::Save { table: "users".into(), rows: 1, shown: None }, "prod", Some("shop")), "Save 1 row to users on prod · shop?");
         assert_eq!(warning(&[]), None);
         assert!(warning(&["delete from t".into(), "update u".into()]).unwrap().starts_with("`delete from t`, `update u` has"));
     }
@@ -254,6 +276,8 @@ mod tests {
     #[test]
     fn a_long_import_says_what_it_leaves_out() {
         assert_eq!(import(&["insert 1"]).preview(), "insert 1");
+        let masked = Import { shown: Some("insert ••••••".into()), ..import(&["insert secret", "insert 2"]) }.preview();
+        assert_eq!(masked, "insert ••••••\n-- … and 8 more bytes of rows like these");
         let long = "é".repeat(PREVIEW);
         let preview = import(&[&long, "insert 2"]).preview();
         assert!(preview.starts_with("éé") && preview.len() < PREVIEW + 100, "{}", preview.len());

@@ -15,6 +15,7 @@ use tokio::sync::Mutex;
 
 use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
+use crate::mask::{self, Catalog, Known, Masks, Name, Rule, Statement};
 use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
 use crate::tls::Trust;
 use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
@@ -43,6 +44,21 @@ pub struct Mysql {
     /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
     gone: Arc<AtomicBool>,
     owner: Option<Arc<Owner>>,
+    masks: Masks<Name>,
+    /// Set once this session may have a temporary table, with rules on: only it can
+    /// see those, so what a computed column reads isn't certain any more.
+    temporary: Arc<AtomicBool>,
+}
+
+/// What it takes to mask one query's results.
+struct Masking {
+    read: Statement,
+    /// `None` when it may be out of date: everything is masked.
+    known: Option<Arc<Known<Name>>>,
+    /// The SQL may read something it doesn't name, so origins can't be trusted.
+    indirect: bool,
+    /// This session may have a temporary table.
+    temporary: bool,
 }
 
 /// The server's message and code, as the `mysql` client shows them.
@@ -180,6 +196,8 @@ impl Mysql {
                 closed: Arc::new(AtomicBool::new(false)),
                 limit: None,
                 tx,
+                masks: Masks::default(),
+                temporary: Arc::default(),
             })
         });
         task.await.map_err(|e| e.to_string())?
@@ -190,8 +208,59 @@ impl Mysql {
         Self::connect(Opts::from_url(url).map_err(|e| e.to_string())?, None).await
     }
 
+    /// Marks the columns `rules` cover as masked in every result, here and on
+    /// connections opened from this one.
+    pub(crate) async fn with_masks(mut self, rules: &[Rule]) -> Self {
+        self.masks = Masks::new(rules);
+        self.load_masks().await
+    }
+
+    /// Reads the tables to mask over this connection, before anything else runs on it.
+    async fn load_masks(self) -> Self {
+        if self.has_masks() {
+            let changes = self.masks.changes();
+            let known = match self.conn.lock().await.as_mut() {
+                Some(conn) => load(conn, &self.masks.rules).await.map_err(err),
+                None => Err(err(gone())),
+            };
+            self.masks.set(changes, known);
+        }
+        self
+    }
+
+    /// Reads the tables again if the schema changed, from another connection: a
+    /// query of ours on this one would reset what `row_count()` and `show warnings` say.
+    async fn catch_up(&self) {
+        if !self.masks.is_stale() {
+            return;
+        }
+        let changes = self.masks.changes();
+        let refresh = async {
+            let aside = self.connect_again().await?;
+            let mut slot = aside.conn.lock().await;
+            let conn = slot.as_mut().ok_or("the connection closed")?;
+            self.masks.set(changes, load(conn, &self.masks.rules).await.map_err(err));
+            Ok::<_, String>(())
+        };
+        match tokio::time::timeout(within(self.limit), refresh).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
+            Err(_) => eprintln!("couldn't read the tables to mask in time"),
+        }
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        !self.masks.is_empty()
+    }
+
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Mysql, String> {
+        let mut mysql = self.connect_again().await?;
+        mysql.masks = self.masks.fork();
+        Ok(mysql.load_masks().await)
+    }
+
+    async fn connect_again(&self) -> Result<Mysql, String> {
         let mut opts = OptsBuilder::from_opts(self.opts.clone());
         if let Some(command) = &self.password_command {
             let command = command.clone();
@@ -392,8 +461,20 @@ impl Mysql {
                 // With one open, auto-commit may be off: after a commit in the
                 // script, any statement could begin the next.
                 this.tx.set_unsettled(this.tx.get().state != TxState::AutoCommit || may_open_transaction(&sql));
-                let mut began = false;
+                let (mut began, mut masking) = (false, None);
                 let work = async {
+                    if this.has_masks() {
+                        let read = Statement::read(&text);
+                        this.catch_up().await;
+                        // A procedure may make one too.
+                        if ["temporary", "call", "execute"].iter().any(|w| read.words.contains(*w)) {
+                            this.temporary.store(true, Ordering::Relaxed);
+                        }
+                        let temporary = this.temporary.load(Ordering::Relaxed);
+                        let indirect = read.uncertain;
+                        let read = Statement { uncertain: indirect || temporary, ..read };
+                        masking = Some(Masking { read, known: this.masks.known(), indirect, temporary });
+                    }
                     if read_only {
                         // Preparing refuses more than one statement.
                         let stmt = conn.prep(&sql).await?;
@@ -401,7 +482,8 @@ impl Mysql {
                         conn.query_drop("start transaction read only").await?;
                         began = true;
                     }
-                    if sink.stopped() {
+                    // Stopped, out of time, or the tab closed, during the work above.
+                    if sink.too_late(&this.gone) {
                         return Ok(0);
                     }
                     drop(conn.query_iter(sql).await?);
@@ -414,7 +496,17 @@ impl Mysql {
                         let kinds: Vec<Cell> = columns.iter().map(cell).collect();
                         if !columns.is_empty() {
                             has_columns = true;
-                            if !sink.columns(columns.iter().map(|c| c.name_str().into_owned()).collect()) {
+                            let masked = masking.as_ref().map_or_else(Vec::new, |Masking { read, known, indirect, temporary }| {
+                                let origins = if *indirect { vec![None; columns.len()] } else { shown(&text, &columns) };
+                                // Made elsewhere since: known for the next query. A temporary
+                                // table never is, so don't look for it each time.
+                                if !temporary && known.as_ref().is_some_and(|k| origins.iter().flatten().any(|o| !k.has(o))) {
+                                    this.masks.changed();
+                                }
+                                let columns: Vec<_> = columns.iter().map(|c| c.name_str().into_owned()).zip(origins).collect();
+                                mask::masked(known.as_deref(), read, &columns)
+                            });
+                            if !sink.columns(columns.iter().map(|c| c.name_str().into_owned()).collect(), masked) {
                                 return Ok(rows);
                             }
                         }
@@ -449,6 +541,9 @@ impl Mysql {
                 };
                 let result = this_turn.clock.unless_given_up(work).await;
                 drop(watch);
+                if masking.is_some_and(|m: Masking| m.read.changes_schema()) {
+                    this.masks.changed();
+                }
                 let Some(result) = result else {
                     this.close(&mut slot);
                     this.tx.set_unsettled(false);
@@ -583,9 +678,98 @@ fn tell(opts: Opts, sql: String, tunnel: Option<Arc<ssh::Tunnel>>) -> tokio::tas
     })
 }
 
+/// Longest a query waits for the tables to be read again.
+const REFRESH_WITHIN: Duration = Duration::from_secs(10);
+
+/// The same under the session's time `limit`: just past it, so the run then knows it's late.
+fn within(limit: Option<Duration>) -> Duration {
+    limit.map_or(REFRESH_WITHIN, |l| REFRESH_WITHIN.min(l.saturating_add(Duration::from_millis(50))))
+}
+
+/// The table columns `sql`'s result columns show; `None` for computed ones, and
+/// for all when it has a nested query: a column's original name is then the one
+/// that query gave it.
+fn shown(sql: &str, columns: &[mysql_async::Column]) -> Vec<Option<Name>> {
+    let nested = mask::count_word(sql, "select") + mask::count_word(sql, "table") > 1;
+    let origin = |c: &mysql_async::Column| {
+        let (schema, table, column) = (c.schema_str(), c.org_table_str(), c.org_name_str());
+        (!nested && ![&schema, &table, &column].iter().any(|s| s.is_empty())).then(|| mask::name(&schema, &table, &column))
+    };
+    columns.iter().map(origin).collect()
+}
+
+/// Whether a system column shows other columns' values: the samples kept for the
+/// planner, or the SQL sessions ran, which for a save holds real keys.
+fn copies(schema: &str, table: &str, column: &str) -> bool {
+    const SQL: [&str; 9] = [
+        "sql_text", "query_sample_text", "info", "processlist_info", "argument",
+        "current_statement", "last_statement", "waiting_query", "blocking_query",
+    ];
+    let column = column.to_lowercase();
+    match schema.to_lowercase().as_str() {
+        "information_schema" => [("column_statistics", "histogram"), ("processlist", "info")].contains(&(table.to_lowercase().as_str(), column.as_str())),
+        "performance_schema" | "sys" | "mysql" => SQL.contains(&column.as_str()),
+        _ => false,
+    }
+}
+
+/// Reads every table and view column, and what the views that matter read.
+async fn load(conn: &mut Conn, rules: &Arc<[Rule]>) -> mysql_async::Result<Known<Name>> {
+    let mut catalog = Catalog::new(rules, false).with_copies(copies);
+    let views: Vec<(String, String, Option<String>)> = conn
+        .query(
+            "select table_schema, table_name, view_definition from information_schema.views \
+             where table_schema not in ('sys', 'mysql', 'performance_schema', 'information_schema')",
+        )
+        .await?;
+    for (schema, name, sql) in &views {
+        // Empty without the right to see it.
+        catalog.view(schema, name, sql.as_deref().filter(|s| !s.is_empty()));
+    }
+    let columns: Vec<(String, String, String)> =
+        conn.query("select table_schema, table_name, column_name from information_schema.columns order by table_schema, table_name, ordinal_position").await?;
+    for (schema, table, column) in &columns {
+        catalog.column(schema, table, column, mask::name(schema, table, column));
+    }
+    while let Some((i, sql)) = catalog.next_view() {
+        let origins = match conn.prep(&sql).await {
+            Ok(stmt) => {
+                let origins = shown(&sql, &stmt.columns());
+                conn.close(stmt).await?;
+                Ok(origins)
+            }
+            Err(_) => Err(()),
+        };
+        catalog.resolve(i, origins);
+    }
+    Ok(catalog.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Event;
+
+    #[test]
+    fn a_statement_canceled_while_tables_are_read_never_runs() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let my = RT.block_on(my.with_masks(&mask::parse("email").unwrap()));
+        RT.block_on(my.execute_atomically("drop table if exists yadbc_stop; create table yadbc_stop (x int)".into(), Transaction::default())).unwrap();
+        // The query connects again to read them: slowly, so there's time to stop it.
+        let my = Mysql { password_command: Some(format!("sleep 0.3; echo {}", my.opts.pass().unwrap_or_default())), ..my };
+        my.masks.changed();
+        let query = my.query("insert into yadbc_stop values (1)".into());
+        thread::sleep(Duration::from_millis(100));
+        query.cancel();
+        assert!(matches!(query.events.recv_blocking(), Ok(Event::Canceled)));
+        // Nor does one that ran out of time.
+        let slow = Mysql { limit: Some(Duration::from_millis(100)), ..my.clone() };
+        slow.masks.changed();
+        assert!(matches!(slow.query("insert into yadbc_stop values (1)".into()).events.recv_blocking(), Ok(Event::TimedOut { .. })));
+        let rs = RT.block_on(crate::schema::collect(my.query("select count(*) from yadbc_stop".into()))).unwrap();
+        assert_eq!(rs.get(0, 0), Some("0"));
+        RT.block_on(my.execute_atomically("drop table yadbc_stop".into(), Transaction::default())).unwrap();
+    }
 
     #[test]
     fn a_restarted_server_isnt_told_to_kill() {

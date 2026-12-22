@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
-use crate::result::{Chunk, Event};
+use crate::result::{Chunk, Event, ResultSet};
 use crate::timeout::{Clock, Late};
 use crate::transaction::CANCELED;
 use crate::{Receiver, Sender};
@@ -219,6 +219,13 @@ impl Turn {
 }
 
 impl Query {
+    /// A query refused before running.
+    pub(crate) fn refused(message: String) -> Self {
+        let (sink, events, turn) = Sink::new();
+        sink.finish(Err(message), None, None);
+        Self { events, stopper: Stopper { turn, interrupt: Arc::new(Interrupt::None) }, _owner: None }
+    }
+
     /// Stops the query: on the server too, not just the stream we read.
     pub fn cancel(&self) {
         self.stopper.cancel();
@@ -248,6 +255,8 @@ pub(crate) struct Sink {
     started: Instant,
     /// The database says the run failed because it was told to stop.
     pub(crate) interrupted: bool,
+    /// The time limit passed before the person's SQL was sent.
+    unsent: bool,
 }
 
 impl Sink {
@@ -256,7 +265,7 @@ impl Sink {
         let (tx, rx) = async_channel::bounded(8);
         let turn = Arc::<Turn>::default();
         let now = Instant::now();
-        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false };
+        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false, unsent: false };
         (sink, rx, turn)
     }
 
@@ -268,11 +277,18 @@ impl Sink {
         (wanted && self.turn.start()).then_some(held)
     }
 
+    /// Whether not to send the person's SQL after all, once a driver has done
+    /// what comes before it: then finish the run without it.
+    pub(crate) fn too_late(&mut self, gone: &AtomicBool) -> bool {
+        self.unsent = self.turn.clock.late(true).is_some();
+        self.unsent || self.unwanted() || gone.load(Ordering::SeqCst)
+    }
+
     /// Returns false once canceled or the receiver is gone, so the producer stops.
-    pub(crate) fn columns(&mut self, cols: Vec<String>) -> bool {
+    pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
         self.flush();
-        self.chunk = Chunk::new(cols.len());
-        self.send(Event::Columns(cols)) && !self.stopped()
+        self.chunk = Chunk::new(names.len());
+        self.send(Event::Columns(ResultSet::new(names, masked))) && !self.stopped()
     }
 
     /// Call after each full row.
@@ -324,6 +340,7 @@ impl Sink {
             // Whether or not it was canceled, nobody knows what it did.
             Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None, code: None },
             _ if self.stopped() => Event::Canceled,
+            Ok(_) if self.unsent && let Some(Late::Stopped(after)) = self.turn.clock.late(true) => Event::TimedOut { after },
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
             Err(_) if let Some(Late::Stopped(after)) = self.turn.clock.late(self.interrupted) => Event::TimedOut { after },
             Err(message) => Event::Error { message, at, code },
@@ -336,7 +353,7 @@ impl Sink {
 pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, turn) = Sink::new();
     thread::spawn(move || {
-        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
+        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect(), vec![]) {
             return sink.finish(Ok(0), None, None);
         }
         for r in 0..rows {

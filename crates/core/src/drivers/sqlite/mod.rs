@@ -4,6 +4,7 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
@@ -13,6 +14,7 @@ use tokio::sync::Mutex;
 
 use crate::{Event, timeout};
 use crate::check::CheckError;
+use crate::mask::{self, Catalog, Known, Name, Rule, Statement};
 use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
 use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
 
@@ -66,15 +68,16 @@ pub struct Sqlite {
     /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
     gone: Arc<AtomicBool>,
     owner: Option<Arc<Owner>>,
+    masks: Arc<[Rule]>,
 }
 
 impl Sqlite {
     /// The file at `path`, writable.
     pub fn new(path: impl Into<String>) -> Self {
-        Self::with_access(path.into(), false)
+        Self::with_access(path.into(), false, Arc::default())
     }
 
-    fn with_access(path: String, read_only: bool) -> Self {
+    fn with_access(path: String, read_only: bool, masks: Arc<[Rule]>) -> Self {
         let (gone, interrupt) = (Arc::<AtomicBool>::default(), Arc::<std::sync::Mutex<Option<rusqlite::InterruptHandle>>>::default());
         let handle = interrupt.clone();
         let owner = Owner::new(gone.clone(), move || {
@@ -82,18 +85,29 @@ impl Sqlite {
                 handle.interrupt();
             }
         });
-        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default(), interrupt, gone, owner: Some(owner) }
+        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default(), interrupt, gone, owner: Some(owner), masks }
+    }
+
+    /// Marks the columns `rules` cover as masked in every result, here and on
+    /// connections opened from this one.
+    pub(crate) fn with_masks(mut self, rules: &[Rule]) -> Self {
+        self.masks = rules.into();
+        self
+    }
+
+    pub(crate) fn has_masks(&self) -> bool {
+        !self.masks.is_empty()
     }
 
     /// Fails unless the file at `path` exists and is a SQLite database.
     pub(crate) async fn open(path: &str, read_only: bool) -> Result<Self, String> {
         check_database(path).await?;
-        Ok(Self::with_access(path.into(), read_only))
+        Ok(Self::with_access(path.into(), read_only, Arc::default()))
     }
 
     /// Another connection to the same file.
     pub(crate) fn reconnect(&self) -> Self {
-        Self { limit: self.limit, ..Self::with_access(self.path.clone(), self.read_only) }
+        Self { limit: self.limit, ..Self::with_access(self.path.clone(), self.read_only, self.masks.clone()) }
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
@@ -108,7 +122,7 @@ impl Sqlite {
                     let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
                         let _ = handle.set(conn.get_interrupt_handle());
                         let _watch = timeout::watch(&this_turn, &stop, this.limit);
-                        let result = lock_wait_within(conn, this.limit, || run(conn, &sql, &mut sink, &this.tx, replaced));
+                        let result = lock_wait_within(conn, this.limit, || run(conn, &sql, &mut sink, &this, replaced));
                         this.track(conn);
                         result
                     });
@@ -139,7 +153,7 @@ impl Sqlite {
 
     /// On a read-only connection of its own.
     pub(crate) fn query_read_only(&self, sql: String) -> Query {
-        Self::with_access(self.path.clone(), true).query(sql)
+        Self::with_access(self.path.clone(), true, self.masks.clone()).query(sql)
     }
 
     /// The connection, opened if this is its first use or another file has taken
@@ -249,9 +263,10 @@ pub fn sqlite(path: String, sql: String) -> Query {
 
 /// Each statement in turn; like Postgres, each one with columns starts a new result.
 /// `replaced`: the file is no longer the one at its path, so only a rollback may run.
-fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker, replaced: bool) -> rusqlite::Result<u64> {
+fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite, replaced: bool) -> rusqlite::Result<u64> {
     use rusqlite::fallible_iterator::FallibleIterator as _;
     use rusqlite::types::ValueRef::*;
+    let mut masking = session.has_masks().then(|| Masking::new(sql));
     let mut batch = rusqlite::Batch::new(conn, sql);
     let (mut last, mut any_columns) = (0u64, false);
     while let Some(mut stmt) = batch.next()? {
@@ -265,7 +280,8 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker, re
         let changes_before = conn.total_changes();
         if n > 0 {
             any_columns = true;
-            if !sink.columns(stmt.column_names().map(String::from).collect()) {
+            let masked = masking.as_mut().map_or_else(Vec::new, |m| m.masked(conn, &session.masks, &stmt));
+            if !sink.columns(stmt.column_names().map(String::from).collect(), masked) {
                 return Ok(0);
             }
         }
@@ -296,7 +312,7 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker, re
             };
         }
         // A later statement may pause at the row cap with this one's transaction open.
-        tx.set(state(conn));
+        session.track(conn);
     }
     Ok(last)
 }
@@ -333,4 +349,97 @@ pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
     })
     .await
     .map_err(|e| other(e.to_string()))?
+}
+
+/// What it takes to mask the results of one run.
+struct Masking {
+    read: Statement,
+    origins: Option<Origins>,
+    loaded: bool,
+}
+
+impl Masking {
+    fn new(sql: &str) -> Self {
+        Self { read: Statement::read(sql), origins: None, loaded: false }
+    }
+
+    /// Which of `stmt`'s columns to mask. Each run reads the tables again: another
+    /// process, or an earlier run, may have changed them. So does each statement of
+    /// a script that changes the schema. SQLite's `schema_version` can't tell when:
+    /// a rollback takes it back.
+    fn masked(&mut self, conn: &rusqlite::Connection, rules: &Arc<[Rule]>, stmt: &rusqlite::Statement<'_>) -> Vec<bool> {
+        if !self.loaded || self.read.changes_schema() {
+            self.origins = Origins::load(conn, rules).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+            self.loaded = true;
+        }
+        let origins = self.origins.as_ref();
+        // What's in an attached file isn't known, nor what its views read.
+        self.read.uncertain |= origins.is_some_and(|o| o.attached);
+        let trusted = origins.is_some_and(|o| !holds_union(&self.read.words, &o.unions));
+        let columns: Vec<_> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| trusted))).collect();
+        mask::masked(origins.map(|o| &o.known), &self.read, &columns)
+    }
+}
+
+/// What's known of the main database's columns and the connection's temporary ones,
+/// and the views that hold a union: SQLite gives a union's columns the origins of
+/// its first query alone.
+struct Origins {
+    known: Known<Name>,
+    unions: HashSet<String>,
+    /// Whether another file is attached: it stays so from one run to the next.
+    attached: bool,
+}
+
+impl Origins {
+    fn load(conn: &rusqlite::Connection, rules: &Arc<[Rule]>) -> rusqlite::Result<Self> {
+        let mut catalog = Catalog::new(rules, true);
+        let list = |db: &str, kind: &str| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = conn.prepare(&format!("select name, coalesce(sql, '') from {db}.sqlite_master where type = ?1"))?;
+            stmt.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        };
+        let mut columns = conn.prepare("select name from pragma_table_xinfo(?1, ?2)")?;
+        let mut views = vec![];
+        for (db, own) in [("main", "sqlite_master"), ("temp", "sqlite_temp_master")] {
+            for table in list(db, "table")?.into_iter().map(|(name, _)| name).chain([own.into()]) {
+                // A table whose extension isn't loaded can't be read; its columns stay unknown.
+                let Ok(names) = columns.query_map([table.as_str(), db], |r| r.get::<_, String>(0)).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>) else { continue };
+                for column in names.iter().map(String::as_str).chain(["rowid"]) {
+                    catalog.column(db, &table, column, mask::name(db, &table, column));
+                }
+            }
+            views.extend(list(db, "view")?.into_iter().map(|(name, sql)| (db, mask::words(&sql), name, sql)));
+        }
+        let attached = conn.prepare("select 1 from pragma_database_list where name not in ('main', 'temp')")?.exists([])?;
+        let mut unions = HashSet::new();
+        // Views over one of those hold it too.
+        while let Some((_, _, name, _)) = views.iter().find(|(_, words, name, _)| !unions.contains(&name.to_lowercase()) && holds_union(words, &unions)) {
+            unions.insert(name.to_lowercase());
+        }
+        // In the order the catalog is given the views, which is how it numbers them.
+        let mut origins = vec![];
+        for (db, words, view, sql) in &views {
+            // One that no longer works can't be queried either.
+            let Ok(stmt) = conn.prepare(&format!("select * from {db}.{}", crate::Dialect::SQLITE.ident(view))) else { continue };
+            let trusted = !holds_union(words, &unions);
+            catalog.view(db, view, Some(sql));
+            for c in stmt.columns_with_metadata() {
+                catalog.column(db, view, c.name(), mask::name(db, view, c.name()));
+            }
+            origins.push(stmt.columns_with_metadata().map(|c| origin(&c).filter(|_| trusted)).collect::<Vec<_>>());
+        }
+        while let Some((i, _)) = catalog.next_view() {
+            catalog.resolve(i, Ok(std::mem::take(&mut origins[i])));
+        }
+        Ok(Self { known: catalog.finish(), unions, attached })
+    }
+}
+
+fn holds_union(words: &HashSet<String>, unions: &HashSet<String>) -> bool {
+    words.contains("union") || !words.is_disjoint(unions)
+}
+
+/// The table column `c` shows, seen through views and subqueries; `None` when it's computed.
+fn origin(c: &rusqlite::ColumnMetadata<'_>) -> Option<Name> {
+    Some(mask::name(c.database_name()?, c.table_name()?, c.origin_name()?))
 }

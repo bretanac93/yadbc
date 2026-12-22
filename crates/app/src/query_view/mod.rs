@@ -233,20 +233,7 @@ impl QueryView {
         let on_follow: OnFollow = Rc::new(move |row, col, window, cx| {
             let _ = weak.update(cx, |this, cx| this.follow_cell(row, col, window, cx));
         });
-        let grid = Grid {
-            rs: Arc::default(),
-            widths: vec![],
-            sortable: false,
-            sort: None,
-            on_sort: Some(on_sort),
-            key_columns: vec![],
-            on_follow: Some(on_follow),
-            changes: Changes::default(),
-            editing: None,
-            extending: false,
-            anchor: None,
-            range: None,
-        };
+        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), ..Grid::default() };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
             TableEvent::DoubleClickedCell(row, col) => this.start_edit(*row, *col, window, cx),
@@ -827,6 +814,13 @@ impl QueryView {
             }) else {
                 return;
             };
+            // With masking, the only columns whose values the question may show.
+            let Ok(visible) = this.update(cx, |this, cx| {
+                let rs = &this.table.read(cx).delegate().rs;
+                this.session.has_masks().then(|| rs.columns.iter().filter(|c| !review::is_masked(rs, c)).cloned().collect::<Vec<_>>())
+            }) else {
+                return;
+            };
             // Reading and building the inserts can take a while for a big file.
             let import = cx
                 .background_executor()
@@ -834,7 +828,9 @@ impl QueryView {
                     let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
                     let rows = yadbc_core::csv::read(&text)?;
                     let statements = session.import_statements(&schema, &table, &rows)?;
-                    Ok::<_, String>(Import { table, path, rows: rows.len() - 1, statements, within })
+                    let hide = |column: &str| visible.as_ref().is_some_and(|names| !names.iter().any(|n| n == column));
+                    let shown = visible.is_some().then(|| session.import_preview(&schema, &table, &rows, hide)).transpose()?.filter(|shown| statements.first() != Some(shown));
+                    Ok::<_, String>(Import { shown, table, path, rows: rows.len() - 1, statements, within })
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| match import {
@@ -858,7 +854,7 @@ impl QueryView {
         self.tx.work = Some("import");
         self.notice = Some(Ok("Importing…".into()));
         self._export = Some(cx.spawn_in(window, async move |this, cx| {
-            let Import { table, path, rows, statements, within } = import;
+            let Import { table, path, rows, statements, within, .. } = import;
             let result = session.apply_within(statements, within).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tx.work = None;
