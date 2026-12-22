@@ -214,11 +214,12 @@ impl Server {
             _ => Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", target.connection.name)),
         };
         runs(&target)?;
-        let session = self.session(&mut target)?;
-        let access = runs(&target)?;
-        if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
+        if yadbc_sql::statements(&sql, target.connection.kind.dialect()).len() > 1 {
             return Err("Run one statement at a time.".into());
         }
+        // Last, as it checks access again: nothing slow may come between that and the query.
+        let session = self.session(&mut target)?;
+        let access = runs(&target)?;
         let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
         let (mut results, mut stopped) = (Vec::<Value>::new(), false);
         while let Ok(ev) = query.events.recv_blocking() {
@@ -355,6 +356,7 @@ fn requested(args: &Value) -> Result<Option<&str>, String> {
 }
 
 const JUST_CHANGED: &str = "The saved connections just changed. Try again.";
+const OLD_APP: &str = "Restart yadbc to finish its update, then try again.";
 const NONE_AVAILABLE: &str = "No connections are available to agents. In the yadbc app, add one or allow agents on one.";
 
 /// Which saved connection a call means: the one it names; else the one this
@@ -377,14 +379,20 @@ fn choose(
     }
     let names = || usable.iter().map(|c| format!("{:?}", c.name)).collect::<Vec<_>>().join(", ");
     let target = |c: &Connection, database: Option<String>| Target { connection: c.clone(), database, access: access::resolve(guard, c) };
-    let as_open = |c: &Connection| target(c, open.iter().find(|o| o.id == c.id).and_then(|o| o.database.clone()));
+    let as_open = |c: &Connection| match open.iter().find(|o| o.id == c.id) {
+        // An older app doesn't say what the connection pointed to when this
+        // database was picked. Using the default one instead could write to
+        // the wrong place.
+        Some(handoff::Open { database: Some(_), target: None, .. }) => Err(OLD_APP.to_string()),
+        found => Ok(target(c, found.and_then(|o| o.database.clone()))),
+    };
     // The app lists a connection as it was before an edit for up to a second:
     // its database there may not be the one meant on the new server.
     let outdated = |c: &Connection| open.iter().any(|o| o.outdated(c));
     if let Some(name) = asked {
         let found = usable.iter().find(|c| c.name == name);
         let c = found.ok_or_else(|| format!("No connection named {name:?}. Available: {}", names()))?;
-        return if outdated(c) { Err(JUST_CHANGED.into()) } else { Ok(as_open(c)) };
+        return if outdated(c) { Err(JUST_CHANGED.into()) } else { as_open(c) };
     }
     if let Some(pin) = pinned {
         // Changing only what agents may do keeps the pin: it's still the same database.
@@ -400,10 +408,10 @@ fn choose(
     // Open connections since deleted or closed to agents don't count.
     let open: Vec<(&Connection, bool)> = open.iter().filter_map(|o| Some((*usable.iter().find(|c| c.id == o.id)?, o.active))).collect();
     if let Some((c, _)) = open.iter().find(|(_, active)| *active) {
-        return Ok(as_open(c));
+        return as_open(c);
     }
     match (open.as_slice(), usable.as_slice()) {
-        ([(c, _)], _) | ([], [c]) => Ok(as_open(c)),
+        ([(c, _)], _) | ([], [c]) => as_open(c),
         ([], _) => Err(format!("Give a connection: yadbc has none open. Available: {}", names())),
         (many, _) => {
             let open: Vec<String> = many.iter().map(|(c, _)| format!("{:?}", c.name)).collect();
@@ -617,6 +625,22 @@ mod tests {
         assert_eq!(chosen(Some("orders-prod"), &all, &app), Ok(("orders-prod".into(), None)));
         // The app's next list leaves it out: the connection's own database.
         assert_eq!(chosen(Some("billing-prod"), &all, &[]), Ok(("billing-prod".into(), None)));
+    }
+
+    #[test]
+    fn a_database_from_an_older_app_is_refused() {
+        let all = [saved("billing"), saved("orders")];
+        let old = |database, active| handoff::Open { target: None, ..open("billing", database, active) };
+        for active in [true, false] {
+            let app = [old(Some("archive"), active)];
+            assert_eq!(chosen(None, &all, &app).unwrap_err(), OLD_APP);
+            assert_eq!(chosen(Some("billing-prod"), &all, &app).unwrap_err(), OLD_APP);
+            assert_eq!(chosen(Some("orders-prod"), &all, &app), Ok(("orders-prod".into(), None)));
+            // On its own database there's nothing to mistake.
+            let app = [old(None, active)];
+            assert_eq!(chosen(None, &all, &app), Ok(("billing-prod".into(), None)));
+            assert_eq!(chosen(Some("billing-prod"), &all, &app), Ok(("billing-prod".into(), None)));
+        }
     }
 
     #[test]

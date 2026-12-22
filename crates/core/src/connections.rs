@@ -58,6 +58,15 @@ impl Kind {
         }
     }
 
+    /// The SQL it speaks, known before connecting.
+    pub fn dialect(&self) -> crate::Dialect {
+        match self {
+            Kind::Postgres(_) => crate::Dialect::POSTGRES,
+            Kind::Mysql(_) => crate::Dialect::MYSQL,
+            Kind::Sqlite { .. } => crate::Dialect::SQLITE,
+        }
+    }
+
     /// The database's product name, as people know it.
     pub fn label(&self) -> &'static str {
         match self {
