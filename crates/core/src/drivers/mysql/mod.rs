@@ -7,6 +7,7 @@ pub(crate) mod structure;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, SystemTime};
 
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
@@ -14,16 +15,20 @@ use tokio::sync::Mutex;
 
 use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
-use crate::query::{Interrupt, Query, RT, Sink};
+use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
 use crate::tls::Trust;
-use crate::{auth, ssh};
+use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
+use crate::{auth, ssh, timeout};
 
 /// An open MySQL connection. Cheap to clone; queries run one at a time.
 #[derive(Clone)]
 pub struct Mysql {
-    conn: Arc<Mutex<Conn>>,
+    /// None once it was given up on, which closed it.
+    conn: Arc<Mutex<Option<Conn>>>,
     /// The server's id for the connection, to cancel its query from another one.
     id: u32,
+    /// When it connected. Not an `Instant`, which can stop while the computer sleeps.
+    since: SystemTime,
     /// Kept to open more connections like this one (password included, in memory only).
     opts: Opts,
     /// The SSH forwarding the connections go through, kept open while any use it.
@@ -32,6 +37,12 @@ pub struct Mysql {
     read_only: bool,
     /// Set when the connection is lost: queries need a new session.
     closed: Arc<AtomicBool>,
+    /// See [`crate::Session::with_timeout`].
+    pub(crate) limit: Option<Duration>,
+    pub(crate) tx: Tracker,
+    /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
+    gone: Arc<AtomicBool>,
+    owner: Option<Arc<Owner>>,
 }
 
 /// The server's message and code, as the `mysql` client shows them.
@@ -48,6 +59,16 @@ fn err(e: mysql_async::Error) -> String {
         ),
         e => e.to_string(),
     }
+}
+
+/// Whether `kill query` stopped it, in general or in the middle of a sort.
+fn interrupted(e: &mysql_async::Error) -> bool {
+    matches!(e, mysql_async::Error::Server(s) if [1317, 1028].contains(&s.code))
+}
+
+/// What a run gets once the connection was given up on.
+fn gone() -> mysql_async::Error {
+    mysql_async::Error::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, "The connection was lost.").into())
 }
 
 /// Where in `sql` an error points: a syntax error's `near '…' at line N`, else
@@ -119,29 +140,46 @@ impl Mysql {
             }
         };
         let plain = opts.clone();
-        let result = Self::connect(Opts::from(opts.ssl_opts(ssl))).await;
+        let result = Self::connect(Opts::from(opts.ssl_opts(ssl)), tunnel.clone()).await;
         let mut mysql = match result {
             // Prefer: a server without TLS gets a plain connection.
-            Err(e) if s.ssl_mode == SslMode::Prefer && e.contains("TLS") && e.contains("not support") => Self::connect(Opts::from(plain)).await?,
+            Err(e) if s.ssl_mode == SslMode::Prefer && e.contains("TLS") && e.contains("not support") => Self::connect(Opts::from(plain), tunnel).await?,
             other => other?,
         };
-        mysql.tunnel = tunnel;
         mysql.password_command = s.password_command.clone();
         mysql.read_only = read_only;
         Ok(mysql)
     }
 
-    async fn connect(opts: Opts) -> Result<Mysql, String> {
+    async fn connect(opts: Opts, tunnel: Option<Arc<ssh::Tunnel>>) -> Result<Mysql, String> {
         let task = RT.spawn(async move {
             let conn = Conn::new(opts.clone()).await.map_err(err)?;
+            let tx = Tracker::default();
+            // The server may start connections with auto-commit off.
+            track(&tx, &conn);
+            let (id, conn, gone) = (conn.id(), Arc::new(Mutex::new(Some(conn))), Arc::<AtomicBool>::default());
+            let owner = Owner::new(gone.clone(), {
+                let (opts, conn, tunnel) = (opts.clone(), conn.clone(), tunnel.clone());
+                // Idle, it closes by itself.
+                move || {
+                    if conn.try_lock().is_err() {
+                        tell(opts, format!("kill {id}"), tunnel);
+                    }
+                }
+            });
             Ok(Mysql {
-                id: conn.id(),
-                conn: Arc::new(Mutex::new(conn)),
+                id,
+                since: SystemTime::now(),
+                conn,
+                gone,
+                owner: Some(owner),
                 opts,
-                tunnel: None,
+                tunnel,
                 password_command: None,
                 read_only: false,
                 closed: Arc::new(AtomicBool::new(false)),
+                limit: None,
+                tx,
             })
         });
         task.await.map_err(|e| e.to_string())?
@@ -149,7 +187,7 @@ impl Mysql {
 
     /// Connects with a `mysql://user:password@host:port/database` URL, without TLS.
     pub async fn connect_url(url: &str) -> Result<Mysql, String> {
-        Self::connect(Opts::from_url(url).map_err(|e| e.to_string())?).await
+        Self::connect(Opts::from_url(url).map_err(|e| e.to_string())?, None).await
     }
 
     /// Another connection to the same server, as the same user.
@@ -160,10 +198,10 @@ impl Mysql {
             let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
             opts = opts.pass(Some(password));
         }
-        let mut mysql = Self::connect(Opts::from(opts)).await?;
-        mysql.tunnel = self.tunnel.clone();
+        let mut mysql = Self::connect(Opts::from(opts), self.tunnel.clone()).await?;
         mysql.password_command = self.password_command.clone();
         mysql.read_only = self.read_only;
+        mysql.limit = self.limit;
         Ok(mysql)
     }
 
@@ -175,6 +213,20 @@ impl Mysql {
         self.closed.load(Ordering::Relaxed)
     }
 
+    /// Closes a connection that stopped answering, before anything else gets a
+    /// turn on it. The server could go on with the statement, and keep its locks,
+    /// long after, so it's told too.
+    fn close(&self, conn: &mut Option<Conn>) {
+        self.closed.store(true, Ordering::Relaxed);
+        // Its socket goes with it.
+        *conn = None;
+        kill(self.opts.clone(), self.id, self.since, self.tunnel.clone());
+    }
+
+    pub(crate) fn interrupt(&self) -> Arc<Interrupt> {
+        Arc::new(Interrupt::Mysql(self.opts.clone(), self.id))
+    }
+
     fn note(&self, e: mysql_async::Error) -> String {
         if e.is_fatal() {
             self.closed.store(true, Ordering::Relaxed);
@@ -182,19 +234,102 @@ impl Mysql {
         err(e)
     }
 
-    /// Runs `sql`, several statements, as one transaction. Statements such as
-    /// `create table` commit on their own in MySQL, so only data changes undo.
-    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
-        let this = self.clone();
+    /// Like [`track`] after an error or a cancel, which come without the
+    /// state: a deadlock ends the transaction, most errors don't.
+    async fn ask_state(&self, conn: &mut Conn) {
+        // The first reads what the stopped query left, and may get its error.
+        if conn.ping().await.is_ok() || conn.ping().await.is_ok() {
+            track(&self.tx, conn);
+        }
+    }
+
+    /// Runs `sql`, several statements, all or none. Inside an open transaction
+    /// they stay uncommitted with the rest of it. Statements such as `create
+    /// table` commit on their own in MySQL, so only data changes undo.
+    pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
+        self.within(|conn| conn.query_drop(sql), before, true, Arc::default()).await
+    }
+
+    /// Runs `work` in a transaction, or in part of the one open now, and keeps
+    /// what it did if it succeeds and `keep` says so. A task of its own: it
+    /// finishes, undo included, even if the caller stops waiting. A cancel
+    /// through `turn` only ever reaches `work` itself.
+    async fn within<T: Send + 'static>(
+        &self,
+        work: impl for<'a> FnOnce(&'a mut Conn) -> futures_util::future::BoxFuture<'a, mysql_async::Result<T>> + Send + 'static,
+        before: Transaction,
+        keep: bool,
+        turn: Arc<Turn>,
+    ) -> Result<T, String> {
+        let this = Mysql { owner: None, ..self.clone() };
         RT.spawn(async move {
-            let mut conn = this.conn.lock().await;
-            conn.query_drop("start transaction").await.map_err(|e| this.note(e))?;
-            match conn.query_drop(sql).await {
-                Ok(()) => conn.query_drop("commit").await.map_err(|e| this.note(e)),
-                Err(e) => {
-                    let _ = conn.query_drop("rollback").await;
-                    Err(this.note(e))
+            let Some(mut slot) = turn.wait(&this.conn).await else { return Err(CANCELED.into()) };
+            let Some(conn) = slot.as_mut() else { return Err(err(gone())) };
+            // `start transaction` would commit the one that's open.
+            let now = this.tx.get();
+            before.check_same(&now)?;
+            let (joins, step) = (now.holds_writes(), Step::new());
+            let watch = timeout::watch(&turn, &this.interrupt(), this.limit);
+            let mut began = false;
+            let result = turn
+                .clock
+                .unless_given_up(async {
+                    conn.query_drop(if joins { step.begin() } else { "start transaction".into() }).await?;
+                    began = true;
+                    if !turn.start() || this.gone.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    work(conn).await.map(Some)
+                })
+                .await;
+            drop(watch);
+            // Nothing after the work is stopped, the commit least of all.
+            turn.end().await;
+            let result = result.unwrap_or_else(|| {
+                this.close(&mut slot);
+                Err(gone())
+            });
+            let failure = |e| {
+                let stopped = interrupted(&e);
+                turn.failure(this.note(e), stopped)
+            };
+            let Some(conn) = slot.as_mut().filter(|_| began && !result.as_ref().is_err_and(mysql_async::Error::is_fatal)) else {
+                // Nothing to undo, or nothing to undo it on.
+                return Err(result.err().map_or_else(|| CANCELED.into(), failure));
+            };
+            // A stopped `explain analyze` succeeds, with part of the plan. Only
+            // work that's kept can be trusted to have finished.
+            let cut_short = turn.clock.late(true).filter(|_| !keep);
+            let keep = keep && matches!(result, Ok(Some(_)));
+            let finish = async {
+                let mut ended = Ok(());
+                if joins && !keep {
+                    ended = conn.query_drop(step.undo()).await;
                 }
+                if ended.is_ok() {
+                    let end = if joins { step.release() } else if keep { "commit".into() } else { "rollback".into() };
+                    ended = conn.query_drop(end).await;
+                }
+                this.ask_state(conn).await;
+                ended
+            };
+            // A commit has no limit.
+            let ended = if keep && !joins { Some(finish.await) } else { turn.clock.clean_up(this.limit, finish).await };
+            let Some(ended) = ended else {
+                this.close(&mut slot);
+                return Err(failure(gone()));
+            };
+            let value = match result {
+                Ok(Some(_)) if !turn.stopped() && let Some(late) = cut_short => return Err(late.to_string()),
+                Ok(Some(value)) if !turn.stopped() => value,
+                Ok(_) => return Err(CANCELED.into()),
+                Err(e) => return Err(failure(e)),
+            };
+            match ended {
+                // Nothing to undo or release: a statement such as `create table`
+                // committed, which ends the savepoint too.
+                Err(mysql_async::Error::Server(e)) if joins && e.code == 1305 => Ok(value),
+                ended => ended.map(|()| value).map_err(|e| this.note(e)),
             }
         })
         .await
@@ -206,7 +341,8 @@ impl Mysql {
         let this = self.clone();
         let other = |message: String| CheckError { message, at: None, missing: false };
         RT.spawn(async move {
-            let mut conn = this.conn.lock().await;
+            let mut slot = this.conn.lock().await;
+            let Some(conn) = slot.as_mut() else { return Err(other(err(gone()))) };
             match conn.prep(&sql).await {
                 Ok(stmt) => conn.close(stmt).await.map_err(|e| other(this.note(e))),
                 Err(e) => {
@@ -223,17 +359,9 @@ impl Mysql {
 
     /// The first column of each row of `sql`'s last result, inside a transaction
     /// that is always rolled back: for EXPLAIN ANALYZE, which runs the statement.
-    pub(crate) async fn rolled_back(&self, sql: String) -> Result<Vec<String>, String> {
-        let this = self.clone();
-        RT.spawn(async move {
-            let mut conn = this.conn.lock().await;
-            conn.query_drop("start transaction").await.map_err(|e| this.note(e))?;
-            let result = conn.query::<Option<String>, _>(sql).await;
-            let _ = conn.query_drop("rollback").await;
-            Ok(result.map_err(|e| this.note(e))?.into_iter().flatten().collect())
-        })
-        .await
-        .map_err(|e| e.to_string())?
+    pub(crate) async fn rolled_back(&self, sql: String, stopper: &Stopper) -> Result<Vec<String>, String> {
+        let rows = self.within(|conn| conn.query::<Option<String>, _>(sql), self.tx.get(), false, stopper.turn.clone()).await?;
+        Ok(rows.into_iter().flatten().collect())
     }
 
     /// Streams `sql`'s results as text.
@@ -249,25 +377,36 @@ impl Mysql {
     }
 
     fn run(&self, sql: String, read_only: bool) -> Query {
-        let (mut sink, events, stop) = Sink::new();
-        let this = self.clone();
+        let (mut sink, events, turn) = Sink::new();
+        let (this, this_turn) = (Mysql { owner: None, ..self.clone() }, turn.clone());
+        let interrupt = self.interrupt();
+        let stop = interrupt.clone();
         let text = sql.clone();
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
             let result = RT.block_on(async {
-                let mut conn = this.conn.lock().await;
-                if read_only {
-                    // Preparing refuses more than one statement.
-                    let stmt = conn.prep(&sql).await?;
-                    conn.close(stmt).await?;
-                    conn.query_drop("start transaction read only").await?;
-                }
-                let result = async {
+                let Some(mut slot) = sink.wait(&this.conn, &this.gone).await else { return Ok(0) };
+                let Some(conn) = slot.as_mut() else { return Err(gone()) };
+                let watch = timeout::watch(&this_turn, &stop, this.limit);
+                // With one open, auto-commit may be off: after a commit in the
+                // script, any statement could begin the next.
+                this.tx.set_unsettled(this.tx.get().state != TxState::AutoCommit || may_open_transaction(&sql));
+                let mut began = false;
+                let work = async {
+                    if read_only {
+                        // Preparing refuses more than one statement.
+                        let stmt = conn.prep(&sql).await?;
+                        conn.close(stmt).await?;
+                        conn.query_drop("start transaction read only").await?;
+                        began = true;
+                    }
                     if sink.stopped() {
                         return Ok(0);
                     }
-                    let mut result = conn.query_iter(sql).await?;
+                    drop(conn.query_iter(sql).await?);
+                    track(&this.tx, conn);
+                    let mut result = mysql_async::QueryResult::<mysql_async::TextProtocol>::new(&mut *conn);
                     // A statement without rows has already reported its count.
                     let (mut rows, mut affected, mut has_columns) = (0u64, result.affected_rows(), false);
                     while !result.is_empty() {
@@ -297,28 +436,79 @@ impl Mysql {
                             }
                         }
                         affected = result.affected_rows();
+                        // Between results, note what the last statement did. The
+                        // driver only shows the state while no result borrows it.
+                        drop(result);
+                        track(&this.tx, conn);
+                        result = mysql_async::QueryResult::new(&mut *conn);
                     }
                     // A later statement's error is held back for the next query
                     // unless it's asked for.
                     result.drop_result().await?;
                     Ok::<_, mysql_async::Error>(if has_columns { rows } else { affected })
+                };
+                let result = this_turn.clock.unless_given_up(work).await;
+                drop(watch);
+                let Some(result) = result else {
+                    this.close(&mut slot);
+                    this.tx.set_unsettled(false);
+                    this_turn.end().await;
+                    return Err(gone());
+                };
+                let answers = !result.as_ref().is_err_and(mysql_async::Error::is_fatal);
+                let clean_up = async {
+                    if began && answers {
+                        let _ = conn.query_drop("rollback").await;
+                    }
+                    if !answers {
+                        // Asking it for the state could take forever.
+                    } else if result.is_err() || sink.unwanted() {
+                        this.ask_state(conn).await;
+                    } else {
+                        track(&this.tx, conn);
+                    }
+                };
+                let answered = this_turn.clock.clean_up(this.limit, clean_up).await.is_some();
+                if !answered {
+                    this.close(&mut slot);
                 }
-                .await;
-                if read_only {
-                    let _ = conn.query_drop("rollback").await;
-                }
-                result
+                this.tx.set_unsettled(false);
+                this_turn.end().await;
+                if answered { result } else { Err(gone()) }
             });
             let code = match &result {
                 Err(mysql_async::Error::Server(s)) => Some(s.code.to_string()),
                 _ => None,
             };
+            sink.interrupted = result.as_ref().is_err_and(interrupted);
             let result = result.map_err(|e| this.note(e));
             let at = result.as_ref().err().and_then(|m| position(m, &text));
             sink.finish(result, at, code);
         });
-        Query { events, stop, interrupt: Interrupt::Mysql(self.opts.clone(), self.id) }
+        Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
+}
+
+/// Whether running `sql` may open a transaction before the server says so.
+/// Only for asking before a close, so it errs towards yes.
+fn may_open_transaction(sql: &str) -> bool {
+    // `call` and `execute` run statements that aren't in the text.
+    const WORDS: [&str; 7] = ["begin", "start", "autocommit", "chain", "completion_type", "call", "execute"];
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
+}
+
+/// Notes the transaction state the server gave with its last answer.
+fn track(tx: &Tracker, conn: &Conn) {
+    use mysql_async::consts::StatusFlags;
+    let Some(ok) = conn.last_ok_packet() else { return };
+    let flags = ok.status_flags();
+    tx.set(if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS) {
+        TxState::Open
+    } else if flags.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT) {
+        TxState::AutoCommit
+    } else {
+        TxState::Manual
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -345,12 +535,76 @@ fn cell(c: &mysql_async::Column) -> Cell {
     }
 }
 
-/// Stops connection `id`'s query from a new connection, as MySQL wants.
-pub(crate) fn cancel(opts: Opts, id: u32) {
+/// Ends connection `id` on the server, which rolls back and frees its locks. The
+/// server can't be reached now, so this goes on trying for a few minutes. If it
+/// restarted since the connection was opened, the id may be someone else's.
+fn kill(opts: Opts, id: u32, since: SystemTime, tunnel: Option<Arc<ssh::Tunnel>>) {
+    const TRY_FOR: Duration = Duration::from_secs(5);
     RT.spawn(async move {
-        if let Ok(mut conn) = Conn::new(opts).await {
-            let _ = conn.query_drop(format!("kill query {id}")).await;
-            let _ = conn.disconnect().await;
+        let _tunnel = tunnel;
+        for _ in 0..24 {
+            let killed = tokio::time::timeout(TRY_FOR, async {
+                let mut conn = Conn::new(opts.clone()).await?;
+                let uptime: Option<(String, u64)> = conn.query_first("show global status like 'Uptime'").await?;
+                if same_server(uptime.map(|(_, seconds)| seconds), since) {
+                    conn.query_drop(format!("kill {id}")).await?;
+                }
+                conn.disconnect().await
+            });
+            match killed.await {
+                Ok(Ok(())) => return,
+                // No such connection.
+                Ok(Err(mysql_async::Error::Server(e))) if e.code == 1094 => return,
+                _ => {}
+            }
+            tokio::time::sleep(TRY_FOR).await;
         }
     });
+}
+
+/// Whether a server up for `uptime` seconds has been since `since`, for certain.
+fn same_server(uptime: Option<u64>, since: SystemTime) -> bool {
+    uptime.zip(since.elapsed().ok()).is_some_and(|(up, age)| up > age.as_secs())
+}
+
+/// Stops connection `id`'s query from a new connection, as MySQL wants.
+pub(crate) fn cancel(opts: Opts, id: u32) -> tokio::task::JoinHandle<()> {
+    tell(opts, format!("kill query {id}"), None)
+}
+
+/// Runs `sql` on a connection of its own, keeping `tunnel` open until it has.
+fn tell(opts: Opts, sql: String, tunnel: Option<Arc<ssh::Tunnel>>) -> tokio::task::JoinHandle<()> {
+    RT.spawn(async move {
+        let _tunnel = tunnel;
+        if let Ok(mut conn) = Conn::new(opts).await {
+            let _ = conn.query_drop(sql).await;
+            let _ = conn.disconnect().await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_server_isnt_told_to_kill() {
+        let ago = |s| SystemTime::now() - Duration::from_secs(s);
+        assert!(same_server(Some(100), ago(50)));
+        assert!(!same_server(Some(20), ago(50)), "restarted since");
+        assert!(!same_server(None, ago(50)), "it didn't say");
+        assert!(!same_server(Some(100), SystemTime::now() + Duration::from_secs(50)), "the computer's clock was changed");
+
+        let Some(my) = crate::tests::mysql() else { return };
+        RT.block_on(async {
+            let mut victim = Conn::new(my.opts.clone()).await.unwrap();
+            let wait = || tokio::time::sleep(Duration::from_secs(1));
+            kill(my.opts.clone(), victim.id(), SystemTime::UNIX_EPOCH, None);
+            wait().await;
+            victim.ping().await.expect("it's someone else's");
+            kill(my.opts.clone(), victim.id(), SystemTime::now(), None);
+            wait().await;
+            assert!(victim.ping().await.is_err());
+        });
+    }
 }

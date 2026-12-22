@@ -3,7 +3,7 @@
 
 use std::io::{self, Write};
 
-use crate::{Dialect, ResultSet, Session};
+use crate::{Dialect, ResultSet, Session, Transaction};
 
 /// Rows per `insert`: big enough to load fast, small enough for any driver.
 const INSERT_ROWS: usize = 500;
@@ -53,10 +53,20 @@ pub fn read(text: &str) -> Result<Vec<Vec<Option<String>>>, String> {
 
 impl Session {
     /// Inserts the CSV `rows` (header first, naming the columns) into
-    /// `schema.table` in one transaction, and returns how many were inserted.
-    pub async fn import(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<usize, String> {
-        self.apply(inserts(self.dialect(), schema, table, rows)?).await?;
+    /// `schema.table`, all or none, and returns how many were inserted. `within`
+    /// is the session's transaction from when the file was chosen: if one was
+    /// open and has ended since, nothing is inserted.
+    pub async fn import(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>], within: Transaction) -> Result<usize, String> {
+        self.apply_within(self.import_statements(schema, table, rows)?, within).await?;
         Ok(rows.len() - 1)
+    }
+
+    /// The statements [`Session::import`] runs, to show before importing.
+    ///
+    /// # Errors
+    /// If the header or a row doesn't fit the others.
+    pub fn import_statements(&self, schema: &str, table: &str, rows: &[Vec<Option<String>>]) -> Result<Vec<String>, String> {
+        inserts(self.dialect(), schema, table, rows)
     }
 }
 
@@ -159,7 +169,7 @@ mod tests {
             csv += ",5000,\n\"\",5001,1\n";
             let rows = read(&csv).unwrap();
             assert_eq!(inserts(session.dialect(), schema, "yadbc_csv", &rows).unwrap().len(), 3);
-            assert_eq!(RT.block_on(session.import(schema, "yadbc_csv", &rows)).unwrap(), 1202);
+            assert_eq!(RT.block_on(session.import(schema, "yadbc_csv", &rows, session.transaction())).unwrap(), 1202);
             let rs = RT.block_on(crate::schema::collect(session.query("select * from yadbc_csv order by id".into()))).unwrap();
             let mut out = vec![];
             write(&rs, &mut out).unwrap();
@@ -168,7 +178,7 @@ mod tests {
             assert!(out.contains("7,\"line 7, \"\"q\"\"\nnext\",14.5\r\n"), "{}", &out[..300]);
             assert!(out.ends_with("5000,,\r\n5001,\"\",1\r\n"), "{}", &out[out.len() - 60..]);
             // A bad row (a duplicate key) stops all of it.
-            assert!(RT.block_on(session.import(schema, "yadbc_csv", &read("id\n9000\n1").unwrap())).is_err());
+            assert!(RT.block_on(session.import(schema, "yadbc_csv", &read("id\n9000\n1").unwrap(), session.transaction())).is_err());
             assert_eq!(RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_csv".into()))).unwrap().get(0, 0), Some("1202"));
             run("drop table yadbc_csv");
         }

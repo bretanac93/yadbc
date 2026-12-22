@@ -1,7 +1,7 @@
 //! Query plans: how the database runs a statement, as a tree with timings.
 
 use crate::drivers::{mysql, pg, sqlite};
-use crate::{Event, Query, ResultSet, Session};
+use crate::{Event, Query, ResultSet, Session, Stopper};
 
 /// A statement's plan.
 #[derive(Debug, Default, PartialEq)]
@@ -47,10 +47,16 @@ impl Node {
 /// and rolls back, so writes leave nothing behind; SQLite only plans it.
 /// Awaitable from any executor.
 pub async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
+    explain_with(session, sql, &session.stopper()).await
+}
+
+/// Like [`explain`], until `stopper`, one of the session's, cancels it. Writes
+/// are undone all the same.
+pub async fn explain_with(session: &Session, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
     let sql = sql.trim().trim_end_matches(';');
     match session {
-        Session::Pg(_) => pg::explain::explain(session, sql).await,
-        Session::Mysql(my) => mysql::explain::explain(my, sql).await,
+        Session::Pg(pg) => pg::explain::explain(pg, sql, stopper).await,
+        Session::Mysql(my) => mysql::explain::explain(my, sql, stopper).await,
         Session::Sqlite(_) => sqlite::explain::explain(session, sql).await,
         Session::Synthetic { .. } => Err("Generated rows have no plan.".into()),
     }
@@ -65,6 +71,7 @@ pub(crate) async fn last_result(query: Query) -> Result<ResultSet, String> {
             Event::Rows(chunk) => last.get_or_insert_default().append(chunk),
             Event::Done { .. } => {}
             Event::Error { message, .. } => return Err(message),
+            Event::TimedOut { after } => return Err(crate::timeout::Late::Stopped(after).to_string()),
             Event::Canceled => return Err("Canceled.".into()),
         }
     }

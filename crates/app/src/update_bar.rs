@@ -8,13 +8,15 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::settings;
-use yadbc_core::update::{self, Install, Installed};
+use yadbc_core::update::{self, Install, Installed, Setup};
 
 /// Where an offered update stands.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Update {
     Available { version: String, how: Install },
     Installing { version: String },
+    /// The Windows installer is ready, but needs the app to quit, which has to wait.
+    Downloaded { version: String, setup: Setup },
     /// Installed; it runs once the app restarts.
     Installed { version: String, restart: std::path::PathBuf },
     Failed { version: String, error: String },
@@ -25,6 +27,7 @@ impl Update {
         match self {
             Update::Available { version, .. }
             | Update::Installing { version }
+            | Update::Downloaded { version, .. }
             | Update::Installed { version, .. }
             | Update::Failed { version, .. } => version,
         }
@@ -38,6 +41,7 @@ impl Update {
             }
             Update::Available { version, .. } => format!("yadbc {version} is available."),
             Update::Installing { version } => format!("Updating to yadbc {version}…"),
+            Update::Downloaded { version, .. } => format!("yadbc {version} is downloaded. Finish what's open, then install it."),
             Update::Installed { version, .. } => format!("yadbc {version} is installed. Restart to use it."),
             Update::Failed { version, error } => format!("Couldn't update to yadbc {version}: {error}"),
         }
@@ -83,21 +87,34 @@ pub fn watch(window: &mut Window, cx: &mut Context<crate::Shell>) {
     .detach();
 }
 
-fn install(shell: &mut crate::Shell, cx: &mut Context<crate::Shell>) {
+/// Hands over to the installer, unless quitting now would lose something:
+/// a transaction may have begun during the download.
+fn set_up(shell: &mut crate::Shell, version: String, setup: Setup, window: &mut Window, cx: &mut Context<crate::Shell>) {
+    shell.update = Some(if !shell.can_quit(window, cx) {
+        Update::Downloaded { version, setup }
+    } else {
+        match setup.start() {
+            Ok(()) => return cx.quit(),
+            Err(error) => Update::Failed { version, error },
+        }
+    });
+    cx.notify();
+}
+
+fn install(shell: &mut crate::Shell, window: &mut Window, cx: &mut Context<crate::Shell>) {
     let Some(Update::Available { version, how }) = shell.update.clone() else { return };
     shell.update = Some(Update::Installing { version: version.clone() });
     cx.notify();
-    cx.spawn(async move |this, cx| {
+    cx.spawn_in(window, async move |this, cx| {
         let done = cx.background_executor().spawn({
             let version = version.clone();
             async move { update::install(&how, &version) }
         });
         let done = done.await;
-        let _ = this.update(cx, |shell, cx| {
+        let _ = this.update_in(cx, |shell, window, cx| {
             shell.update = match done {
                 Ok(Installed::Restart(restart)) => Some(Update::Installed { version, restart }),
-                // The installer replaces the app and starts it again.
-                Ok(Installed::Quit) => return cx.quit(),
+                Ok(Installed::Setup(setup)) => return set_up(shell, version, setup, window, cx),
                 Err(error) => {
                     crate::report(format!("couldn't update to {version}: {error}"));
                     Some(Update::Failed { version, error })
@@ -127,11 +144,26 @@ pub fn render(update: &Update, cx: &mut Context<crate::Shell>) -> impl IntoEleme
                 .primary()
                 .small()
                 .label("Update and restart")
-                .on_click(cx.listener(|shell, _, _, cx| install(shell, cx)))
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    if shell.can_quit(window, cx) {
+                        install(shell, window, cx);
+                    }
+                }))
                 .into_any_element(),
         ),
         Update::Available { how: Install::Managed(command), .. } => {
             Some(Clipboard::new("update-command").value(*command).into_any_element())
+        }
+        Update::Downloaded { version, setup } => {
+            let (version, setup) = (version.clone(), setup.clone());
+            Some(
+                Button::new("update-set-up")
+                    .primary()
+                    .small()
+                    .label("Install and restart")
+                    .on_click(cx.listener(move |shell, _, window, cx| set_up(shell, version.clone(), setup.clone(), window, cx)))
+                    .into_any_element(),
+            )
         }
         Update::Installed { restart, .. } => {
             let restart = restart.clone();
@@ -140,10 +172,15 @@ pub fn render(update: &Update, cx: &mut Context<crate::Shell>) -> impl IntoEleme
                     .primary()
                     .small()
                     .label("Restart now")
-                    .on_click(move |_, _, cx| match update::spawn_detached(&mut std::process::Command::new(&restart)) {
-                        Ok(()) => cx.quit(),
-                        Err(e) => crate::report(format!("couldn't restart {}: {e}", restart.display())),
-                    })
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if !shell.can_quit(window, cx) {
+                            return;
+                        }
+                        match update::spawn_detached(&mut std::process::Command::new(&restart)) {
+                            Ok(()) => cx.quit(),
+                            Err(e) => crate::report(format!("couldn't restart {}: {e}", restart.display())),
+                        }
+                    }))
                     .into_any_element(),
             )
         }

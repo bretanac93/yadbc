@@ -127,28 +127,22 @@ async fn open_with(
     known_hosts: PathBuf,
 ) -> Result<Tunnel, String> {
     let task = RT.spawn(async move {
-        let refused = Arc::new(Mutex::new(None));
-        let handler = Client { host: ssh.host.clone(), port: ssh.port, known_hosts, refused: refused.clone() };
-        let config = Arc::new(client::Config {
-            nodelay: true,
-            // Keeps idle tunnels alive through NAT and firewalls.
-            keepalive_interval: Some(Duration::from_secs(30)),
-            ..Default::default()
-        });
-        let connect = client::connect(config, (ssh.host.as_str(), ssh.port), handler);
-        let mut handle = match tokio::time::timeout(Duration::from_secs(15), connect).await {
-            Ok(Ok(handle)) => handle,
-            Ok(Err(e)) => {
-                return Err(refused.lock().unwrap().take().unwrap_or_else(|| format!("SSH to {}:{}: {e}", ssh.host, ssh.port)));
-            }
-            Err(_) => return Err(format!("SSH to {}:{} timed out.", ssh.host, ssh.port)),
-        };
-        authenticate(&mut handle, &ssh, secret.as_deref()).await?;
+        let mut handle = Arc::new(log_in(&ssh, secret.as_deref(), &known_hosts).await?);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("SSH tunnel: {e}"))?;
         let port = listener.local_addr().map_err(|e| format!("SSH tunnel: {e}"))?.port();
-        let handle = Arc::new(handle);
         let accept = tokio::spawn(async move {
             while let Ok((mut socket, from)) = listener.accept().await {
+                // The server dropped the session, or the network did: without a
+                // new one, no tab could connect again.
+                if handle.is_closed() {
+                    match log_in(&ssh, secret.as_deref(), &known_hosts).await {
+                        Ok(new) => handle = Arc::new(new),
+                        Err(e) => {
+                            eprintln!("ssh tunnel: {e}");
+                            continue;
+                        }
+                    }
+                }
                 let (handle, host) = (handle.clone(), target_host.clone());
                 tokio::spawn(async move {
                     match handle.channel_open_direct_tcpip(host, target_port.into(), from.ip().to_string(), from.port().into()).await {
@@ -164,6 +158,27 @@ async fn open_with(
         Ok(Tunnel { port, accept })
     });
     task.await.map_err(|e| e.to_string())?
+}
+
+async fn log_in(ssh: &SshSettings, secret: Option<&str>, known_hosts: &Path) -> Result<client::Handle<Client>, String> {
+    let refused = Arc::new(Mutex::new(None));
+    let handler = Client { host: ssh.host.clone(), port: ssh.port, known_hosts: known_hosts.into(), refused: refused.clone() };
+    let config = Arc::new(client::Config {
+        nodelay: true,
+        // Keeps idle tunnels alive through NAT and firewalls.
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
+    let connect = client::connect(config, (ssh.host.as_str(), ssh.port), handler);
+    let mut handle = match tokio::time::timeout(Duration::from_secs(15), connect).await {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(e)) => {
+            return Err(refused.lock().unwrap().take().unwrap_or_else(|| format!("SSH to {}:{}: {e}", ssh.host, ssh.port)));
+        }
+        Err(_) => return Err(format!("SSH to {}:{} timed out.", ssh.host, ssh.port)),
+    };
+    authenticate(&mut handle, ssh, secret).await?;
+    Ok(handle)
 }
 
 /// Tries, in order: the key file if one is set; else the agent and `~/.ssh/id_*`; then the password.
@@ -284,6 +299,32 @@ pub(crate) mod tests {
         let canceled = std::iter::from_fn(|| slow.events.recv_blocking().ok()).any(|e| matches!(e, Event::Canceled | Event::Error { .. }));
         assert!(canceled);
         assert_eq!(one_value(&pg, "select 'still fine'").unwrap(), "still fine");
+
+        // The SSH session drops: here, a relay in front of the server hangs up.
+        let relay = RT.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let through = SshSettings { port: relay.local_addr().unwrap().port(), ..ssh.clone() };
+        let drop_session = Arc::new(tokio::sync::Notify::new());
+        let (hang_up, server) = (drop_session.clone(), ssh.port);
+        RT.spawn(async move {
+            while let Ok((mut from, _)) = relay.accept().await {
+                let mut to = tokio::net::TcpStream::connect(("127.0.0.1", server)).await.unwrap();
+                tokio::select! { _ = tokio::io::copy_bidirectional(&mut from, &mut to) => {}, _ = hang_up.notified() => {} }
+            }
+        });
+        let known = dir.join(format!("known_hosts.relay.{}", std::process::id()));
+        assert!(open(&through, None, known.clone()).is_err(), "unknown at first");
+        trust_host_in(&through.host, through.port, &known).unwrap();
+        let tunnel = open(&through, None, known.clone()).unwrap();
+        let pg = RT.block_on(Pg::connect_via(pg_config(), &Trust::System, None, tunnel)).unwrap();
+        drop_session.notify_one();
+        let ended = std::time::Instant::now();
+        while !pg.is_closed() && ended.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pg.is_closed());
+        let again = RT.block_on(pg.reconnect()).expect("over a new SSH session");
+        assert_eq!(one_value(&again, "select 'back'").unwrap(), "back");
+        let _ = std::fs::remove_file(&known);
 
         let by_password = SshSettings { key: String::new(), ..ssh.clone() };
         let tunnel = open(&by_password, Some("sshpass"), dir.join("known_hosts")).unwrap();

@@ -24,12 +24,13 @@ use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
-use crate::proposals::Dispatch;
+use crate::proposals::{Dispatch, Ended};
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
 mod browsing;
 mod checking;
+mod confirm;
 mod editing;
 mod execution;
 mod grid;
@@ -41,8 +42,11 @@ mod relations;
 mod render;
 mod review;
 mod structure;
+mod transaction;
 
 use browsing::Browsing;
+use confirm::{Act, Import, Pending};
+pub use confirm::Safety;
 use execution::{Failure, Execution, Step};
 use grid::Grid;
 use crate::vim::VimCursor;
@@ -55,8 +59,8 @@ const ROW_CAP: usize = 50_000;
 actions!(
     yadbc,
     [
-        CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
-        RunStatement, RunAll
+        StopFromGrid, CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
+        RunStatement, RunAll, BeginTransaction, CommitTransaction, RollbackTransaction
     ]
 );
 
@@ -71,6 +75,8 @@ pub enum TabEvent {
     Saved,
     /// Open this SQL in a new tab.
     OpenSql(String),
+    /// Close the tab, rolling back its transaction.
+    Abandon,
 }
 
 /// How long typing pauses before the statement under the cursor is checked.
@@ -126,17 +132,18 @@ pub struct QueryView {
     sql_start: usize,
     /// Run again once the paused query has stopped.
     run_after: Option<Run>,
-    /// Waiting for "Run anyway": the run, its SQL, and the starts of the
-    /// statements that would change every row of a table.
-    confirm: Option<(Run, String, Vec<String>)>,
-    /// The agent's proposal this tab is running, or asking about in `confirm`.
+    safety: Safety,
+    /// What waits for the user to confirm it.
+    confirm: Option<Pending>,
+    /// The agent's proposal this tab is running. One still being asked about is
+    /// in `confirm`, and goes away with it.
     approved: Option<crate::proposals::Approved>,
-    /// Checking `approved` once more, then sending it.
+    /// Checking an approval once more, then sending it.
     sending: Option<(Arc<Dispatch>, Task<()>)>,
-    /// SQL the user chose to run anyway; it runs without asking again.
-    confirmed: Option<String>,
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Load<yadbc_core::explain::Plan>,
+    /// Cancels the Explain that `plan` is loading.
+    explaining: Option<Arc<yadbc_core::Stopper>>,
     /// Checks statements as they're typed, on a connection of its own: a failed
     /// check would abort a transaction the user has open on theirs.
     checker: Option<Session>,
@@ -150,6 +157,7 @@ pub struct QueryView {
     notice: Option<Result<String, String>>,
     _edit: Option<Subscription>,
     _saving: Option<Task<()>>,
+    tx: transaction::Tracked,
     /// The running statement changes the schema, so reload the sidebar after it.
     changes_schema: bool,
     _reader: Option<Task<()>>,
@@ -165,11 +173,14 @@ enum Run {
     Editor { current: bool },
     /// The page `browse` describes.
     Browse,
+    /// Not a run of its own, but it too has to wait for a paused query to stop.
+    Transact(yadbc_core::TxCommand),
 }
 
 impl EventEmitter<TabEvent> for QueryView {}
 
 impl QueryView {
+    #[expect(clippy::too_many_arguments, reason = "each is something the workspace shares with its tabs")]
     /// `sidebar` is shared by the workspace's tabs: completions and primary keys come from it.
     pub fn new(
         session: Session,
@@ -177,9 +188,11 @@ impl QueryView {
         name: SharedString,
         recorder: Option<Recorder>,
         params: Entity<ParamStore>,
+        safety: Safety,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let session = session.with_timeout(safety.timeout);
         let dialect = session.dialect();
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
@@ -287,11 +300,12 @@ impl QueryView {
             error_at: None,
             sql_start: 0,
             run_after: None,
+            safety,
             confirm: None,
-            confirmed: None,
             approved: None,
             sending: None,
             plan: Load::Idle,
+            explaining: None,
             checker: None,
             _check: None,
             browsing: None,
@@ -300,6 +314,7 @@ impl QueryView {
             notice: None,
             _edit: None,
             _saving: None,
+            tx: Default::default(),
             changes_schema: false,
             _reader: None,
             vim,
@@ -368,20 +383,15 @@ impl QueryView {
             self.notice = Some(Err("Not run: the editor can't hold this SQL as it was shown.".into()));
             return;
         }
-        self.approved = Some(approved);
-        let unfiltered = self.unfiltered(&sql);
-        if unfiltered.is_empty() {
-            self.send_approved(window, cx);
-        } else {
-            self.confirm = Some((Run::Editor { current: false }, sql, unfiltered));
-            cx.notify();
+        match self.caution(&sql) {
+            Some(caution) => self.ask(Act::Approved(Box::new(approved)), sql, caution.unfiltered, window, cx),
+            None => self.send_approved(approved, window, cx),
         }
     }
 
     /// Runs the approved SQL, not the editor's, if it still may. The last step
     /// of an approval, whatever was asked before it.
-    fn send_approved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(approved) = self.approved.take() else { return };
+    fn send_approved(&mut self, approved: crate::proposals::Approved, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let dispatch = Arc::new(Dispatch::default());
         let ours = dispatch.clone();
@@ -412,12 +422,6 @@ impl QueryView {
         });
         self.sending = Some((ours, task));
         cx.notify();
-    }
-
-    /// The updates and deletes with no `where` in `sql`, to ask about first. A
-    /// read-only connection would refuse them anyway.
-    fn unfiltered(&self, sql: &str) -> Vec<String> {
-        if self.session.is_read_only() { vec![] } else { yadbc_sql::unfiltered_writes(sql, self.session.dialect()) }
     }
 
     /// Formats the selection, or all of the editor's SQL; Undo takes it back.
@@ -506,11 +510,20 @@ impl QueryView {
         }
     }
 
+    /// Notes how an approved run ended, if this was one. `timed_out`: that it
+    /// did, and what became of the transaction.
+    fn end_approved(&mut self, rows: Option<u64>, error: Option<&Failure>, timed_out: Option<&str>) {
+        let Some(approved) = self.approved.take() else { return };
+        approved.end(match (error, timed_out) {
+            (_, Some(message)) => Ended::TimedOut(message),
+            (Some(e), _) => Ended::failed(&e.message, e.code.as_deref(), self.session.is_closed()),
+            (None, _) if rows.is_none() => Ended::Canceled,
+            (None, _) => Ended::Done { open: self.session.transaction().is_open() },
+        });
+    }
+
     /// Writes the query that just ended to the history.
     fn record(&mut self, rows: Option<u64>, error: Option<&Failure>, cx: &mut Context<Self>) {
-        if let Some(approved) = self.approved.take() {
-            approved.end(rows, error.map(|e| (e.message.as_str(), e.code.as_deref())));
-        }
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
         let elapsed = self.exec.elapsed();
         let ran_at = history::now().saturating_sub(elapsed.as_secs());
@@ -551,8 +564,9 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 
+    /// A query or an Explain is under way: Cancel stops it, and nothing else starts.
     fn running(&self) -> bool {
-        self.exec.is_running() || self.sending.is_some()
+        self.exec.is_running() || self.sending.is_some() || matches!(self.plan, Load::Loading(_))
     }
 
     /// The SQL to run from the editor, trimmed, and where it starts: the selection,
@@ -575,6 +589,12 @@ impl QueryView {
 
     /// Shows how the database runs the selection or the statement under the cursor.
     fn explain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.explain_confirmed(None, window, cx);
+    }
+
+    /// Like [`Self::explain`]. `confirmed` is the statement the user agreed to.
+    fn explain_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.running() || self.exec.is_paused() || self.unsaved(cx) {
             return;
         }
@@ -585,9 +605,16 @@ impl QueryView {
             self.plan = Load::Ready(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
             return cx.notify();
         }
+        // What it's sent as: SQLite only plans the statement, the others run it.
+        let sent = format!("explain {} {sql}", if matches!(self.session, Session::Sqlite(_)) { "query plan" } else { "analyze" });
+        if self.asks_about_writes() && confirmed != Some(sql.as_str()) && self.caution(&sent).is_some() {
+            return self.ask(Act::Explain, sql, vec![], window, cx);
+        }
         let session = self.session.clone();
+        let stopper = Arc::new(session.stopper());
+        self.explaining = Some(stopper.clone());
         self.plan = Load::Loading(cx.spawn(async move |this, cx| {
-            let plan = yadbc_core::explain::explain(&session, &sql).await;
+            let plan = yadbc_core::explain::explain_with(&session, &sql, &stopper).await;
             let _ = this.update(cx, |this, cx| {
                 this.plan = Load::Ready(plan);
                 cx.notify();
@@ -597,12 +624,22 @@ impl QueryView {
     }
 
     fn run(&mut self, what: Run, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_confirmed(what, None, window, cx);
+    }
+
+    /// Like [`Self::run`]. `confirmed` is the SQL the user agreed to, as it's
+    /// sent; if what would run now is anything else, it asks again.
+    fn run_confirmed(&mut self, what: Run, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
         if self.exec.is_paused() {
             // Stop the paused query first: a connection runs one query at a time.
             self.run_after = Some(what);
-            self.exec.cancel();
+            self.stop_paused(what);
             self.read(None, window, cx);
             return;
+        }
+        if let Run::Transact(command) = what {
+            return self.transact(command, window, cx);
         }
         if self.running() || self.unsaved(cx) {
             return;
@@ -610,7 +647,7 @@ impl QueryView {
         self.notice = None;
         let browse = match what {
             Run::Browse => self.browsing.as_ref().map(|b| b.browse.clone()),
-            Run::Editor { .. } => None,
+            Run::Editor { .. } | Run::Transact(_) => None,
         };
         let sql = match (what, &browse) {
             (Run::Browse, Some(b)) => {
@@ -620,29 +657,25 @@ impl QueryView {
                 self.sql_start = 0;
                 sql
             }
-            (Run::Browse, None) => return,
+            (Run::Browse, None) | (Run::Transact(_), _) => return,
             (Run::Editor { current }, _) => {
                 let Some((sql, start)) = self.editor_sql(current, cx) else { return };
                 self.sql_start = start;
                 sql
             }
         };
-        // An update or delete with no `where` changes every row: ask first.
-        let unfiltered = if browse.is_some() { vec![] } else { self.unfiltered(&sql) };
-        // The person's own run: a proposal still being asked about won't run.
-        (self.confirm, self.approved) = (None, None);
-        if !unfiltered.is_empty() && self.confirmed.take().as_deref() != Some(sql.as_str()) {
-            self.confirm = Some((what, sql, unfiltered));
-            cx.notify();
-            return;
-        }
         self.last_run = what;
-        self.plan = Load::Idle;
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let sql = match self.bind_parameters(sql, browse.is_some(), window, cx) {
             Some(sql) => sql,
             None => return,
         };
+        // A browsed table's filter is typed by hand, so it's checked too.
+        if confirmed != Some(sql.as_str())
+            && let Some(caution) = self.caution(&sql)
+        {
+            return self.ask(Act::Run(what), sql, caution.unfiltered, window, cx);
+        }
         self.start(self.session.query(sql.clone()), sql, browse, window, cx);
     }
 
@@ -710,7 +743,8 @@ impl QueryView {
     /// Writes the rows in the grid to a CSV file the user picks.
     fn export_csv(&mut self, cx: &mut Context<Self>) {
         let rs = self.table.read(cx).delegate().rs.clone();
-        if rs.columns.is_empty() {
+        // An import under way is in the same place.
+        if rs.columns.is_empty() || self.must_wait(cx) {
             return;
         }
         let partial = self.exec.is_partial();
@@ -755,6 +789,9 @@ impl QueryView {
     /// Adds the rows of a CSV file the user picks to the browsed table, all or
     /// none, matching the header's names to its columns.
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.must_wait(cx) {
+            return;
+        }
         let Some(Browsing { browse, .. }) = &self.browsing else { return };
         let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -775,29 +812,69 @@ impl QueryView {
                 }
                 _ => return, // canceled
             };
+            // The session is the import's from here, so the transaction it joins
+            // can't end meanwhile.
+            let Ok(Some(within)) = this.update(cx, |this, cx| {
+                if this.engaged() || this.exec.is_paused() {
+                    this.notice = Some(Err("Nothing imported: wait for what's running, or cancel it, first.".into()));
+                    cx.notify();
+                    return None;
+                }
+                this.tx.work = Some("import");
+                this.notice = Some(Ok("Importing…".into()));
+                cx.notify();
+                Some(this.session.transaction())
+            }) else {
+                return;
+            };
             // Reading and building the inserts can take a while for a big file.
-            let result = cx
+            let import = cx
                 .background_executor()
-                .spawn({
-                    let (path, table) = (path.clone(), table.clone());
-                    async move {
-                        let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-                        session.import(&schema, &table, &yadbc_core::csv::read(&text)?).await
-                    }
+                .spawn(async move {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
+                    let rows = yadbc_core::csv::read(&text)?;
+                    let statements = session.import_statements(&schema, &table, &rows)?;
+                    Ok::<_, String>(Import { table, path, rows: rows.len() - 1, statements, within })
                 })
                 .await;
+            let _ = this.update_in(cx, |this, window, cx| match import {
+                Ok(import) if this.asks_about_writes() => {
+                    (this.tx.work, this.notice) = (None, None);
+                    let sql = import.preview();
+                    this.ask(Act::Import(import), sql, vec![], window, cx);
+                }
+                Ok(import) => this.import(import, window, cx),
+                Err(e) => {
+                    this.tx.work = None;
+                    this.notice = Some(Err(format!("Nothing imported: {e}")));
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn import(&mut self, import: Import, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        self.tx.work = Some("import");
+        self.notice = Some(Ok("Importing…".into()));
+        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+            let Import { table, path, rows, statements, within } = import;
+            let result = session.apply_within(statements, within).await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.tx.work = None;
+                this.follow_transaction(false, cx);
                 // Reload first: running clears the notice.
                 if result.is_ok() {
                     this.run(Run::Browse, window, cx);
                 }
                 this.notice = Some(match result {
-                    Ok(rows) => Ok(format!("Imported {} rows into {table} from {}.", fmt_count(rows), path.display())),
-                    Err(e) => Err(format!("Nothing imported: {e}")),
+                    Ok(()) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
+                    Err(e) => Err(transaction::work_failed("import", &e, &this.session.transaction(), this.session.is_closed())),
                 });
                 cx.notify();
             });
         }));
+        cx.notify();
     }
 
     /// Where a browsed table's layout is kept, and its key there; none for
@@ -904,6 +981,10 @@ impl QueryView {
             };
             let Err(error) = yadbc_core::check::check(&checker, &sql).await else { return };
             let _ = this.update(cx, |this, cx| {
+                // Maybe made in the open transaction, which the checker can't see.
+                if error.missing && this.has_transaction() {
+                    return;
+                }
                 let at = checking::underline_at(&this.editor.read(cx).value(), start, &sql, &error);
                 if let Some(at) = at.filter(|_| !this.running()) {
                     this.mark_error(at, error.message, cx);
@@ -945,26 +1026,39 @@ impl QueryView {
         });
     }
 
-    /// "Run anyway" on the warning about a statement with no `where`.
-    fn run_anyway(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((what, sql, _)) = self.confirm.take() else { return };
-        if self.approved.is_some() {
-            return self.send_approved(window, cx);
+    /// Ends the innermost thing going on; false if there's none.
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.table.read(cx).delegate().editing.is_some() {
+            self.finish_edit(false, window, cx);
+        } else if self.running() {
+            self.cancel();
+        } else if self.confirm.is_some() && !self.editor.read(cx).completion_menu_state().open {
+            self.dismiss_confirm(window, cx);
+        } else {
+            return false;
         }
-        self.confirmed = Some(sql);
-        self.run(what, window, cx);
+        true
     }
 
     fn cancel(&mut self) {
+        // What waited for a paused query to stop goes with it.
+        self.run_after = None;
         match &self.sending {
             // Its task says how that went: the SQL may be on its way already.
             Some((dispatch, _)) => dispatch.cancel(),
             None => self.exec.cancel(),
         }
+        if let Load::Loading(_) = self.plan
+            && let Some(stopper) = &self.explaining
+        {
+            stopper.cancel();
+        }
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
+        let mut stopped = false;
         for ev in batch {
+            let timed_out = matches!(ev, Event::TimedOut { .. });
             match self.exec.apply(ev) {
                 Step::Nothing => {}
                 Step::Follow(i) => self.show_result(i, cx),
@@ -982,19 +1076,28 @@ impl QueryView {
                     })
                 }
                 Step::Ended { rows, error: None } => {
+                    stopped = rows.is_none();
                     self.restore_place(cx);
+                    self.end_approved(rows, None, None);
                     self.record(rows, None, cx);
                     if rows.is_some() && self.changes_schema {
                         self.sidebar.update(cx, |s, cx| s.reload(cx));
                     }
                 }
                 Step::Ended { error: Some(failure), .. } => {
+                    stopped = true;
                     // An approved run's SQL isn't in the editor if that was edited since.
                     let edited = self.approved.as_ref().is_some_and(|a| a.sql() != self.sql(cx));
                     if let Some(b) = &mut self.browsing {
                         b.restore = None;
                     }
+                    let ran = self.ran.as_ref().map_or(transaction::Ran::One, |sql| transaction::Ran::of(sql, self.session.dialect()));
+                    let explained = timed_out.then(|| format!("{} {}", failure.message, self.after_timeout(ran)));
+                    self.end_approved(None, Some(&failure), explained.as_deref());
                     self.record(None, Some(&failure), cx);
+                    if let Some(explained) = explained {
+                        self.exec.explain_timeout(explained);
+                    }
                     let Failure { message, at, .. } = failure;
                     let at = at.filter(|_| !edited);
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
@@ -1005,6 +1108,7 @@ impl QueryView {
                 }
             }
         }
+        self.follow_transaction(stopped, cx);
         cx.notify();
     }
 

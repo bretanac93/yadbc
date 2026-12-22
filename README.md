@@ -10,7 +10,7 @@ into the grid as the server sends them.
 - **An editor that knows your database.** Autocomplete from the live schema, errors underlined as you type (checked by the database itself), formatting, `:name` parameters, vim keys.
 - **Explain, visualised.** The plan as a tree with each step's time and its rows against the estimate, measured and rolled back.
 - **Browse and edit tables.** Server-side filter, sort and paging; follow foreign keys both ways, with Back and Forward; edits staged and saved in one transaction; CSV import and export.
-- **Safe with production.** Read-only connections, a colour strip per connection, and a confirmation before an `update` or `delete` without `where`.
+- **Safe with production.** Read-only connections, a colour strip per connection, a confirmation before an `update` or `delete` without `where` or before every write, and query timeouts.
 - **Every way in.** SSH tunnels, TLS with custom CAs and client certificates, passwords in the OS keyring, or a command for cloud IAM tokens.
 - **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything waits for you to approve, edit or decline.
 
@@ -116,6 +116,8 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 **Parameters.** Write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already quoted, or an expression in parentheses (`(now() - interval '1 day')`). `::casts`, strings and comments are left alone. History records the SQL with the values filled in.
 
+**Transactions.** Each tab has its own. It starts in auto-commit; Begin, beside the editor's buttons and in the command palette, keeps changes uncommitted until Commit or Roll back, and so does `begin` typed by hand. The tab shows the database's own state (open, failed or lost) and the time since it began. Closing the tab, disconnecting, switching database or closing the window asks first while one is open. If the connection drops, the tab says what became of the transaction and offers Reconnect.
+
 **Vim keys.** The Vim button above the editor turns them on (and is remembered). Normal, insert, visual and visual line modes; counts; `h j k l w b e 0 ^ $ gg G f t`; `d c y` with motions and the `iw aw i" i' i(` text objects; `dd cc yy x D C s S p P J r o O u Ctrl+R`; `.` to repeat; `/ ? n N` search (case-insensitive unless the pattern has a capital). Ctrl shortcuts work in every mode, and Ctrl+Enter in visual mode runs the selection. Not there: named registers, marks, macros, `:` commands.
 
 ## Browsing and editing tables
@@ -126,7 +128,7 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 **Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
 
-**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction, or Discard; closing the tab or leaving the connection waits until then.
+**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
@@ -194,6 +196,9 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 - **Color**: draws a strip across the top of the connection's tabs (and a dot in the list), so production stands out.
 - **Read-only**: the database itself refuses writes. Postgres starts every transaction read-only (`default_transaction_read_only`), MySQL sessions are set `transaction read only`, SQLite files open read-only, and tables can't be edited. New tabs inherit it.
 - On every connection, an `update` or `delete` without `where` waits for "Run anyway".
+- **Ask before running: all writes and schema changes** shows the connection, the database and the exact SQL before a run, a grid save or an Explain that writes, and waits for you to confirm it. A CSV import shows the file, how many rows and statements it has, and where its SQL starts. Anything that isn't certain to only read counts as a write, such as calling a function that isn't the database's own. The SQL can't show everything: a view, an operator or your own overload of a built-in function may still write. Read-only connections don't ask.
+- **Timeout in seconds** stops a run, save, import or Explain that has waited that long for the database; there's no limit by default. Reading a paused result doesn't count, and commits are never stopped. yadbc then says what became of the transaction and how to go on. If the database doesn't stop within 30 more seconds, also after you cancel a run on such a connection, its connection is closed and the tab offers to reconnect. Postgres may keep a statement's locks until that statement ends, because it doesn't notice the closed connection sooner. On a very slow network, a cancel that arrives more than 5 seconds late can stop the next query on that connection instead.
+- The last two are for what runs in the app, including the agent SQL you approve there. AI agents with **Read and write** access aren't asked and have no timeout: give them less under **AI agents**, next to those settings.
 
 ## Themes
 
@@ -223,11 +228,11 @@ A connection can have its own access, under **Safety** in its settings: one of t
 
 SQL an agent proposes waits under **Review proposals**, at the top right, or **Review agent proposals** in the commands (Ctrl+Shift+P). Each shows who sent it, the connection and database it's for, and the exact SQL.
 
-- **Approve and run** runs that SQL, as shown, in a new tab of its connection, once. A second approval does nothing, in another window or after a restart too. An `update` or `delete` with no `where` still asks first, and **Run anyway** runs the SQL you approved, even if you edited the tab meanwhile.
+- **Approve and run** runs that SQL, as shown, in a new tab of its connection, once. A second approval does nothing, in another window or after a restart too. It asks first whenever your own SQL would: before an `update` or `delete` with no `where`, or before every write if the connection is set to. Confirming runs the SQL you approved, even if you edited the tab meanwhile; canceling, or running something else there, uses the approval up without running it. The connection's timeout applies too.
 - **Open in editor** puts it in a new tab without running it, or in the connection's latest script when it isn't open. From then on it's your own SQL, so it can't be approved any more.
 - **Decline** keeps it in the list, marked declined.
 
-An approval is you running the SQL, so it works at any access except **Disabled**. Right before sending the SQL, also after **Run anyway**, yadbc reads the connection and its access again. It refuses if agents were disabled there, or if the connection was deleted, edited to point elsewhere, isn't open, or is on another database. If the tab can't connect, nothing is used up: approve it again. If yadbc closes before the result comes, the proposal says its result is unknown and can't run again. If you cancel once it's running, some of it may have taken effect, and the proposal says so. SQL with `:name` parameters or invisible characters can't be approved, only opened in the editor. If a proposal's SQL changes while you look at it, it's shown again and an approval of the old text runs nothing.
+An approval is you running the SQL, so it works at any access except **Disabled**. Right before sending the SQL, also after such a question, yadbc reads the connection and its access again. It refuses if agents were disabled there, or if the connection was deleted, edited since (apart from its name, color, group and agent access), isn't open, or is on another database. If the tab can't connect, nothing is used up: approve it again. If yadbc closes or the connection drops before the result comes, the proposal says its result is unknown and can't run again. If the SQL leaves its transaction open, the proposal says it only counts once you commit it. If you cancel once it's running, some of it may have taken effect, and the proposal says so. SQL with `:name` parameters or invisible characters can't be approved, only opened in the editor. If a proposal's SQL changes while you look at it, it's shown again and an approval of the old text runs nothing.
 
 A proposal can hold up to 100,000 bytes of SQL, and 50 can wait at once. Past that, the agent is told to split the SQL or to ask you to review the ones waiting.
 

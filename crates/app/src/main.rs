@@ -157,6 +157,8 @@ struct Shell {
     review: Option<(Entity<ProposalsView>, Subscription)>,
     /// What became of SQL an agent sent, or why a connection wasn't replaced.
     notice: Option<SharedString>,
+    /// Quitting stopped for an open transaction.
+    quit_held: bool,
     /// A newer release, from the check update_bar runs.
     update: Option<update_bar::Update>,
     /// The version Later dismissed, not offered again until the app restarts.
@@ -466,7 +468,7 @@ impl Shell {
             Destination::Activate(i) => return self.activate(i, window, cx),
             Destination::Replace(i) => {
                 if !self.open[i].workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
-                    self.notice = Some("Still using the previous connection. Save or discard edits, then reconnect.".into());
+                    self.notice = Some("Still using the previous connection. Finish the edits or transaction in this tab, then reconnect.".into());
                     return self.activate(i, window, cx);
                 }
                 self.open[i] = self.new_open(session, name, sql, saved, window, cx);
@@ -515,6 +517,17 @@ impl Shell {
             this.activate(ix, window, cx);
         });
         Open { workspace, name, color, engine, initial_database, database: None, saved, _subscriptions: [close, reopen] }
+    }
+
+    /// Whether quitting loses no transaction or save; else shows the first tab with one.
+    fn can_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let held = self.open.iter().position(|o| o.workspace.update(cx, |w, cx| w.show_unfinished(window, cx)));
+        self.quit_held = held.is_some();
+        if let Some(ix) = held {
+            self.settings = None;
+            self.activate(ix, window, cx);
+        }
+        held.is_none()
     }
 
     fn index_of(&self, workspace: &Entity<Workspace>) -> Option<usize> {
@@ -606,6 +619,7 @@ impl Render for Shell {
             .child(self.render_top(window, cx))
             .children(self.update.as_ref().map(|u| update_bar::render(u, cx)))
             .children(notice)
+            .children(self.render_quit_held(cx))
             .child(div().flex_1().min_h_0().child(body))
             .map(|el| on_connection_keys(el, cx))
     }
@@ -629,6 +643,31 @@ fn on_connection_keys(el: Div, cx: &mut Context<Shell>) -> Div {
 }
 
 impl Shell {
+    fn render_quit_held(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        use gpui_kit::component::button::{Button, ButtonVariants as _};
+        use gpui_kit::component::{Sizable as _, h_flex};
+        if !self.quit_held || !self.open.iter().any(|o| o.workspace.read(cx).has_transaction(cx)) {
+            return None;
+        }
+        Some(
+            h_flex()
+                .flex_shrink_0()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .bg(cx.theme().warning.opacity(0.15))
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(div().flex_1().child("yadbc is still open because a transaction is, or may be. Quitting rolls back every open transaction."))
+                .child(Button::new("stay").ghost().small().label("Stay").on_click(cx.listener(|this, _, _, cx| {
+                    this.quit_held = false;
+                    cx.notify();
+                })))
+                .child(Button::new("quit-anyway").danger().small().label("Roll back and quit").on_click(|_, _, cx| cx.quit())),
+        )
+    }
+
     /// One chip per open connection, then + to open another. Chips that don't
     /// fit shrink to initials, then go to a "more" menu (see `open_connections::fit`).
     /// The bar across the top: the connection strip, except while Settings
@@ -917,6 +956,7 @@ fn main() {
             Some("DataTable"),
         )]);
         cx.bind_keys([
+            KeyBinding::new("escape", query_view::StopFromGrid, Some("DataTable")),
             KeyBinding::new("shift-up", query_view::ExtendUp, Some("DataTable")),
             KeyBinding::new("shift-down", query_view::ExtendDown, Some("DataTable")),
             KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
@@ -974,6 +1014,7 @@ fn main() {
                     seen: None,
                     review: None,
                     notice: None,
+                    quit_held: false,
                     update: None,
                     dismissed_update: None,
                 };
@@ -981,6 +1022,8 @@ fn main() {
                 // What had focus left the screen, as a button does when Settings
                 // covers it: without this, no shortcut would arrive any more.
                 cx.on_focus_lost(window, |this: &mut Shell, window, cx| this.focus.focus(window, cx)).detach();
+                let weak = cx.entity().downgrade();
+                window.on_window_should_close(cx, move |window, cx| weak.update(cx, |this, cx| this.can_quit(window, cx)).unwrap_or(true));
                 Shell::watch_inbox(window, cx);
                 update_bar::watch(window, cx);
                 match start {

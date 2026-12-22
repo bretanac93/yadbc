@@ -1,9 +1,12 @@
 //! An open connection: connecting from saved settings, running queries, and
 //! everything that differs between the drivers.
 
+use std::time::Duration;
+
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
 use crate::drivers::sqlite::Sqlite;
+use crate::transaction::{self, Transaction, TxCommand, TxState};
 use crate::{Pg, Query};
 
 /// An open connection that queries can run on.
@@ -23,8 +26,22 @@ impl Session {
         Ok(match self {
             Session::Pg(pg) => Session::Pg(pg.reconnect().await?),
             Session::Mysql(my) => Session::Mysql(my.reconnect().await?),
-            other => other.clone(),
+            Session::Sqlite(lite) => Session::Sqlite(lite.reconnect()),
+            Session::Synthetic { .. } => self.clone(),
         })
+    }
+
+    /// Runs, saves, imports and plans on this session, and on ones forked from
+    /// it, are stopped once they have waited this long for the database. Clones
+    /// made before keep their own limit.
+    pub fn with_timeout(mut self, limit: Option<Duration>) -> Session {
+        match &mut self {
+            Session::Pg(pg) => pg.limit = limit,
+            Session::Mysql(my) => my.limit = limit,
+            Session::Sqlite(lite) => lite.limit = limit,
+            Session::Synthetic { .. } => {}
+        }
+        self
     }
 
     /// For Postgres: the database connected to, and the others on the server
@@ -41,6 +58,20 @@ impl Session {
             Session::Pg(pg) => Some(pg.database()),
             _ => None,
         }
+    }
+
+    /// The database a statement without a schema reaches now, to show before
+    /// running one: SQLite's file name, and for MySQL the last `use`, if any.
+    ///
+    /// # Errors
+    /// When MySQL doesn't answer.
+    pub async fn current_database(&self) -> Result<Option<String>, String> {
+        Ok(match self {
+            Session::Pg(pg) => Some(pg.database()),
+            Session::Mysql(my) => crate::schema::collect(my.query("select database()".into())).await?.get(0, 0).map(String::from),
+            Session::Sqlite(lite) => std::path::Path::new(&lite.path).file_name().map(|n| n.to_string_lossy().into_owned()),
+            Session::Synthetic { .. } => None,
+        })
     }
 
     /// The same connection to another database on the server.
@@ -82,6 +113,17 @@ impl Session {
         }
     }
 
+    /// Something to cancel one operation with, such as
+    /// [`explain_with`](crate::explain::explain_with).
+    pub fn stopper(&self) -> crate::Stopper {
+        crate::Stopper::new(match self {
+            Session::Pg(pg) => pg.interrupt(),
+            Session::Mysql(my) => my.interrupt(),
+            // Its plans don't run anything.
+            Session::Sqlite(_) | Session::Synthetic { .. } => std::sync::Arc::new(crate::query::Interrupt::None),
+        })
+    }
+
     /// How this database spells the SQL yadbc writes.
     pub fn dialect(&self) -> crate::Dialect {
         match self {
@@ -110,20 +152,75 @@ impl Session {
         }
     }
 
-    /// Runs `statements` in one transaction: all of them, or none if one fails.
+    /// Where this session's transaction stands. It's current once a query has
+    /// ended, whether it finished, failed or was canceled; while one runs, it
+    /// may lag behind the statements already done, see [`Transaction::unsettled`].
+    pub fn transaction(&self) -> Transaction {
+        let tx = match self {
+            Session::Pg(pg) => pg.tx.get(),
+            Session::Mysql(my) => my.tx.get(),
+            Session::Sqlite(lite) => lite.tx.get(),
+            Session::Synthetic { .. } => Transaction::default(),
+        };
+        if tx.is_open() && self.is_closed() { Transaction { state: TxState::Lost, ..Default::default() } } else { tx }
+    }
+
+    /// Whether it can hold a transaction open.
+    pub fn has_transactions(&self) -> bool {
+        !matches!(self, Session::Synthetic { .. })
+    }
+
+    /// Begins, commits or rolls back this session's transaction.
+    ///
+    /// # Errors
+    /// When the database refuses, or there's nothing it could apply to: beginning
+    /// one in MySQL would commit the one already open, and Postgres answers a
+    /// commit of a failed one by rolling back, as if it had worked.
+    pub async fn transact(&self, command: TxCommand) -> Result<(), String> {
+        let sql = match (command, self.transaction().state) {
+            (_, TxState::Lost) => return Err("The connection was lost, and the transaction with it.".into()),
+            (TxCommand::Begin, TxState::Open | TxState::Failed) => return Err("A transaction is already open.".into()),
+            (TxCommand::Commit, TxState::Failed) => return Err(FAILED.into()),
+            (TxCommand::Begin, _) if matches!(self, Session::Mysql(_)) => "start transaction",
+            (TxCommand::Begin, _) => "begin",
+            (TxCommand::Commit, _) => "commit",
+            (TxCommand::Rollback, _) => "rollback",
+        };
+        // Without a limit: a commit that's stopped may or may not have happened.
+        crate::schema::collect(self.clone().with_timeout(None).query(sql.into())).await.map(|_| ())
+    }
+
+    /// Runs `statements`, all of them, or none if one fails. With a transaction
+    /// open they become part of it, neither committed nor able to undo the rest
+    /// of it; otherwise they commit.
     pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
+        self.apply_within(statements, self.transaction()).await
+    }
+
+    /// Like [`Session::apply`], for work prepared since `before` was looked up:
+    /// if a transaction was open then, fails unless it still is.
+    pub async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
         if self.is_read_only() {
             return Err("This connection is read-only.".into());
         }
-        let sql = statements.join(";\n");
-        match self {
-            Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Mysql(my) => my.execute_atomically(sql).await,
-            Session::Sqlite(lite) => lite.execute_atomically(sql).await,
-            Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
+        if before.state == TxState::Failed {
+            return Err(FAILED.into());
         }
+        let sql = statements.join(";\n");
+        let result = match self {
+            Session::Pg(pg) => pg.execute_atomically(sql, before).await,
+            Session::Mysql(my) => my.execute_atomically(sql, before).await,
+            Session::Sqlite(lite) => lite.execute_atomically(sql, before).await,
+            Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
+        };
+        // A deadlock, for one, undoes more than the statement that met it.
+        result.map_err(|e| if e != transaction::GONE && self.transaction().ended_since(&before) { format!("{e}\n{ENDED}") } else { e })
     }
 }
+
+const FAILED: &str = "The transaction failed: roll it back first.";
+/// Added to an error that took the open transaction with it.
+pub const ENDED: &str = "The database rolled back the open transaction too.";
 
 #[cfg(test)]
 mod tests {
@@ -205,6 +302,23 @@ mod tests {
         let session = RT.block_on(Session::open(&conn, password, None)).unwrap();
         check(&session);
         check(&RT.block_on(session.fork()).unwrap());
+    }
+
+    /// What a confirmation names: Postgres's own database, SQLite's file, and in
+    /// MySQL wherever the last `use` went.
+    #[test]
+    fn names_the_database_statements_reach() {
+        let current = |s: &Session| RT.block_on(s.current_database()).unwrap();
+        assert_eq!(current(&Session::Sqlite(crate::Sqlite::new("/data/shop.db"))).as_deref(), Some("shop.db"));
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            assert_eq!(current(&Session::Pg(RT.block_on(Pg::connect_url(&url)).unwrap())).as_deref(), Some("postgres"));
+        }
+        if let Ok(url) = std::env::var("YADBC_TEST_MYSQL") {
+            let session = Session::Mysql(RT.block_on(Mysql::connect_url(&url)).unwrap());
+            assert_eq!(current(&session), None, "none chosen yet");
+            RT.block_on(crate::schema::collect(session.query("use information_schema".into()))).unwrap();
+            assert_eq!(current(&session).as_deref(), Some("information_schema"));
+        }
     }
 
     /// YADBC_TEST_MYSQL: a read-only MySQL connection, and a forked one, refuse writes.
@@ -295,6 +409,15 @@ mod tests {
         assert!(connect(Trust::System).is_err());
         connect(Trust::CaFile(ca)).expect("pinned self-signed cert");
         connect(Trust::Insecure).expect("insecure accepts anything");
+        // The transaction's state and cancel work through TLS too.
+        let session = Session::Pg(RT.block_on(Pg::connect(config.clone(), &Trust::Insecure)).unwrap());
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        assert_eq!(session.transaction().state, TxState::Open);
+        let slow = session.query("select pg_sleep(30)".into());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        slow.cancel();
+        assert_eq!(RT.block_on(crate::schema::collect(slow)).err().as_deref(), Some("canceled"));
+        assert_eq!(session.transaction().state, TxState::Failed);
         assert!(connect(Trust::CaFile("/nonexistent.pem".into())).unwrap_err().contains("CA file"));
     }
 }

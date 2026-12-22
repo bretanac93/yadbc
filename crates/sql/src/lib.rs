@@ -1,6 +1,7 @@
 //! SQL text understanding: statements, `:name` parameters, and (in `complete`)
 //! what fits at the cursor. No UI types, so the MCP server can use it too.
 
+pub mod caution;
 pub mod complete;
 pub mod redact;
 
@@ -91,9 +92,23 @@ fn words(sql: &str, dialect: Dialect) -> Vec<String> {
 /// Calls `code` with the index of each byte outside quotes, comments and dollar
 /// quotes; it returns where to continue.
 fn scan(sql: &str, dialect: Dialect, mut code: impl FnMut(usize) -> usize) {
+    scan_all(sql, dialect, |part| match part {
+        Part::Code(i) => code(i),
+        Part::Skipped(r) => r.end,
+    });
+}
+
+/// What [`scan_all`] finds: a byte of code, or a whole quoted text or comment.
+enum Part {
+    Code(usize),
+    Skipped(Range<usize>),
+}
+
+/// Calls `part` with each part of `sql` in order; it returns where to continue.
+fn scan_all(sql: &str, dialect: Dialect, mut part: impl FnMut(Part) -> usize) {
     let mut i = 0;
     while i < sql.len() {
-        i = skip(sql, dialect, i).unwrap_or_else(|| code(i));
+        i = part(skip(sql, dialect, i).map_or(Part::Code(i), |end| Part::Skipped(i..end)));
     }
 }
 
@@ -108,7 +123,8 @@ fn skip(sql: &str, dialect: Dialect, i: usize) -> Option<usize> {
         b'-' if b.get(i + 1) == Some(&b'-') => line_end(),
         b'#' if dialect.hash_comments => line_end(),
         b'/' if b.get(i + 1) == Some(&b'*') => skip_comment(b, i + 2, dialect.nested_comments),
-        b'$' if dialect.dollar_quotes => skip_dollar_quote(sql, i),
+        // Alone, as in `$1`, it's code.
+        b'$' if dialect.dollar_quotes => Some(skip_dollar_quote(sql, i)).filter(|end| *end > i + 1)?,
         _ => return None,
     })
 }

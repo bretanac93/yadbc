@@ -2,13 +2,14 @@
 //! read from its tree of `-> step  (cost=… rows=…) (actual time=a..b rows=… loops=…)`.
 
 use super::Mysql;
+use crate::Stopper;
 use crate::explain::{Node, Plan};
 
-pub(crate) async fn explain(mysql: &Mysql, sql: &str) -> Result<Plan, String> {
-    let mut tree = mysql.rolled_back(format!("explain analyze {sql}")).await?.concat();
+pub(crate) async fn explain(mysql: &Mysql, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
+    let mut tree = mysql.rolled_back(format!("explain analyze {sql}"), stopper).await?.concat();
     // Single-table updates and deletes can't be measured: plan them only.
     if tree.contains("not executable by iterator executor") {
-        tree = mysql.rolled_back(format!("explain format=tree {sql}")).await?.concat();
+        tree = mysql.rolled_back(format!("explain format=tree {sql}"), stopper).await?.concat();
     }
     let mut plan = read(&tree);
     if plan.roots.iter().all(|n| n.total_ms.is_some()) {

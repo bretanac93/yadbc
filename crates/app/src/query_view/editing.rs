@@ -24,8 +24,12 @@ impl QueryView {
         !self.table.read(cx).delegate().changes.is_empty()
     }
 
-    /// True, with a note in the status bar, when staged edits would be lost.
+    /// True, with a note in the status bar, when staged edits would be lost, or
+    /// a save or an import is still under way.
     pub fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.must_wait(cx) {
+            return true;
+        }
         let unsaved = self.has_changes(cx);
         if unsaved {
             self.notice = Some(Err("Save or discard your changes first.".into()));
@@ -134,16 +138,42 @@ impl QueryView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_confirmed(None, window, cx);
+    }
+
+    /// Like [`Self::save`]. `confirmed` is the SQL the user agreed to; if the
+    /// edits make any other now, it asks again.
+    pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm = None;
+        if self.must_wait(cx) {
+            return;
+        }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
+        if self.table.read(cx).delegate().changes.is_saving() {
+            return;
+        }
+        if self.asks_about_writes() {
+            let sql = match self.session.statements(&schema, &table, &changes) {
+                Ok(statements) => statements.join(";\n"),
+                Err(e) => {
+                    self.notice = Some(Err(format!("Nothing saved: {e}")));
+                    return cx.notify();
+                }
+            };
+            if confirmed != Some(sql.as_str()) {
+                return self.ask(Act::Save { table, rows: changes.len() }, sql, vec![], window, cx);
+            }
+        }
         if !self.table.update(cx, |t, _| t.delegate_mut().changes.begin_save()) {
             return;
         }
         let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
+        self.tx.work = Some("save");
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.save(&schema, &table, &changes).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| match (this.tx.work.take(), result).1 {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
                     // The user may have gone on to the SQL editor meanwhile.
@@ -151,12 +181,13 @@ impl QueryView {
                         this.close_review(window, cx);
                     }
                     this.run(Run::Browse, window, cx);
-                    this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
+                    this.notice = Some(Ok(format!("Saved {} {}{}", count, if count == 1 { "row" } else { "rows" }, this.saved_where())));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
-                    this.notice = Some(Err(format!("Nothing saved: {e}")));
+                    this.follow_transaction(false, cx);
+                    this.notice = Some(Err(transaction::work_failed("save", &e, &this.session.transaction(), this.session.is_closed())));
                     cx.notify();
                 }
             });
@@ -181,7 +212,7 @@ impl QueryView {
         if self.reviewing().is_some() {
             self.close_review(window, cx);
         }
-        self.notice = None;
+        (self.notice, self.confirm) = (None, None);
         cx.notify();
     }
 }

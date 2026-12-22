@@ -334,6 +334,26 @@ impl Dispatch {
     }
 }
 
+/// How the run of an approval ended. The texts are for the person.
+pub enum Ended<'a> {
+    /// `open`: its transaction still is.
+    Done { open: bool },
+    Canceled,
+    /// With the database's code for it.
+    Failed(&'a str, Option<&'a str>),
+    TimedOut(&'a str),
+    /// The connection was, before an answer: it may have run.
+    Lost(&'a str),
+}
+
+impl<'a> Ended<'a> {
+    /// An error, and whether the connection is `closed` since. One with a code
+    /// is the database's answer, so it's known what happened.
+    pub fn failed(message: &'a str, code: Option<&'a str>, closed: bool) -> Self {
+        if closed && code.is_none() { Ended::Lost(message) } else { Ended::Failed(message, code) }
+    }
+}
+
 /// The right to run a proposal, once. Dropping it notes that it never ran, or
 /// that its result is unknown.
 pub struct Approved {
@@ -380,15 +400,17 @@ impl Approved {
         Ok((self, query))
     }
 
-    /// The run ended: with an error and the database's code for it, canceled
-    /// (no rows), or done.
-    pub fn end(mut self, rows: Option<u64>, error: Option<(&str, Option<&str>)>) {
+    /// The run ended.
+    pub fn end(mut self, ended: Ended) {
         self.ending = Ending::Over;
-        let (state, detail, logged) = match (error, rows) {
-            (Some((message, code)), _) => (State::Failed, Some(message.into()), Some(activity::database_error(code))),
+        let (state, detail, logged) = match ended {
+            Ended::Done { open: false } => (State::Succeeded, None, None),
+            Ended::Done { open: true } => (State::Succeeded, Some(UNCOMMITTED.into()), Some(UNCOMMITTED.into())),
             // A cancel can come too late for the server, or after some of the statements.
-            (None, None) => (State::Canceled, Some(STOPPED.into()), Some(STOPPED.into())),
-            (None, Some(_)) => (State::Succeeded, None, None),
+            Ended::Canceled => (State::Canceled, Some(STOPPED.into()), Some(STOPPED.into())),
+            Ended::Failed(message, code) => (State::Failed, Some(message.into()), Some(activity::database_error(code))),
+            Ended::TimedOut(message) => (State::Failed, Some(message.into()), Some("Timed out.".into())),
+            Ended::Lost(message) => (State::Interrupted, Some(message.into()), Some("The connection was lost. It may have run.".into())),
         };
         self.settle(state, detail, logged, true);
     }
@@ -412,6 +434,7 @@ impl Drop for Approved {
 }
 
 const UNSENT: &str = "It didn't run.";
+const UNCOMMITTED: &str = "Its transaction was still open then: it only counts if you commit it in its tab.";
 const STOPPED: &str = "It was already running, so some of it may have taken effect.";
 const LOST: &str = "Its tab closed before the result came. It may have run.";
 
@@ -597,9 +620,9 @@ mod tests {
     fn finish((approved, query): (Approved, Query)) {
         loop {
             match query.events.recv_blocking().expect("an end") {
-                Event::Done { rows, .. } => return approved.end(Some(rows), None),
-                Event::Error { message, code, .. } => return approved.end(None, Some((&message, code.as_deref()))),
-                Event::Canceled => return approved.end(None, None),
+                Event::Done { .. } => return approved.end(Ended::Done { open: false }),
+                Event::Error { message, code, .. } => return approved.end(Ended::failed(&message, code.as_deref(), false)),
+                Event::Canceled => return approved.end(Ended::Canceled),
                 _ => {}
             }
         }
@@ -668,7 +691,7 @@ mod tests {
         assert_eq!(files.state(&p).0, State::Pending);
         // During the run. The person sees what the database said; the log doesn't.
         let (approved, _query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
-        approved.end(None, Some(("token=hunter2", Some("P0001"))));
+        approved.end(Ended::failed("token=hunter2", Some("P0001"), false));
         assert_eq!(files.state(&p), (State::Failed, Some("token=hunter2".into())));
         assert!(files.approve(&p, Ok(files.session())).is_err());
         assert_eq!(files.outcomes(3), [Outcome::Refused, Outcome::Approved, Outcome::Failed]);
@@ -765,6 +788,43 @@ mod tests {
         assert_eq!((files.state(&p), files.rows()), ((State::Canceled, Some(STOPPED.into())), 2));
         assert_eq!(files.outcomes(2), [Outcome::Approved, Outcome::Canceled]);
         assert!(files.log().contains(STOPPED));
+    }
+
+    #[test]
+    fn a_question_or_timeout_added_since_refuses_the_open_tab() {
+        use std::num::NonZeroU32;
+        use yadbc_core::connections::Confirm;
+        let p = proposal("select 1");
+        for stricter in [Connection { confirm: Confirm::Writes, ..shop() }, Connection { timeout: NonZeroU32::new(5), ..shop() }] {
+            let saved = Ok(Some((stricter.clone(), Access::Scratchpad)));
+            assert!(refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("earlier settings"));
+            assert!(refusal(&p, &saved, Some(&place(stricter.clone(), None))).unwrap().contains("has changed"));
+            let again = Proposal { target: Some(stricter.clone()), ..p.clone() };
+            assert_eq!(refusal(&again, &saved, Some(&place(stricter, None))), None);
+        }
+    }
+
+    #[test]
+    fn an_end_says_whether_it_may_count() {
+        let files = Files::new("ends");
+        let ends = [
+            (Ended::Done { open: true }, State::Succeeded, "only counts if you commit", "commit"),
+            (Ended::TimedOut("Timed out after 2 s: hunter2"), State::Failed, "after 2 s", "Timed out."),
+            (Ended::failed("closed: hunter2", None, true), State::Interrupted, "closed", "It may have run."),
+            // The server closed it, but said why first.
+            (Ended::failed("terminated: hunter2", Some("57P01"), true), State::Failed, "terminated", "57P01"),
+        ];
+        for (i, (end, state, detail, logged)) in ends.into_iter().enumerate() {
+            let p = files.propose(&i.to_string(), "select 1");
+            let (approved, _query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
+            approved.end(end);
+            let (got, why) = files.state(&p);
+            assert_eq!(got, state);
+            assert!(why.unwrap().contains(detail));
+            files.outcomes(2 * i + 2);
+            let log = files.log();
+            assert!(log.lines().last().unwrap().contains(logged) && !log.contains("hunter2"), "{log}");
+        }
     }
 
     #[cfg(unix)]
