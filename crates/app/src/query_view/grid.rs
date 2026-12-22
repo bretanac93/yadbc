@@ -2,12 +2,15 @@
 
 use std::ops::RangeInclusive;
 
+use yadbc_core::mask::PLACEHOLDER;
+
 use super::*;
 
 /// Cells longer than this are cut for display; shaping huge text every frame
 /// is the easiest way to drop frames.
 const MAX_CELL_CHARS: usize = 200;
 
+#[derive(Default)]
 pub(super) struct Grid {
     /// Shared with an export in progress, so it needn't copy the rows.
     pub(super) rs: Arc<ResultSet>,
@@ -33,9 +36,22 @@ pub(super) struct Grid {
 }
 
 impl Grid {
-    /// What a cell shows, staged edits included. `None` means "default" (a new row's untouched cell).
+    /// What a cell shows, staged edits included, with masked values as the
+    /// placeholder. `None` means "default" (a new row's untouched cell).
     pub(super) fn value(&self, row: usize, col: usize) -> Option<Option<&str>> {
+        let masked = self.rs.is_masked(col);
+        self.real_value(row, col).map(|v| v.map(|v| if masked { PLACEHOLDER } else { v }))
+    }
+
+    /// Like [`Grid::value`] with a masked cell's real value: to edit, never to show.
+    pub(super) fn real_value(&self, row: usize, col: usize) -> Option<Option<&str>> {
         self.changes.value(&self.rs, row, col)
+    }
+
+    /// Whether a cell holds a masked value from the database, which can't be
+    /// edited unseen. A new row's cells can: nothing is there yet.
+    pub(super) fn is_locked(&self, row: usize, col: usize) -> bool {
+        row < self.rs.rows() && self.rs.is_masked(col)
     }
 
     /// A row index from the selection, whether a row or a cell is selected.
@@ -55,7 +71,7 @@ impl Grid {
                     return px(*w);
                 }
                 let longest = (0..sample)
-                    .map(|r| self.rs.get(r, c).map_or(4, |s| s.chars().take(60).count()))
+                    .map(|r| self.rs.shown(r, c).map_or(4, |s| s.chars().take(60).count()))
                     .chain([self.rs.columns[c].len() + 2])
                     .max()
                     .unwrap_or(8);
@@ -114,7 +130,7 @@ impl TableDelegate for Grid {
         let edited = new_row || self.changes.edits.contains_key(&(row, col));
         // A saved, unchanged key value links to the row it references.
         let unchanged = !edited && !self.changes.deleted.contains(&row);
-        let link = (unchanged && self.rs.get(row, col).is_some())
+        let link = (unchanged && !self.rs.is_masked(col) && self.rs.get(row, col).is_some())
             .then(|| self.on_follow.clone().filter(|_| self.key_columns.contains(&self.rs.columns[col])))
             .flatten();
         if let Some(on_follow) = link {
@@ -144,6 +160,7 @@ impl TableDelegate for Grid {
         let cell = match self.value(row, col) {
             None => div().text_color(theme.muted_foreground).child("DEFAULT"),
             Some(None) => div().text_color(theme.muted_foreground).child("NULL"),
+            Some(Some(s)) if self.rs.is_masked(col) => div().text_color(theme.muted_foreground).child(s.to_string()),
             Some(Some(s)) => {
                 let line = s.lines().next().unwrap_or("");
                 div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
@@ -173,7 +190,32 @@ pub(super) fn scale_widths(names: &[String], widths: &mut [Pixels], saved: &BTre
 
 #[cfg(test)]
 mod tests {
-    use super::{BTreeMap, px, scale_widths};
+    use super::{Arc, BTreeMap, Changes, Grid, PLACEHOLDER, px, scale_widths};
+    use yadbc_core::{Chunk, ResultSet};
+
+    /// Every surface showing a cell (the grid, its labels, the preview, copy) reads `value`.
+    #[test]
+    fn masked_values_never_show_but_stay_for_saving() {
+        let mut rs = ResultSet::new(vec!["id".into(), "doc".into()], vec![true, true]);
+        let mut chunk = Chunk::new(2);
+        for v in [Some("7"), Some(r#"{"user": {"email": "ana@example.com"}}"#), Some("8"), None] {
+            chunk.push(v);
+        }
+        rs.append(chunk);
+        let mut changes = Changes::default();
+        changes.add_row(2);
+        changes.set(&rs, 2, 1, Some("typed".into()));
+        changes.toggle_delete(&rs, 0);
+        let mut grid = Grid { rs: Arc::new(rs), changes, ..Grid::default() };
+        grid.fit_widths(&BTreeMap::new(), 12.);
+        assert_eq!([grid.value(0, 0), grid.value(0, 1), grid.value(1, 1)], [Some(Some(PLACEHOLDER)), Some(Some(PLACEHOLDER)), Some(None)]);
+        assert_eq!([grid.value(2, 1), grid.value(2, 0)], [Some(Some(PLACEHOLDER)), None], "a new row's typed and untouched cells");
+        assert_eq!(grid.widths[0], grid.widths[1], "a width would give away the value's length");
+        assert!(grid.is_locked(0, 1) && !grid.is_locked(2, 1));
+        // The key that finds the row is the real one.
+        let key = vec![("id".to_string(), Some("7".to_string()))];
+        assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap()[0], yadbc_core::edit::Change::Delete { key });
+    }
 
     #[test]
     fn font_resize_preserves_saved_widths_and_reverses_on_discard() {

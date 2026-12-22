@@ -2,6 +2,7 @@
 //! connection, and checked and turned back into one.
 
 use yadbc_core::connections::{COLORS, Connection, Kind, ServerSettings, SslMode};
+use yadbc_core::mask;
 use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
 
@@ -47,6 +48,8 @@ pub struct ConnectionForm {
     pub ssh_port: String,
     pub ssh_user: String,
     pub ssh_key: String,
+    /// The masking rules, separated by commas.
+    pub masks: String,
     pub color: &'static str,
     pub read_only: bool,
     /// The group's id, kept as is: the view picks it.
@@ -88,6 +91,7 @@ impl From<&Connection> for ConnectionForm {
             ssh_port: ssh.port.to_string(),
             ssh_user: ssh.user,
             ssh_key: ssh.key,
+            masks: mask::to_text(&conn.masks),
             color: COLOR_LABELS.into_iter().find(|l| conn.color.as_deref().is_some_and(|c| l.eq_ignore_ascii_case(c))).unwrap_or("None"),
             read_only: conn.read_only,
             group: conn.group.clone(),
@@ -97,7 +101,7 @@ impl From<&Connection> for ConnectionForm {
 
 impl ConnectionForm {
     /// The text fields, in a fixed order the view pairs its inputs with.
-    pub fn texts(&self) -> [&String; 14] {
+    pub fn texts(&self) -> [&String; 15] {
         [
             &self.name,
             &self.host,
@@ -113,10 +117,11 @@ impl ConnectionForm {
             &self.ssh_port,
             &self.ssh_user,
             &self.ssh_key,
+            &self.masks,
         ]
     }
 
-    pub fn texts_mut(&mut self) -> [&mut String; 14] {
+    pub fn texts_mut(&mut self) -> [&mut String; 15] {
         [
             &mut self.name,
             &mut self.host,
@@ -132,6 +137,7 @@ impl ConnectionForm {
             &mut self.ssh_port,
             &mut self.ssh_user,
             &mut self.ssh_key,
+            &mut self.masks,
         ]
     }
 
@@ -223,6 +229,7 @@ impl ConnectionForm {
         conn.color = COLORS.into_iter().find(|c| c.eq_ignore_ascii_case(self.color)).map(String::from);
         conn.read_only = self.read_only;
         conn.group = self.group.clone();
+        conn.masks = mask::parse(&self.masks)?;
         if let Some(id) = id {
             conn.id = id.to_string();
         }
@@ -236,6 +243,8 @@ pub enum Section {
     /// TLS, the server's certificate, a client certificate, where the password comes from.
     Security,
     Ssh,
+    /// Columns whose values are hidden.
+    Masking,
     /// Group and read-only.
     Organize,
 }
@@ -243,13 +252,14 @@ pub enum Section {
 impl Section {
     /// The sections a driver shows, in order: a database file has no TLS or SSH.
     pub fn for_driver(driver: &str) -> &'static [Section] {
-        if driver == SQLITE { &[Section::Organize] } else { &[Section::Security, Section::Ssh, Section::Organize] }
+        if driver == SQLITE { &[Section::Masking, Section::Organize] } else { &[Section::Security, Section::Ssh, Section::Masking, Section::Organize] }
     }
 
     pub fn title(self) -> &'static str {
         match self {
             Section::Security => "Security",
             Section::Ssh => "SSH tunnel",
+            Section::Masking => "Masking",
             Section::Organize => "Organize",
         }
     }
@@ -287,6 +297,10 @@ impl ConnectionForm {
                 (THROUGH_SSH, host) => format!("Via {host}"),
                 _ => "Off".into(),
             }),
+            Section::Masking => parts.push(match self.masks.trim() {
+                "" => "Off".into(),
+                rules => rules.into(),
+            }),
             Section::Organize => {
                 parts.push(group.unwrap_or("No group").into());
                 if self.read_only {
@@ -306,6 +320,7 @@ impl ConnectionForm {
                 self.ssl_mode != "Prefer" || self.trust != TRUST_SYSTEM || !self.client_cert.trim().is_empty() || self.password_from == PW_COMMAND
             }
             Section::Ssh => self.route == THROUGH_SSH,
+            Section::Masking => !self.masks.trim().is_empty(),
             // Its summary says all it holds.
             Section::Organize => false,
         }
@@ -353,6 +368,7 @@ mod tests {
         };
         let mut prod = Connection::new("prod".into(), Kind::Postgres(pg));
         (prod.color, prod.read_only, prod.group) = (Some("red".into()), true, Some("shop".into()));
+        prod.masks = mask::parse("public.users.email, ssn").unwrap();
         let my = Connection::new("my".into(), Kind::Mysql(ServerSettings { port: 3307, ..ServerSettings::default() }));
         for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
             let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();
@@ -383,6 +399,7 @@ mod tests {
         let pg = blank_pg();
         assert_eq!(pg.summary(Section::Security, None), "TLS if offered · trusted CAs");
         assert_eq!(pg.summary(Section::Ssh, None), "Off");
+        assert_eq!(pg.summary(Section::Masking, None), "Off");
         assert_eq!(pg.summary(Section::Organize, None), "No group");
         let set = ConnectionForm {
             ssl_mode: "Require",
@@ -392,8 +409,10 @@ mod tests {
             route: THROUGH_SSH,
             ssh_host: " bastion ".into(),
             read_only: true,
+            masks: "users.email ".into(),
             ..blank_pg()
         };
+        assert_eq!(set.summary(Section::Masking, None), "users.email");
         assert_eq!(set.summary(Section::Security, None), "TLS required · not verified · client certificate · password from a command");
         assert_eq!(set.summary(Section::Ssh, None), "Via bastion");
         assert_eq!(set.summary(Section::Organize, Some("Shop")), "Shop · read-only");
@@ -414,7 +433,8 @@ mod tests {
             assert!(form.customized(Section::Security), "{form:?}");
         }
         assert!(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }.customized(Section::Ssh));
-        assert_eq!(Section::for_driver(SQLITE), [Section::Organize]);
+        assert_eq!(Section::for_driver(SQLITE), [Section::Masking, Section::Organize]);
+        assert!(ConnectionForm { masks: "users.".into(), ..blank_pg() }.customized(Section::Masking));
     }
 
     #[test]
@@ -426,6 +446,7 @@ mod tests {
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }), "Enter the SSH host.");
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ..blank_pg() }), "Enter the SSH user.");
         assert!(err(ConnectionForm { client_key: "/c.key".into(), ..blank_pg() }).starts_with("A client certificate needs both"));
+        assert!(err(ConnectionForm { masks: "users.".into(), ..blank_pg() }).contains("isn't a column to mask"));
         assert_eq!(err(ConnectionForm { password_from: PW_COMMAND, ..blank_pg() }), "Enter the command that prints the password.");
     }
 }

@@ -33,7 +33,11 @@ impl QueryView {
         if grid.changes.deleted.contains(&row) {
             return;
         }
-        let value = grid.value(row, col).flatten().unwrap_or("").to_string();
+        if grid.is_locked(row, col) {
+            self.notice = Some(Err(locked(&grid.rs.columns[col])));
+            return cx.notify();
+        }
+        let value = grid.real_value(row, col).flatten().unwrap_or("").to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
         // Typing replaces the value, as in a spreadsheet.
         input.update(cx, |i, cx| {
@@ -60,7 +64,7 @@ impl QueryView {
             let Some((row, col, input)) = grid.editing.take() else { return };
             let value = input.read(cx).value().to_string();
             // Leaving a NULL cell empty keeps it NULL; "Set NULL" is the way to clear a value.
-            let unchanged = grid.value(row, col).map(|v| v.unwrap_or("")) == Some(value.as_str());
+            let unchanged = grid.real_value(row, col).map(|v| v.unwrap_or("")) == Some(value.as_str());
             if keep && !unchanged {
                 grid.changes.set(&grid.rs, row, col, Some(value));
             }
@@ -86,6 +90,21 @@ impl QueryView {
         cx.notify();
     }
 
+    /// Stages NULL for the selected cell.
+    pub(super) fn set_null(&mut self, cx: &mut Context<Self>) {
+        let mut refused = None;
+        self.change_selected(cx, |g, row, col| {
+            let Some(col) = col.filter(|_| !g.changes.deleted.contains(&row)) else { return };
+            match g.is_locked(row, col) {
+                true => refused = Some(locked(&g.rs.columns[col])),
+                false => g.changes.set(&g.rs, row, col, None),
+            }
+        });
+        if let Some(why) = refused {
+            self.notice = Some(Err(why));
+        }
+    }
+
     pub(super) fn add_row(&mut self, cx: &mut Context<Self>) {
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
@@ -104,7 +123,10 @@ impl QueryView {
         let grid = self.table.read(cx).delegate();
         let changes = match grid.changes.to_changes(&grid.rs, &pk) {
             Ok(changes) => changes,
-            Err(e) => return self.notice = Some(Err(e)),
+            Err(e) => {
+                self.notice = Some(Err(e));
+                return cx.notify();
+            }
         };
         let count = grid.changes.count();
         let session = self.session.clone();
@@ -137,4 +159,8 @@ impl QueryView {
         self.notice = None;
         cx.notify();
     }
+}
+
+fn locked(column: &str) -> String {
+    format!("{column} is masked, so its values can't be edited.")
 }

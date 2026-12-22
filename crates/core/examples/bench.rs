@@ -39,7 +39,7 @@ fn run(label: &str, session: &Session, sql: &str) {
     let (mut rs, mut first, mut chunks) = (None, None, 0);
     while let Ok(ev) = query.events.recv_blocking() {
         match ev {
-            Event::Columns(cols) => rs = Some(ResultSet::new(cols)),
+            Event::Columns { names, masked } => rs = Some(ResultSet::new(names, masked)),
             Event::Rows(chunk) => {
                 first.get_or_insert_with(|| start.elapsed());
                 chunks += 1;

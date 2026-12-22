@@ -214,20 +214,7 @@ impl QueryView {
         let on_follow: OnFollow = Rc::new(move |row, col, window, cx| {
             let _ = weak.update(cx, |this, cx| this.follow_cell(row, col, window, cx));
         });
-        let grid = Grid {
-            rs: Arc::default(),
-            widths: vec![],
-            sortable: false,
-            sort: None,
-            on_sort: Some(on_sort),
-            key_columns: vec![],
-            on_follow: Some(on_follow),
-            changes: Changes::default(),
-            editing: None,
-            extending: false,
-            anchor: None,
-            range: None,
-        };
+        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), ..Grid::default() };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
             TableEvent::DoubleClickedCell(row, col) => this.start_edit(*row, *col, window, cx),

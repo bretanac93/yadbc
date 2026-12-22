@@ -81,10 +81,10 @@ impl Sink {
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
-    pub(crate) fn columns(&mut self, cols: Vec<String>) -> bool {
+    pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
         self.flush();
-        self.chunk = Chunk::new(cols.len());
-        self.tx.send_blocking(Event::Columns(cols)).is_ok() && !self.stopped()
+        self.chunk = Chunk::new(names.len());
+        self.tx.send_blocking(Event::Columns { names, masked }).is_ok() && !self.stopped()
     }
 
     /// Call after each full row.
@@ -123,7 +123,7 @@ impl Sink {
 pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, stop) = Sink::new();
     thread::spawn(move || {
-        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
+        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect(), vec![]) {
             return sink.finish(Ok(0), None);
         }
         for r in 0..rows {

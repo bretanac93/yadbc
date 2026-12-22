@@ -4,10 +4,12 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::thread;
 
 use crate::check::CheckError;
+use crate::mask::{self, Origin, Rule};
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
 use crate::connections::{ServerSettings, SslMode};
@@ -50,6 +52,7 @@ pub struct Pg {
     /// The SSH forwarding the connections go through, kept open while any use it.
     tunnel: Option<Arc<ssh::Tunnel>>,
     password_command: Option<String>,
+    masks: Arc<[Rule]>,
 }
 
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
@@ -157,6 +160,13 @@ impl Pg {
         self
     }
 
+    /// Marks the columns `rules` cover as masked in every result, here and on
+    /// connections opened from this one.
+    pub(crate) fn with_masks(mut self, rules: &[Rule]) -> Self {
+        self.masks = rules.into();
+        self
+    }
+
     /// Another connection to the same server, as the same user.
     pub async fn reconnect(&self) -> Result<Pg, String> {
         self.reconnect_to(None).await
@@ -177,6 +187,7 @@ impl Pg {
         let mut pg = Self::connect_with(config, self.tls.clone()).await?;
         pg.tunnel = self.tunnel.clone();
         pg.password_command = self.password_command.clone();
+        pg.masks = self.masks.clone();
         Ok(pg)
     }
 
@@ -202,7 +213,7 @@ impl Pg {
                     eprintln!("postgres connection closed: {e}");
                 }
             });
-            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None })
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, masks: Arc::default() })
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -240,13 +251,14 @@ impl Pg {
 
     fn run(&self, sql: String, read_only: bool) -> Query {
         let (mut sink, events, stop) = Sink::new();
-        let client = self.client.clone();
+        let (client, masks) = (self.client.clone(), self.masks.clone());
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
             let result = RT.block_on(async {
                 use futures_util::StreamExt;
                 use tokio_postgres::SimpleQueryMessage::*;
+                let origins = if masks.is_empty() { vec![] } else { origins(&client, &sql).await? };
                 if read_only {
                     // Preparing refuses more than one statement. The `select 1` takes the
                     // snapshot, after which `set transaction read write` is an error.
@@ -262,7 +274,10 @@ impl Pg {
                             CommandComplete(n) => affected = n,
                             RowDescription(cols) => {
                                 has_columns = true;
-                                if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect()) {
+                                let columns: Vec<mask::Column> =
+                                    cols.iter().enumerate().map(|(i, c)| (c.name().to_owned(), origins.get(i).cloned().flatten())).collect();
+                                let masked = mask::masked(&masks, &sql, &columns);
+                                if !sink.columns(columns.into_iter().map(|(name, _)| name).collect(), masked) {
                                     break;
                                 }
                             }
@@ -293,3 +308,37 @@ impl Pg {
     }
 }
 
+
+/// Where each of the statement's columns comes from. Query results don't say
+/// over the simple protocol, but preparing the statement does. Several
+/// statements can't be prepared, and trying would abort an open transaction,
+/// so theirs stay unknown; so does any with a `;` inside it.
+async fn origins(client: &tokio_postgres::Client, sql: &str) -> Result<Vec<Option<Origin>>, tokio_postgres::Error> {
+    if sql.trim_end().trim_end_matches(';').contains(';') {
+        return Ok(vec![]);
+    }
+    let statement = client.prepare(sql).await?;
+    let ids: Vec<_> = statement.columns().iter().map(|c| c.table_oid().zip(c.column_id())).collect();
+    let mut tables: Vec<String> = ids.iter().flatten().map(|(oid, _)| oid.to_string()).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    if tables.is_empty() {
+        return Ok(vec![None; ids.len()]);
+    }
+    let rows = client
+        .simple_query(&format!(
+            "select c.oid, a.attnum, n.nspname, c.relname, a.attname, c.relkind in ('v', 'm') \
+             from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace \
+             join pg_catalog.pg_attribute a on a.attrelid = c.oid where c.oid in ({})",
+            tables.join(", ")
+        ))
+        .await?;
+    let mut names = HashMap::new();
+    for row in &rows {
+        let tokio_postgres::SimpleQueryMessage::Row(row) = row else { continue };
+        let text = |i| row.get(i).unwrap_or_default();
+        let origin = Origin { schema: text(2).into(), table: text(3).into(), column: text(4).into(), view: text(5) == "t" };
+        names.insert((text(0).to_string(), text(1).to_string()), origin);
+    }
+    Ok(ids.into_iter().map(|id| id.and_then(|(oid, n)| names.get(&(oid.to_string(), n.to_string())).cloned())).collect())
+}

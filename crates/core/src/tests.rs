@@ -10,7 +10,7 @@ fn collect(q: &Query) -> Result<ResultSet, String> {
     let mut rs = ResultSet::default();
     while let Ok(ev) = q.events.recv_blocking() {
         match ev {
-            Event::Columns(c) => rs = ResultSet::new(c),
+            Event::Columns { names, masked } => rs = ResultSet::new(names, masked),
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
             Event::Error { message, .. } => return Err(message),
@@ -58,7 +58,7 @@ fn all_results(q: &Query) -> (Vec<ResultSet>, Option<(String, Option<usize>)>) {
     let mut out: Vec<ResultSet> = vec![];
     while let Ok(ev) = q.events.recv_blocking() {
         match ev {
-            Event::Columns(c) => out.push(ResultSet::new(c)),
+            Event::Columns { names, masked } => out.push(ResultSet::new(names, masked)),
             Event::Rows(chunk) => out.last_mut().unwrap().append(chunk),
             Event::Error { message, at } => return (out, Some((message, at))),
             _ => {}
@@ -195,7 +195,7 @@ fn sqlite_read_only_query_cannot_write() {
     let path = std::env::temp_dir().join(format!("yadbc-ro-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
-    let ro = |sql: &str| collect(&sqlite_query(path.to_string_lossy().into(), sql.into(), true));
+    let ro = |sql: &str| collect(&sqlite_query(path.to_string_lossy().into(), sql.into(), true, Default::default()));
     assert!(ro("insert into t values (1)").is_err());
     assert!(ro("pragma query_only = off; insert into t values (1)").is_err());
     assert_eq!(ro("select count(*) from t").unwrap().get(0, 0), Some("0"));
@@ -317,4 +317,105 @@ fn mysql_reconnect_opens_an_independent_connection() {
     assert!(started.elapsed() < Duration::from_millis(500));
     collect(&slow).unwrap();
     assert_ne!(id(&my), other_id);
+}
+
+/// Runs queries over a table with a masked `email` in `schema`, each with which
+/// of its columns must be masked.
+fn masks_columns(session: &Session, schema: &str) {
+    let run = |sql: &str| RT.block_on(session.apply(vec![sql.into()])).unwrap();
+    for sql in [
+        "drop view if exists yadbc_people",
+        "drop table if exists yadbc_users",
+        "drop table if exists yadbc_orders",
+        "create table yadbc_users (id int primary key, email varchar(50), name varchar(50))",
+        "create table yadbc_orders (id int primary key, email varchar(50))",
+        "insert into yadbc_users values (1, 'ana@example.com', 'Ana'), (2, null, 'Bo')",
+        "insert into yadbc_orders values (1, 'shop@example.com')",
+        "create view yadbc_people as select id, email, name from yadbc_users",
+    ] {
+        run(sql);
+    }
+    let masked = |session: &Session, sql: &str| -> Vec<Vec<bool>> {
+        let (results, error) = all_results(&session.query(sql.into()));
+        assert_eq!(error, None, "{sql}");
+        results.iter().map(|rs| (0..rs.columns.len()).map(|c| rs.is_masked(c)).collect()).collect()
+    };
+    let cases: &[(&str, &[bool])] = &[
+        ("select * from yadbc_users", &[false, true, false]),
+        ("select email as x, id as email from yadbc_users;", &[true, false]),
+        ("select u.email as x, o.email as y from yadbc_users u join yadbc_orders o on o.id = u.id", &[true, false]),
+        ("select x, n from (select email as x, id as n from yadbc_users) t", &[true, false]),
+        ("with t as (select email as x from yadbc_users) select x from t", &[true]),
+        ("select x from (select email as x from yadbc_users group by email) t", &[true]),
+        ("select email as x from yadbc_users union select email from yadbc_orders", &[true]),
+        ("select name as x from yadbc_users union select email from yadbc_users", &[true]),
+        ("select x from (select name as x from yadbc_users union all select email from yadbc_users) t", &[true]),
+        ("select name from (select email as name from yadbc_users) t", &[true]),
+        ("select name from (select email as name from yadbc_users group by email) yadbc_users", &[true]),
+        ("select upper(email) as x from yadbc_users", &[true]),
+        ("select max(email) as x from yadbc_users", &[true]),
+        ("select id, email as x from yadbc_people", &[false, true]),
+        ("select x from (select email as x from yadbc_people group by email) t", &[true]),
+        ("select count(*) as n from yadbc_orders", &[false]),
+        ("select email from yadbc_orders", &[false]),
+        ("select 1 as n", &[false]),
+    ];
+    // Around a nested query, MySQL can't tell the other columns apart and masks them too.
+    let right = |sql: &str, got: &[bool], want: &[bool]| match sql.matches("select").count() {
+        1 => got == want,
+        _ => got.len() == want.len() && got.iter().zip(want).all(|(got, want)| *got || !want),
+    };
+    let wrong: Vec<_> = cases.iter().map(|(sql, want)| (sql, masked(session, sql).concat(), want)).filter(|(sql, got, want)| !right(sql, got, want)).collect();
+    assert!(wrong.is_empty(), "(SQL, masked, wanted): {wrong:#?}");
+    let forked = RT.block_on(session.fork()).unwrap();
+    assert_eq!(masked(&forked, cases[0].0), [cases[0].1.to_vec()], "a new tab's connection");
+    // Several statements: at least the masked ones.
+    let script = masked(session, "select 1 as n; select id, email as x from yadbc_users");
+    assert!(script.len() == 2 && script[1][1], "{script:?}");
+    // The real value stays for saving; what's shown is the placeholder, and NULL.
+    let rs = collect(&session.query("select email as x from yadbc_users order by id".into())).unwrap();
+    assert_eq!([rs.get(0, 0), rs.shown(0, 0), rs.shown(1, 0)], [Some("ana@example.com"), Some(crate::mask::PLACEHOLDER), None]);
+    let rs = collect(&session.query_read_only(format!("select email as x from {schema}.yadbc_users"))).unwrap();
+    assert!(rs.is_masked(0));
+    run("drop view yadbc_people");
+    run("drop table yadbc_users");
+    run("drop table yadbc_orders");
+}
+
+#[test]
+fn sqlite_masks_columns() {
+    let path = std::env::temp_dir().join(format!("yadbc-masks-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path).unwrap();
+    let rules = crate::mask::parse("main.yadbc_users.email").unwrap();
+    masks_columns(&Session::Sqlite(Sqlite::new(path.to_string_lossy()).with_masks(&rules)), "main");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn mysql_masks_columns() {
+    let Some(my) = mysql() else { return };
+    let rules = crate::mask::parse("yadbc_test.yadbc_users.email").unwrap();
+    masks_columns(&Session::Mysql(my.with_masks(&rules)), "yadbc_test");
+}
+
+#[test]
+fn pg_masks_columns() {
+    let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+    let rules = crate::mask::parse("public.yadbc_users.email").unwrap();
+    let pg = Session::Pg(RT.block_on(Pg::connect_url(&url)).unwrap().with_masks(&rules));
+    masks_columns(&pg, "public");
+    // Looking up origins must not abort a transaction the user has open.
+    let run = |sql: &str| all_results(&pg.query(sql.into()));
+    run("create table yadbc_doc (id int, email text); insert into yadbc_doc values (1, 'x')");
+    run("begin");
+    assert_eq!(run("select 1; select 2").1, None);
+    assert_eq!(run("update yadbc_doc set id = 2 returning email as x").1, None);
+    let (results, error) = run("select to_jsonb(d) as doc from yadbc_doc d");
+    assert_eq!((results[0].is_masked(0), error), (false, None));
+    assert_eq!(run("commit").1, None);
+    assert_eq!(run("drop table yadbc_doc").1, None);
+    // An error still points into the SQL.
+    let sql = "select nope from pg_class";
+    assert_eq!(run(sql).1.unwrap().1, Some(7));
 }

@@ -56,9 +56,9 @@ impl Session {
     /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
     pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
         match &conn.kind {
-            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?)),
-            Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?)),
-            Kind::Sqlite { path } => Ok(Session::Sqlite(Sqlite::open(path, conn.read_only).await?)),
+            Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks))),
+            Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks))),
+            Kind::Sqlite { path } => Ok(Session::Sqlite(Sqlite::open(path, conn.read_only).await?.with_masks(&conn.masks))),
         }
     }
 

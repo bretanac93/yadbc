@@ -61,7 +61,7 @@ pub(crate) async fn last_result(query: Query) -> Result<ResultSet, String> {
     let mut last = None;
     while let Ok(ev) = query.events.recv().await {
         match ev {
-            Event::Columns(cols) => last = Some(ResultSet::new(cols)),
+            Event::Columns { names, masked } => last = Some(ResultSet::new(names, masked)),
             Event::Rows(chunk) => last.get_or_insert_default().append(chunk),
             Event::Done { .. } => {}
             Event::Error { message, .. } => return Err(message),

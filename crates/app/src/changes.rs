@@ -77,6 +77,11 @@ impl Changes {
             .iter()
             .map(|name| col(name).map(|i| (name.clone(), i)).ok_or(format!("The results don't include the key column “{name}”.")))
             .collect::<Result<Vec<_>, _>>()?;
+        // A masked value copied from the grid must not be saved as its placeholder.
+        let added = self.added.iter().flatten().flatten();
+        for value in self.edits.values().chain(added).flatten() {
+            yadbc_core::mask::refuse_placeholder(value)?;
+        }
         let key = |row: usize| pk_cols.iter().map(|(name, i)| (name.clone(), rs.get(row, *i).map(String::from))).collect();
         let mut out: Vec<Change> = self.deleted.iter().map(|&row| Change::Delete { key: key(row) }).collect();
         let mut by_row: BTreeMap<usize, Vec<(String, Value)>> = BTreeMap::new();
@@ -99,7 +104,7 @@ mod tests {
     use yadbc_core::Chunk;
 
     fn rs() -> ResultSet {
-        let mut rs = ResultSet::new(vec!["id".into(), "name".into()]);
+        let mut rs = ResultSet::new(vec!["id".into(), "name".into()], vec![]);
         let mut chunk = Chunk::new(2);
         for (id, name) in [("1", Some("a")), ("2", None), ("3", Some("c"))] {
             chunk.push(Some(id));
@@ -137,6 +142,9 @@ mod tests {
             ]
         );
         assert!(ch.to_changes(&rs, &["missing".into()]).is_err());
+        ch.set(&rs, 0, 1, s(&format!("x{}", yadbc_core::mask::PLACEHOLDER)));
+        assert!(ch.to_changes(&rs, &["id".into()]).unwrap_err().contains("masked"));
+        ch.set(&rs, 0, 1, s("A"));
         ch.toggle_delete(&rs, 3); // removes the new row
         ch.toggle_delete(&rs, 2); // undeletes
         assert_eq!(ch.count(), 2);

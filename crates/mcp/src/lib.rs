@@ -15,7 +15,7 @@ use yadbc_core::Session;
 use yadbc_core::connections::{self, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
-use yadbc_core::{handoff, history, log, scripts};
+use yadbc_core::{Chunk, handoff, history, log, mask, scripts};
 
 const DEFAULT_ROWS: u64 = 100;
 const MAX_ROWS: u64 = 5000;
@@ -177,22 +177,25 @@ impl Server {
             return Err("yadbc is in strict mode: agents don't run queries. Use add_to_scratchpad; the person runs it.".into());
         }
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
+        mask::refuse_placeholder(&sql)?;
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
         let session = self.session(args)?;
         if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
             return Err("Run one statement at a time.".into());
         }
         let query = if guard == Guard::Off { session.query(sql) } else { session.query_read_only(sql) };
-        let (mut results, mut stopped) = (Vec::<Value>::new(), false);
+        let (mut results, mut masked, mut stopped) = (Vec::<Value>::new(), vec![], false);
         while let Ok(ev) = query.events.recv_blocking() {
             match ev {
-                Event::Columns(columns) => results.push(json!({"columns": columns, "rows": []})),
+                Event::Columns { names, masked: hidden } => {
+                    results.push(result(&names, &hidden));
+                    masked = hidden;
+                }
                 Event::Rows(chunk) => {
                     let Some(last) = results.last_mut() else { continue };
-                    let cols = last["columns"].as_array().map_or(0, Vec::len);
                     let rows = last["rows"].as_array_mut().expect("rows is an array");
                     let room = (max as usize).saturating_sub(rows.len());
-                    rows.extend((0..chunk.rows().min(room)).map(|r| (0..cols).map(|c| chunk.get(r, c)).collect::<Value>()));
+                    rows.extend((0..chunk.rows().min(room)).map(|r| row(&chunk, r, &masked)));
                     if chunk.rows() > room && !stopped {
                         last["more_rows"] = json!(true);
                         query.cancel();
@@ -222,6 +225,7 @@ impl Server {
     /// starts the app if it's closed.
     fn add_to_scratchpad(&mut self, args: &Value) -> Result<String, String> {
         let sql = args["sql"].as_str().filter(|s| !s.trim().is_empty()).ok_or("Give the sql to add.")?;
+        mask::refuse_placeholder(sql)?;
         let (conn, database) = self.connection(args)?;
         let text = handoff::entry(&self.client, args["title"].as_str(), sql);
         let inbox = handoff::inbox();
@@ -253,6 +257,21 @@ impl Server {
             conn.name
         ))
     }
+}
+
+/// A result before its rows; `masked` names the columns whose values are hidden.
+fn result(names: &[String], masked: &[bool]) -> Value {
+    let mut result = json!({"columns": names, "rows": []});
+    let hidden: Vec<&String> = names.iter().zip(masked).filter_map(|(name, masked)| masked.then_some(name)).collect();
+    if !hidden.is_empty() {
+        result["masked"] = json!(hidden);
+    }
+    result
+}
+
+/// A row's values, with those of `masked` columns hidden; it has one entry per column.
+fn row(chunk: &Chunk, row: usize, masked: &[bool]) -> Value {
+    masked.iter().enumerate().map(|(c, masked)| chunk.get(row, c).map(|v| if *masked { mask::PLACEHOLDER } else { v })).collect()
 }
 
 /// The current setting, read on each call so a change in the app applies at once.
@@ -417,7 +436,7 @@ fn tools(guard: Guard) -> Value {
     let run = |description: &str, read_only: bool| {
         json!({
             "name": "run_query",
-            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), and more_rows when cut at max_rows."),
+            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), more_rows when cut at max_rows, and masked: the columns whose values the person hid, given as {}.", mask::PLACEHOLDER),
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
                 "sql": {"type": "string"},
@@ -467,7 +486,20 @@ mod tests {
     }
 
     fn saved(id: &str) -> Connection {
-        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, group: None, kind: Kind::Sqlite { path: format!("/{id}.db") } }
+        Connection { id: id.into(), name: format!("{id}-prod"), color: None, read_only: false, group: None, masks: vec![], kind: Kind::Sqlite { path: format!("/{id}.db") } }
+    }
+
+    #[test]
+    fn masked_values_dont_reach_the_agent() {
+        let mut chunk = Chunk::new(2);
+        for v in [Some("1"), Some("ana@example.com"), Some("2"), None] {
+            chunk.push(v);
+        }
+        assert_eq!(row(&chunk, 0, &[false, true]), json!(["1", "••••••"]));
+        assert_eq!(row(&chunk, 1, &[false, true]), json!(["2", null]));
+        let names = ["id".to_string(), "x".to_string()];
+        assert_eq!(result(&names, &[false, true]), json!({"columns": ["id", "x"], "rows": [], "masked": ["x"]}));
+        assert_eq!(result(&names, &[false, false]), json!({"columns": ["id", "x"], "rows": []}));
     }
 
     fn open(id: &str, database: Option<&str>, active: bool) -> handoff::Open {

@@ -70,6 +70,11 @@ fn inserts(dialect: Dialect, schema: &str, table: &str, rows: &[Vec<Option<Strin
     if let Some((i, row)) = rows.iter().enumerate().find(|(_, r)| r.len() != names.len()) {
         return Err(format!("Row {} has {} fields; the header has {}.", i + 2, row.len(), names.len()));
     }
+    for (i, row) in rows.iter().enumerate() {
+        for (name, cell) in names.iter().zip(row) {
+            crate::mask::refuse_placeholder(cell.as_deref().unwrap_or("")).map_err(|e| format!("Row {}, {name}: {e}", i + 2))?;
+        }
+    }
     let into = format!(
         "insert into {} ({}) values\n",
         dialect.table(schema, table),
@@ -87,6 +92,7 @@ fn inserts(dialect: Dialect, schema: &str, table: &str, rows: &[Vec<Option<Strin
         .collect())
 }
 
+/// Writes `rs` as shown: masked values as the placeholder, which [`Session::import`] refuses.
 pub fn write(rs: &ResultSet, out: impl Write) -> io::Result<()> {
     let mut out = io::BufWriter::with_capacity(1 << 16, out);
     let row = |out: &mut io::BufWriter<_>, cells: &mut dyn Iterator<Item = Option<&str>>| -> io::Result<()> {
@@ -102,7 +108,7 @@ pub fn write(rs: &ResultSet, out: impl Write) -> io::Result<()> {
     };
     row(&mut out, &mut rs.columns.iter().map(|c| Some(c.as_str())))?;
     for r in 0..rs.rows() {
-        row(&mut out, &mut (0..rs.columns.len()).map(|c| rs.get(r, c)))?;
+        row(&mut out, &mut (0..rs.columns.len()).map(|c| rs.shown(r, c)))?;
     }
     out.flush()
 }
@@ -176,8 +182,24 @@ mod tests {
     }
 
     #[test]
+    fn masked_values_leave_as_placeholders_and_dont_come_back() {
+        let mut rs = ResultSet::new(vec!["id".into(), "email".into()], vec![false, true]);
+        let mut chunk = Chunk::new(2);
+        for cell in [Some("1"), Some("ana@example.com"), Some("2"), None] {
+            chunk.push(cell);
+        }
+        rs.append(chunk);
+        let mut out = vec![];
+        super::write(&rs, &mut out).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, "id,email\r\n1,••••••\r\n2,\r\n");
+        let error = inserts(Dialect::SQLITE, "main", "t", &read(&out).unwrap()).unwrap_err();
+        assert!(error.starts_with("Row 2, email: ••••••"), "{error}");
+    }
+
+    #[test]
     fn writes_rfc4180() {
-        let mut rs = ResultSet::new(vec!["id".into(), "note, \"quoted\"".into()]);
+        let mut rs = ResultSet::new(vec!["id".into(), "note, \"quoted\"".into()], vec![]);
         let mut chunk = Chunk::new(2);
         for cell in [Some("1"), Some("plain"), Some("2"), None, Some("3"), Some("a,b\n\"c\""), Some("4"), Some("")] {
             chunk.push(cell);

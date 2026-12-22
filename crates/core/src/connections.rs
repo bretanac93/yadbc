@@ -21,6 +21,9 @@ pub struct Connection {
     /// The [`Group`] it is filed under, by id; `None` is ungrouped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// Columns whose values are hidden, as `schema.table.column`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masks: Vec<crate::mask::Rule>,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -124,7 +127,7 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, masks: vec![], kind }
     }
 }
 
@@ -287,6 +290,7 @@ mod tests {
         let mut saved = Saved { groups: vec![], connections };
         let shop = saved.add_group("shop".into());
         saved.connections[1].group = Some(shop);
+        saved.connections[1].masks = crate::mask::parse("public.users.email, ssn").unwrap();
         save(&path, &saved).unwrap();
         assert_eq!(load(&path).unwrap(), saved);
         let text = std::fs::read_to_string(&path).unwrap();

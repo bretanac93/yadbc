@@ -311,11 +311,7 @@ impl QueryView {
                                 this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
                             })))
                             .child(Button::new("set-null").small().ghost().label("Set NULL").on_click(cx.listener(|this, _, _, cx| {
-                                this.change_selected(cx, |g, row, col| {
-                                    if let Some(col) = col.filter(|_| !g.changes.deleted.contains(&row)) {
-                                        g.changes.set(&g.rs, row, col, None);
-                                    }
-                                })
+                                this.set_null(cx)
                             })))
                             .when(changes > 0, |bar| {
                                 bar.child(Button::new("discard").small().label("Discard").on_click(cx.listener(|this, _, _, cx| this.discard(cx))))

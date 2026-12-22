@@ -4,10 +4,12 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
+use std::sync::Arc;
 use std::thread;
 
 use crate::Event;
 use crate::check::CheckError;
+use crate::mask::{self, Origin, Rule};
 use crate::query::{Interrupt, Query, RT, Sink};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
@@ -24,26 +26,34 @@ pub struct Sqlite {
     pub path: String,
     /// Opens it read-only.
     pub read_only: bool,
+    masks: Arc<[Rule]>,
 }
 
 impl Sqlite {
     /// The file at `path`, writable.
     pub fn new(path: impl Into<String>) -> Self {
-        Self { path: path.into(), read_only: false }
+        Self { path: path.into(), read_only: false, masks: Arc::default() }
     }
 
     /// Fails unless the file at `path` exists and is a SQLite database.
     pub(crate) async fn open(path: &str, read_only: bool) -> Result<Self, String> {
         check_database(path).await?;
-        Ok(Self { path: path.into(), read_only })
+        Ok(Self { path: path.into(), read_only, masks: Arc::default() })
+    }
+
+    /// Marks the columns `rules` cover as masked in every result, here and on
+    /// connections opened from this one.
+    pub(crate) fn with_masks(mut self, rules: &[Rule]) -> Self {
+        self.masks = rules.into();
+        self
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
-        sqlite_query(self.path.clone(), sql, self.read_only)
+        sqlite_query(self.path.clone(), sql, self.read_only, self.masks.clone())
     }
 
     pub(crate) fn query_read_only(&self, sql: String) -> Query {
-        sqlite_query(self.path.clone(), sql, true)
+        sqlite_query(self.path.clone(), sql, true, self.masks.clone())
     }
 
     pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
@@ -57,10 +67,10 @@ impl Sqlite {
 
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
 pub fn sqlite(path: String, sql: String) -> Query {
-    sqlite_query(path, sql, false)
+    sqlite_query(path, sql, false, Arc::default())
 }
 
-pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool) -> Query {
+pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Arc<[Rule]>) -> Query {
     let (mut sink, events, stop) = Sink::new();
     let conn = sqlite_open(&path, read_only);
     let interrupt = match &conn {
@@ -73,13 +83,17 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool) -> Query 
             use rusqlite::fallible_iterator::FallibleIterator as _;
             use rusqlite::types::ValueRef::*;
             let conn = conn?;
+            // SQLite gives a union's columns the origins of its first query alone.
+            let union = !masks.is_empty() && mask::has_word(&sql.to_lowercase(), "union");
             let mut batch = rusqlite::Batch::new(&conn, &sql);
             let (mut last, mut any_columns) = (0u64, false);
             while let Some(mut stmt) = batch.next()? {
                 let n = stmt.column_count();
                 if n > 0 {
                     any_columns = true;
-                    if !sink.columns(stmt.column_names().map(String::from).collect()) {
+                    let columns: Vec<mask::Column> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| !union))).collect();
+                    let masked = mask::masked(&masks, &sql, &columns);
+                    if !sink.columns(columns.into_iter().map(|(name, _)| name).collect(), masked) {
                         return Ok(0);
                     }
                 }
@@ -164,4 +178,9 @@ pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
     })
     .await
     .map_err(|e| other(e.to_string()))?
+}
+
+/// The table column `c` shows, seen through views and subqueries; `None` when it's computed.
+fn origin(c: &rusqlite::ColumnMetadata<'_>) -> Option<Origin> {
+    Some(Origin { schema: c.database_name()?.into(), table: c.table_name()?.into(), column: c.origin_name()?.into(), view: false })
 }
