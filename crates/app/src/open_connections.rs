@@ -17,16 +17,24 @@ pub enum Destination {
 }
 
 /// A saved id survives edits to the server, database and read-only setting.
-/// Filing it under another group changes nothing about the session.
+/// Filing it under another group, or changing what agents may do, changes
+/// nothing about the session; a new name or colour needs a new chip.
 pub fn destination<'a>(open: impl Iterator<Item = Option<&'a Connection>>, saved: Option<&Connection>) -> Destination {
     let Some(saved) = saved else { return Destination::New };
     for (i, current) in open.enumerate() {
         if let Some(current) = current && current.id == saved.id {
-            let same = Connection { group: saved.group.clone(), ..current.clone() } == *saved;
+            let same = current.same_target(saved) && current.name == saved.name && current.color == saved.color;
             return if same { Destination::Activate(i) } else { Destination::Replace(i) };
         }
     }
     Destination::New
+}
+
+/// Whether a workspace opened from `current` is still on a saved connection.
+/// Once that's edited to point elsewhere, the workspace isn't it any more,
+/// though they share an id: agents mustn't reach one through the other.
+pub fn still_saved<'a>(current: &Connection, mut saved: impl Iterator<Item = &'a Connection>) -> bool {
+    saved.any(|c| c.id == current.id && current.same_target(c))
 }
 
 /// How a connection's chip is drawn.
@@ -128,11 +136,28 @@ mod tests {
         assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1));
         saved.group = Some("shop".into());
         assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1), "moved to a group");
+        saved.agents = Some(yadbc_core::access::Access::Disabled);
+        assert_eq!(destination(open(), Some(&saved)), Destination::Activate(1), "closed to agents");
         saved.read_only = true;
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
         saved.read_only = false;
+        saved.name = "renamed".into();
+        assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1), "its chip shows the name");
+        saved.name = "local".into();
         saved.kind = Kind::Sqlite { path: "b.db".into() };
         assert_eq!(destination(open(), Some(&saved)), Destination::Replace(1));
+    }
+
+    #[test]
+    fn a_workspace_stops_being_a_connection_that_points_elsewhere() {
+        use yadbc_core::connections::Kind;
+        let old = Connection::new("prod".into(), Kind::Sqlite { path: "prod.db".into() });
+        let mut saved = Connection { name: "shop".into(), color: Some("red".into()), group: Some("g".into()), ..old.clone() };
+        saved.agents = Some(yadbc_core::access::Access::ReadWrite);
+        assert!(still_saved(&old, [&saved].into_iter()));
+        saved.kind = Kind::Sqlite { path: "dev.db".into() };
+        assert!(!still_saved(&old, [&saved].into_iter()));
+        assert!(!still_saved(&old, [].into_iter()));
     }
 
     #[test]

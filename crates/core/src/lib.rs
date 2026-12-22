@@ -1,6 +1,7 @@
 //! Query execution and result storage. No UI here, so the app, benches and a
 //! future MCP server can all share it.
 
+pub mod access;
 pub mod auth;
 pub mod check;
 pub mod clients;

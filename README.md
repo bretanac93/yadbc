@@ -198,7 +198,7 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 
 ### Masked columns
 
-List a connection's sensitive columns under **Masking**, separated by commas: `public.users.email`, `users.phone` (any schema) or `ssn` (any table). On MySQL the schema is the database; on SQLite, `main`. Quote names holding a dot, comma or space. Changes apply the next time you connect.
+List a connection's sensitive columns under **Masking**, separated by commas: `public.users.email`, `users.phone` (any schema) or `ssn` (any table). On MySQL the schema is the database; on SQLite, `main`. Quote names holding a dot, comma or space. Changes apply the next time you connect, and from an agent's next call.
 
 Their values show as `••••••` in the grid, cell preview, copies, CSV exports and `run_query` over MCP, which also lists them as `masked`. NULL still shows as NULL. Masked cells can't be edited, foreign keys on them can't be followed, and SQL holding `••••••` is refused, whether typed, bound as a parameter, imported, saved or sent by an agent. Rows are still saved by their real primary key, masked or not. **Preview SQL** hides masked values too, and can't be copied when it does; Save runs the real statements.
 
@@ -240,7 +240,9 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 - **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
 - **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
-Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
+Save applies SQL access to all clients. Client setup and removal take effect immediately.
+
+A connection can have its own access, under **Safety** in its settings: one of the three above, or **Disabled**, which hides it from agents entirely. That way agents can write to a local database, read staging and never reach production, with all three open. A connection's own access replaces the global setting, whether it allows more or less; **Same as Settings** follows it. Either way, agents can't write on a read-only connection. Changes apply from the agent's next call.
 
 By hand, with Claude Code:
 

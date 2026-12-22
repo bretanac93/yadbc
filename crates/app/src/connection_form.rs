@@ -1,6 +1,7 @@
 //! The connection form's values, apart from its widgets: filled from a saved
 //! connection, and checked and turned back into one.
 
+use yadbc_core::access::Access;
 use yadbc_core::connections::{COLORS, Connection, Kind, ServerSettings, SslMode};
 use yadbc_core::mask;
 use yadbc_core::ssh::SshSettings;
@@ -17,6 +18,8 @@ pub const DIRECT: &str = "Direct";
 pub const THROUGH_SSH: &str = "Through SSH";
 pub const PW_SAVED: &str = "Saved password";
 pub const PW_COMMAND: &str = "A command's output";
+/// A connection without its own agent access; the other choices are [`Access`]'s labels.
+pub const AGENTS_FOLLOW: &str = "Same as Settings";
 /// The colour choices: "None", then core's [`COLORS`] capitalized.
 pub const COLOR_LABELS: [&str; 7] = ["None", "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"];
 
@@ -51,6 +54,7 @@ pub struct ConnectionForm {
     /// The masking rules, separated by commas.
     pub masks: String,
     pub color: &'static str,
+    pub agents: &'static str,
     pub read_only: bool,
     /// The group's id, kept as is: the view picks it.
     pub group: Option<String>,
@@ -93,6 +97,7 @@ impl From<&Connection> for ConnectionForm {
             ssh_key: ssh.key,
             masks: mask::to_text(&conn.masks),
             color: COLOR_LABELS.into_iter().find(|l| conn.color.as_deref().is_some_and(|c| l.eq_ignore_ascii_case(c))).unwrap_or("None"),
+            agents: conn.agents.map_or(AGENTS_FOLLOW, Access::label),
             read_only: conn.read_only,
             group: conn.group.clone(),
         }
@@ -142,12 +147,12 @@ impl ConnectionForm {
     }
 
     /// The choices, in a fixed order the view pairs its selects with.
-    pub fn choices(&self) -> [&'static str; 6] {
-        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route, self.color]
+    pub fn choices(&self) -> [&'static str; 7] {
+        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route, self.color, self.agents]
     }
 
-    pub fn choices_mut(&mut self) -> [&mut &'static str; 6] {
-        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route, &mut self.color]
+    pub fn choices_mut(&mut self) -> [&mut &'static str; 7] {
+        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route, &mut self.color, &mut self.agents]
     }
 
     /// Checks the form and builds the connection: `id` when it updates a saved
@@ -228,6 +233,7 @@ impl ConnectionForm {
         let mut conn = Connection::new(name, kind);
         conn.color = COLORS.into_iter().find(|c| c.eq_ignore_ascii_case(self.color)).map(String::from);
         conn.read_only = self.read_only;
+        conn.agents = Access::ALL.into_iter().find(|a| a.label() == self.agents);
         conn.group = self.group.clone();
         conn.masks = mask::parse(&self.masks)?;
         if let Some(id) = id {
@@ -247,12 +253,18 @@ pub enum Section {
     Masking,
     /// Group and read-only.
     Organize,
+    /// What AI agents may do.
+    Safety,
 }
 
 impl Section {
     /// The sections a driver shows, in order: a database file has no TLS or SSH.
     pub fn for_driver(driver: &str) -> &'static [Section] {
-        if driver == SQLITE { &[Section::Masking, Section::Organize] } else { &[Section::Security, Section::Ssh, Section::Masking, Section::Organize] }
+        if driver == SQLITE {
+            &[Section::Masking, Section::Organize, Section::Safety]
+        } else {
+            &[Section::Security, Section::Ssh, Section::Masking, Section::Organize, Section::Safety]
+        }
     }
 
     pub fn title(self) -> &'static str {
@@ -261,6 +273,7 @@ impl Section {
             Section::Ssh => "SSH tunnel",
             Section::Masking => "Masking",
             Section::Organize => "Organize",
+            Section::Safety => "Safety",
         }
     }
 }
@@ -307,6 +320,7 @@ impl ConnectionForm {
                     parts.push("read-only".into());
                 }
             }
+            Section::Safety => parts.push(format!("AI agents: {}", self.agents.to_lowercase())),
         }
         parts.join(" · ")
     }
@@ -321,8 +335,8 @@ impl ConnectionForm {
             }
             Section::Ssh => self.route == THROUGH_SSH,
             Section::Masking => !self.masks.trim().is_empty(),
-            // Its summary says all it holds.
-            Section::Organize => false,
+            // Their summaries say all they hold.
+            Section::Organize | Section::Safety => false,
         }
     }
 }
@@ -370,7 +384,8 @@ mod tests {
         (prod.color, prod.read_only, prod.group) = (Some("red".into()), true, Some("shop".into()));
         prod.masks = mask::parse("public.users.email, ssn").unwrap();
         let my = Connection::new("my".into(), Kind::Mysql(ServerSettings { port: 3307, ..ServerSettings::default() }));
-        for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })] {
+        let agents = Access::ALL.map(|a| Connection { agents: Some(a), ..my.clone() });
+        for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })].into_iter().chain(agents) {
             let back = ConnectionForm::from(&conn).to_connection(Some(&conn.id), "").unwrap();
             assert_eq!(format!("{back:?}"), format!("{conn:?}"));
         }
@@ -401,6 +416,8 @@ mod tests {
         assert_eq!(pg.summary(Section::Ssh, None), "Off");
         assert_eq!(pg.summary(Section::Masking, None), "Off");
         assert_eq!(pg.summary(Section::Organize, None), "No group");
+        assert_eq!(pg.summary(Section::Safety, None), "AI agents: same as settings");
+        assert_eq!(ConnectionForm { agents: "Read only", ..blank_pg() }.summary(Section::Safety, None), "AI agents: read only");
         let set = ConnectionForm {
             ssl_mode: "Require",
             trust: TRUST_NONE,
@@ -433,7 +450,7 @@ mod tests {
             assert!(form.customized(Section::Security), "{form:?}");
         }
         assert!(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }.customized(Section::Ssh));
-        assert_eq!(Section::for_driver(SQLITE), [Section::Masking, Section::Organize]);
+        assert_eq!(Section::for_driver(SQLITE), [Section::Masking, Section::Organize, Section::Safety]);
         assert!(ConnectionForm { masks: "users.".into(), ..blank_pg() }.customized(Section::Masking));
     }
 
