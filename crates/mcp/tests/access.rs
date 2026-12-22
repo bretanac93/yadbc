@@ -1,4 +1,8 @@
 //! Runs the server as a client does, changing what agents may do between calls.
+//!
+//! Not on Windows: the config folder there comes from the system, whatever the
+//! environment says, so the server would read the person's own connections.
+#![cfg(not(windows))]
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
