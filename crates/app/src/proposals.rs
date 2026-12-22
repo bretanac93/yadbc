@@ -384,12 +384,13 @@ impl Approved {
     /// (no rows), or done.
     pub fn end(mut self, rows: Option<u64>, error: Option<(&str, Option<&str>)>) {
         self.ending = Ending::Over;
-        let state = match (&error, rows) {
-            (Some(_), _) => State::Failed,
-            (None, None) => State::Canceled,
-            (None, Some(_)) => State::Succeeded,
+        let (state, detail, logged) = match (error, rows) {
+            (Some((message, code)), _) => (State::Failed, Some(message.into()), Some(activity::database_error(code))),
+            // A cancel can come too late for the server, or after some of the statements.
+            (None, None) => (State::Canceled, Some(STOPPED.into()), Some(STOPPED.into())),
+            (None, Some(_)) => (State::Succeeded, None, None),
         };
-        self.settle(state, error.map(|(message, _)| message.into()), error.map(|(_, code)| activity::database_error(code)), true);
+        self.settle(state, detail, logged, true);
     }
 
     fn settle(&self, state: State, detail: Option<String>, logged: Option<String>, named: bool) {
@@ -411,6 +412,7 @@ impl Drop for Approved {
 }
 
 const UNSENT: &str = "It didn't run.";
+const STOPPED: &str = "It was already running, so some of it may have taken effect.";
 const LOST: &str = "Its tab closed before the result came. It may have run.";
 
 #[cfg(test)]
@@ -744,6 +746,25 @@ mod tests {
         dispatch.arrived(&query);
         finish((approved, query));
         assert_eq!((files.state(&p).0, files.rows()), (State::Canceled, 3));
+    }
+
+    #[test]
+    fn a_run_canceled_too_late_is_not_said_to_have_done_nothing() {
+        let files = Files::new("cancel-half");
+        // Each statement is saved by itself, so the first one stays.
+        let p = files.propose("1", "delete from t where a = 1; insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select x from c");
+        let (approved, query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
+        for _ in 0..500 {
+            if files.rows() == 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        query.cancel();
+        finish((approved, query));
+        assert_eq!((files.state(&p), files.rows()), ((State::Canceled, Some(STOPPED.into())), 2));
+        assert_eq!(files.outcomes(2), [Outcome::Approved, Outcome::Canceled]);
+        assert!(files.log().contains(STOPPED));
     }
 
     #[cfg(unix)]
