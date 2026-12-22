@@ -7,7 +7,7 @@ pub(crate) mod structure;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use mysql_async::prelude::Queryable as _;
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
@@ -27,6 +27,8 @@ pub struct Mysql {
     conn: Arc<Mutex<Option<Conn>>>,
     /// The server's id for the connection, to cancel its query from another one.
     id: u32,
+    /// When it connected. Not an `Instant`, which can stop while the computer sleeps.
+    since: SystemTime,
     /// Kept to open more connections like this one (password included, in memory only).
     opts: Opts,
     /// The SSH forwarding the connections go through, kept open while any use it.
@@ -167,6 +169,7 @@ impl Mysql {
             });
             Ok(Mysql {
                 id,
+                since: SystemTime::now(),
                 conn,
                 gone,
                 owner: Some(owner),
@@ -217,7 +220,7 @@ impl Mysql {
         self.closed.store(true, Ordering::Relaxed);
         // Its socket goes with it.
         *conn = None;
-        kill(self.opts.clone(), self.id, self.tunnel.clone());
+        kill(self.opts.clone(), self.id, self.since, self.tunnel.clone());
     }
 
     pub(crate) fn interrupt(&self) -> Arc<Interrupt> {
@@ -294,17 +297,30 @@ impl Mysql {
                 // Nothing to undo, or nothing to undo it on.
                 return Err(result.err().map_or_else(|| CANCELED.into(), failure));
             };
+            // A stopped `explain analyze` succeeds, with part of the plan. Only
+            // work that's kept can be trusted to have finished.
+            let cut_short = turn.clock.late(true).filter(|_| !keep);
             let keep = keep && matches!(result, Ok(Some(_)));
-            let mut ended = Ok(());
-            if joins && !keep {
-                ended = conn.query_drop(step.undo()).await;
-            }
-            if ended.is_ok() {
-                let end = if joins { step.release() } else if keep { "commit".into() } else { "rollback".into() };
-                ended = conn.query_drop(end).await;
-            }
-            this.ask_state(conn).await;
+            let finish = async {
+                let mut ended = Ok(());
+                if joins && !keep {
+                    ended = conn.query_drop(step.undo()).await;
+                }
+                if ended.is_ok() {
+                    let end = if joins { step.release() } else if keep { "commit".into() } else { "rollback".into() };
+                    ended = conn.query_drop(end).await;
+                }
+                this.ask_state(conn).await;
+                ended
+            };
+            // A commit has no limit.
+            let ended = if keep && !joins { Some(finish.await) } else { turn.clock.clean_up(this.limit, finish).await };
+            let Some(ended) = ended else {
+                this.close(&mut slot);
+                return Err(failure(gone()));
+            };
             let value = match result {
+                Ok(Some(_)) if !turn.stopped() && let Some(late) = cut_short => return Err(late.to_string()),
                 Ok(Some(value)) if !turn.stopped() => value,
                 Ok(_) => return Err(CANCELED.into()),
                 Err(e) => return Err(failure(e)),
@@ -437,19 +453,25 @@ impl Mysql {
                     return Err(gone());
                 };
                 let answers = !result.as_ref().is_err_and(mysql_async::Error::is_fatal);
-                if began && answers {
-                    let _ = conn.query_drop("rollback").await;
-                }
-                if !answers {
-                    // Asking it for the state could take forever.
-                } else if result.is_err() || sink.unwanted() {
-                    this.ask_state(conn).await;
-                } else {
-                    track(&this.tx, conn);
+                let clean_up = async {
+                    if began && answers {
+                        let _ = conn.query_drop("rollback").await;
+                    }
+                    if !answers {
+                        // Asking it for the state could take forever.
+                    } else if result.is_err() || sink.unwanted() {
+                        this.ask_state(conn).await;
+                    } else {
+                        track(&this.tx, conn);
+                    }
+                };
+                let answered = this_turn.clock.clean_up(this.limit, clean_up).await.is_some();
+                if !answered {
+                    this.close(&mut slot);
                 }
                 this.tx.set_unsettled(false);
                 this_turn.end().await;
-                result
+                if answered { result } else { Err(gone()) }
             });
             sink.interrupted = result.as_ref().is_err_and(interrupted);
             let result = result.map_err(|e| this.note(e));
@@ -507,15 +529,19 @@ fn cell(c: &mysql_async::Column) -> Cell {
 }
 
 /// Ends connection `id` on the server, which rolls back and frees its locks. The
-/// server can't be reached now, so this goes on trying for a few minutes.
-fn kill(opts: Opts, id: u32, tunnel: Option<Arc<ssh::Tunnel>>) {
+/// server can't be reached now, so this goes on trying for a few minutes. If it
+/// restarted since the connection was opened, the id may be someone else's.
+fn kill(opts: Opts, id: u32, since: SystemTime, tunnel: Option<Arc<ssh::Tunnel>>) {
     const TRY_FOR: Duration = Duration::from_secs(5);
     RT.spawn(async move {
         let _tunnel = tunnel;
         for _ in 0..24 {
             let killed = tokio::time::timeout(TRY_FOR, async {
                 let mut conn = Conn::new(opts.clone()).await?;
-                conn.query_drop(format!("kill {id}")).await?;
+                let uptime: Option<(String, u64)> = conn.query_first("show global status like 'Uptime'").await?;
+                if same_server(uptime.map(|(_, seconds)| seconds), since) {
+                    conn.query_drop(format!("kill {id}")).await?;
+                }
                 conn.disconnect().await
             });
             match killed.await {
@@ -527,6 +553,11 @@ fn kill(opts: Opts, id: u32, tunnel: Option<Arc<ssh::Tunnel>>) {
             tokio::time::sleep(TRY_FOR).await;
         }
     });
+}
+
+/// Whether a server up for `uptime` seconds has been since `since`, for certain.
+fn same_server(uptime: Option<u64>, since: SystemTime) -> bool {
+    uptime.zip(since.elapsed().ok()).is_some_and(|(up, age)| up > age.as_secs())
 }
 
 /// Stops connection `id`'s query from a new connection, as MySQL wants.
@@ -543,4 +574,30 @@ fn tell(opts: Opts, sql: String, tunnel: Option<Arc<ssh::Tunnel>>) -> tokio::tas
             let _ = conn.disconnect().await;
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_restarted_server_isnt_told_to_kill() {
+        let ago = |s| SystemTime::now() - Duration::from_secs(s);
+        assert!(same_server(Some(100), ago(50)));
+        assert!(!same_server(Some(20), ago(50)), "restarted since");
+        assert!(!same_server(None, ago(50)), "it didn't say");
+        assert!(!same_server(Some(100), SystemTime::now() + Duration::from_secs(50)), "the computer's clock was changed");
+
+        let Some(my) = crate::tests::mysql() else { return };
+        RT.block_on(async {
+            let mut victim = Conn::new(my.opts.clone()).await.unwrap();
+            let wait = || tokio::time::sleep(Duration::from_secs(1));
+            kill(my.opts.clone(), victim.id(), SystemTime::UNIX_EPOCH, None);
+            wait().await;
+            victim.ping().await.expect("it's someone else's");
+            kill(my.opts.clone(), victim.id(), SystemTime::now(), None);
+            wait().await;
+            assert!(victim.ping().await.is_err());
+        });
+    }
 }

@@ -298,8 +298,10 @@ impl Pg {
             let step = Step::new();
             let result = this.limited(&turn, Some(&step.begin()), &sql).await;
             let end = if keep && result.is_ok() { step.release() } else { format!("{}; {}", step.undo(), step.release()) };
-            let ended = client.batch_execute(&end).await.map_err(pg_err);
-            result.and_then(|messages| ended.map(|()| messages))
+            match turn.clock.clean_up(this.limit, client.batch_execute(&end)).await {
+                Some(ended) => result.and_then(|messages| ended.map(|()| messages).map_err(pg_err)),
+                None => Err(turn.failure(close(client, &this.link).await, false)),
+            }
         })
         .await
         .map_err(|e| e.to_string())?
@@ -368,7 +370,7 @@ impl Pg {
         let (mut sink, events, turn) = Sink::new();
         let (client, connection, this_turn) = (self.client.clone(), self.turn.clone(), turn.clone());
         let (gone, interrupt) = (self.gone.clone(), self.interrupt());
-        let (stop, limit) = (interrupt.clone(), self.limit);
+        let (stop, limit, link) = (interrupt.clone(), self.limit, self.link.clone());
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
@@ -433,8 +435,8 @@ impl Pg {
                 .await;
                 drop(watch);
                 this_turn.end().await;
-                if began {
-                    let _ = client.batch_execute("rollback").await;
+                if began && this_turn.clock.clean_up(limit, client.batch_execute("rollback")).await.is_none() {
+                    close(&client, &link).await;
                 }
                 result
             });
@@ -477,6 +479,13 @@ impl Canceler {
             let _ = token.cancel_query(connector).await;
         })
     }
+}
+
+/// Closes a connection that stopped answering, and returns once it is, with the
+/// error that whatever runs there now gets.
+async fn close(client: &tokio_postgres::Client, link: &AbortHandle) -> String {
+    link.abort();
+    client.batch_execute("").await.err().map_or_else(String::new, pg_err)
 }
 
 /// Reads and writes for the connection until it closes, or until aborted.

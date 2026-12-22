@@ -42,8 +42,8 @@ struct Time {
 pub(crate) enum Late {
     /// It went over its limit, and the database was told to stop it.
     Stopped(Duration),
-    /// The database didn't, and the connection was closed. With the limit, if
-    /// that was why.
+    /// The database didn't stop it, or didn't answer after it, and the connection
+    /// was closed. With the limit, if that was why.
     GivenUp(Option<Duration>),
 }
 
@@ -87,6 +87,24 @@ impl Clock {
         }
     }
 
+    /// Waits for `work`, which undoes a run or asks what it left. None if the
+    /// database doesn't answer: then close the connection. Without a limit on
+    /// runs there's none here either.
+    pub(crate) async fn clean_up<T>(&self, limit: Option<Duration>, work: impl Future<Output = T>) -> Option<T> {
+        if limit.is_none() {
+            return Some(work.await);
+        }
+        let result = tokio::time::timeout(AGAIN * TRIES, work).await.ok();
+        if result.is_none() {
+            let mut time = self.time();
+            time.late = Some(match time.late {
+                Some(Late::Stopped(limit)) => Late::GivenUp(Some(limit)),
+                _ => Late::GivenUp(None),
+            });
+        }
+        result
+    }
+
     /// Whether the limit is what ended a run that failed. `interrupted`: the
     /// database says it was told to stop.
     pub(crate) fn late(&self, interrupted: bool) -> Option<Late> {
@@ -106,7 +124,7 @@ impl std::fmt::Display for Late {
                 if let Some(limit) = limit {
                     write!(f, "{} ", Late::Stopped(*limit))?;
                 }
-                f.write_str("The database didn't stop the run, so its connection was closed: it may or may not have taken effect.")
+                f.write_str("The database didn't answer, so its connection was closed: the run may or may not have taken effect.")
             }
         }
     }
@@ -346,24 +364,51 @@ mod tests {
         let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
         run(&session, "drop schema if exists yadbc_late cascade; create schema yadbc_late; create table yadbc_late.t (id int primary key)").unwrap();
         timeouts(&session, "yadbc_late.t", "select count(*) from pg_sleep(60)", "select 0 from pg_sleep(0.6)", "select generate_series(1, 1000000000000)");
-        gives_up(&session, &url, "yadbc_late.t", "select pg_sleep(60)");
         run(&session, "drop schema yadbc_late cascade").unwrap();
+    }
+
+    #[test]
+    fn pg_gives_up() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
+        run(&session, "drop schema if exists yadbc_frozen cascade; create schema yadbc_frozen; create table yadbc_frozen.t (id int primary key)").unwrap();
+        gives_up(&session, &url, "yadbc_frozen.t", "select pg_sleep(60)");
+        run(&session, "drop schema yadbc_frozen cascade").unwrap();
+    }
+
+    #[test]
+    fn pg_late_interrupts_miss() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
         late_interrupts_miss(&session, &url, "select 0 from pg_sleep({S})");
     }
+
+    /// `sleep` returns early instead of failing.
+    const MYSQL_SLOW: &str = "select count(*) from information_schema.collations a, information_schema.collations b, information_schema.collations c, information_schema.collations d";
 
     #[test]
     fn mysql_timeouts() {
         let Some(my) = crate::tests::mysql() else { return };
         let session = Session::Mysql(my);
         run(&session, "drop database if exists yadbc_late; create database yadbc_late; create table yadbc_late.t (id int primary key)").unwrap();
-        // `sleep` returns early instead of failing.
-        let slow = "select count(*) from information_schema.collations a, information_schema.collations b, information_schema.collations c, information_schema.collations d";
         let endless = "with recursive g(n) as (select 1 union all select n + 1 from g where n < 1000) select /*+ no_bnl() */ 1 from g a, g b, g c, g d";
-        timeouts(&session, "yadbc_late.t", slow, "select sleep(0.6)", endless);
-        let url = std::env::var("YADBC_TEST_MYSQL").unwrap();
-        gives_up(&session, &url, "yadbc_late.t", "select sleep(60)");
+        timeouts(&session, "yadbc_late.t", MYSQL_SLOW, "select sleep(0.6)", endless);
         run(&session, "drop database yadbc_late").unwrap();
-        late_interrupts_miss(&session, &url, "select sleep({S})");
+    }
+
+    #[test]
+    fn mysql_gives_up() {
+        let (Some(my), Ok(url)) = (crate::tests::mysql(), std::env::var("YADBC_TEST_MYSQL")) else { return };
+        let session = Session::Mysql(my);
+        run(&session, "drop database if exists yadbc_frozen; create database yadbc_frozen; create table yadbc_frozen.t (id int primary key)").unwrap();
+        gives_up(&session, &url, "yadbc_frozen.t", MYSQL_SLOW);
+        run(&session, "drop database yadbc_frozen").unwrap();
+    }
+
+    #[test]
+    fn mysql_late_interrupts_miss() {
+        let (Some(my), Ok(url)) = (crate::tests::mysql(), std::env::var("YADBC_TEST_MYSQL")) else { return };
+        late_interrupts_miss(&Session::Mysql(my), &url, "select sleep({S})");
     }
 
     /// Carries connections to the server of a test URL, and can fail like a network.
@@ -373,6 +418,8 @@ mod tests {
         frozen: Arc<AtomicBool>,
         /// New connections wait this many milliseconds.
         delay: Arc<AtomicU64>,
+        /// It freezes by itself once a client sends this.
+        freeze_at: Arc<Mutex<Option<&'static [u8]>>>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -392,19 +439,24 @@ mod tests {
             let url = format!("{start}@{}{rest}", listener.local_addr().unwrap());
             let (frozen, delay) = (Arc::<AtomicBool>::default(), Arc::<AtomicU64>::default());
             let (is_frozen, delays) = (frozen.clone(), delay.clone());
+            let freeze_at = Arc::<Mutex<Option<&'static [u8]>>>::default();
+            let trigger = freeze_at.clone();
             let task = RT.spawn(async move {
                 while let Ok((client, _)) = listener.accept().await {
-                    let (server, frozen) = (server.clone(), is_frozen.clone());
+                    let (server, frozen, trigger) = (server.clone(), is_frozen.clone(), trigger.clone());
                     let delay = Duration::from_millis(delays.load(Ordering::Relaxed));
                     tokio::spawn(async move {
                         tokio::time::sleep(delay).await;
                         let (from_client, to_client) = client.into_split();
                         let (from_server, to_server) = tokio::net::TcpStream::connect(&server).await.unwrap().into_split();
                         for (mut from, mut to) in [(from_client, to_server), (from_server, to_client)] {
-                            let frozen = frozen.clone();
+                            let (frozen, trigger) = (frozen.clone(), trigger.clone());
                             tokio::spawn(async move {
                                 let mut buffer = [0; 4096];
                                 while let Ok(n @ 1..) = from.read(&mut buffer).await {
+                                    if trigger.lock().unwrap().is_some_and(|at| buffer[..n].windows(at.len()).any(|w| w == at)) {
+                                        frozen.store(true, Ordering::Relaxed);
+                                    }
                                     while frozen.load(Ordering::Relaxed) {
                                         tokio::time::sleep(Duration::from_millis(20)).await;
                                     }
@@ -417,20 +469,22 @@ mod tests {
                     });
                 }
             });
-            Self { url, frozen, delay, task }
+            Self { url, frozen, delay, freeze_at, task }
         }
 
         fn connect(&self, like: &Session) -> Session {
             match like {
                 Session::Pg(_) => Session::Pg(RT.block_on(crate::Pg::connect_url(&self.url)).unwrap()),
-                _ => Session::Mysql(RT.block_on(crate::Mysql::connect_url(&self.url)).unwrap()),
+                // Or it goes around this, through the socket of a server on this computer.
+                _ => Session::Mysql(RT.block_on(crate::Mysql::connect_url(&format!("{}?prefer_socket=false", self.url))).unwrap()),
             }
         }
     }
 
     /// A network that stops carrying anything, without closing: whatever runs
     /// then ends, says it doesn't know what happened, and leaves no locks behind.
-    /// `t` is an empty table with a key `id`, and `slow` takes a minute.
+    /// `t` is an empty table with a key `id`, and `slow` takes a minute, or fails
+    /// if it's stopped.
     fn gives_up(direct: &Session, url: &str, t: &str, slow: &str) {
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum During {
@@ -439,15 +493,29 @@ mod tests {
             Save,
             /// Before its savepoint.
             SaveStart,
+            /// Once the save was stopped, before it's undone.
+            Undo,
+            /// Once the query was stopped, before MySQL says what became of the transaction.
+            Check,
         }
-        let proxy = Proxy::to(url);
-        for during in [During::Query, During::Canceled, During::Save, During::SaveStart] {
+        let mysql = matches!(direct, Session::Mysql(_));
+        let all = [During::Query, During::Canceled, During::Save, During::SaveStart, During::Undo, During::Check];
+        let ends = &|id: usize, during: During| {
+            let proxy = Proxy::to(url);
             // Only a cancel ends it before the limit.
             let limit = if during == During::Canceled { Duration::from_secs(600) } else { LIMIT };
             let session = proxy.connect(direct).with_timeout(Some(limit));
-            run(&session, &format!("begin; insert into {t} (id) values (1)")).unwrap();
+            run(&session, &format!("begin; insert into {t} (id) values ({id})")).unwrap();
             let freeze = || proxy.frozen.store(true, Ordering::Relaxed);
+            *proxy.freeze_at.lock().unwrap() = match during {
+                During::Undo => Some(b"rollback to"),
+                // A ping.
+                During::Check => Some(&[1, 0, 0, 0, 14]),
+                _ => None,
+            };
             let error = match during {
+                During::Check => RT.block_on(collect(session.query(slow.into()))).err(),
+                During::Undo => RT.block_on(session.apply(vec![slow.into()])).err(),
                 During::Query | During::Canceled => {
                     let query = session.query(slow.into());
                     std::thread::sleep(LIMIT / 2);
@@ -470,6 +538,7 @@ mod tests {
                     saving.join().unwrap().err()
                 }
             };
+            *proxy.freeze_at.lock().unwrap() = None;
             let error = error.unwrap();
             assert!(error.contains("may or may not have taken effect"), "{during:?}: {error}");
             assert_eq!((session.is_closed(), session.transaction().state), (true, TxState::Lost), "{during:?}");
@@ -477,11 +546,21 @@ mod tests {
             proxy.frozen.store(false, Ordering::Relaxed);
             let again = RT.block_on(session.with_timeout(None).fork()).unwrap();
             assert_eq!(run(&again, "select 1").unwrap().rows(), 1);
-            if matches!(direct, Session::Mysql(_)) {
+            if mysql {
                 // The lost transaction had a lock on this key, and a minute to go.
                 let other = RT.block_on(direct.fork()).unwrap().with_timeout(Some(Duration::from_secs(20)));
-                run(&other, &format!("insert into {t} (id) values (1); delete from {t} where id = 1")).unwrap_or_else(|e| panic!("{during:?}: {e}"));
+                run(&other, &format!("insert into {t} (id) values ({id}); delete from {t} where id = {id}")).unwrap_or_else(|e| panic!("{during:?}: {e}"));
             }
+        };
+        std::thread::scope(|s| {
+            for (id, during) in all.into_iter().take(if mysql { 6 } else { 5 }).enumerate() {
+                s.spawn(move || ends(id, during));
+            }
+        });
+        if !mysql {
+            // Postgres goes on with the statements, and their locks, until they're done.
+            let holders = format!("select pid from pg_locks where relation = '{t}'::regclass and pid <> pg_backend_pid()");
+            run(direct, &format!("select pg_terminate_backend(pid) from ({holders}) p")).unwrap();
         }
     }
 
