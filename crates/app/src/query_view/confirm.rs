@@ -189,7 +189,7 @@ impl QueryView {
             .children(title.map(|t| div().id("confirm-title").test_support().font_weight(FontWeight::MEDIUM).child(t)))
             .children(warning(unfiltered).map(|w| div().child(w)))
             .when(matches!(act, Act::Explain), |text| {
-                text.child("The database runs the statement to measure it, then rolls it back. Sequences, and anything outside the database, stay changed.")
+                text.child("The database may run the statement to measure it, and then rolls it back. Sequences, and anything outside the database, stay changed.")
             })
             .children(failed.map(|e| div().text_color(cx.theme().danger).child(e)));
         Some(
