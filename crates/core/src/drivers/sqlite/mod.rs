@@ -4,7 +4,7 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::thread;
 
@@ -89,7 +89,8 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
             use rusqlite::types::ValueRef::*;
             let conn = conn?;
             let sql_read = (!masks.is_empty()).then(|| Statement::read(&sql));
-            let mut seen: Option<Seen> = None;
+            let mut origins: Option<Origins> = None;
+            let mut loaded = false;
             let mut batch = rusqlite::Batch::new(&conn, &sql);
             let (mut last, mut any_columns) = (0u64, false);
             while let Some(mut stmt) = batch.next()? {
@@ -99,15 +100,15 @@ pub(crate) fn sqlite_query(path: String, sql: String, read_only: bool, masks: Ar
                 let n = stmt.column_count();
                 if n > 0 {
                     any_columns = true;
-                    // Again after a statement that changed the schema: the next one may read it.
-                    if sql_read.is_some() {
-                        let version = schema_version(&conn);
-                        if seen.as_ref().is_none_or(|s| s.version.is_err() || s.version != version) {
-                            let origins = Origins::load(&conn, &masks).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
-                            seen = Some(Seen { version, origins });
-                        }
+                    // Again before each statement of a script that changes the schema. SQLite's
+                    // `schema_version` can't tell when: a rollback takes it back.
+                    if let Some(read) = &sql_read
+                        && (!loaded || read.changes_schema())
+                    {
+                        origins = Origins::load(&conn, &masks).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+                        loaded = true;
                     }
-                    let origins = seen.as_ref().and_then(|s| s.origins.as_ref());
+                    let origins = origins.as_ref();
                     let masked = sql_read.as_ref().map_or_else(Vec::new, |read| {
                         let trusted = origins.is_some_and(|o| !holds_union(&read.words, &o.unions));
                         let columns: Vec<_> = stmt.columns_with_metadata().map(|c| (c.name().to_string(), origin(&c).filter(|_| trusted))).collect();
@@ -199,21 +200,9 @@ pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
     .map_err(|e| other(e.to_string()))?
 }
 
-/// What was read of the database, and its schema's version then.
-struct Seen {
-    version: rusqlite::Result<[i64; 2]>,
-    /// `None` when that failed.
-    origins: Option<Origins>,
-}
-
-/// Changes with any change to the tables or views, temporary ones included.
-fn schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<[i64; 2]> {
-    let of = |db: &str| conn.query_row(&format!("pragma {db}.schema_version"), [], |r| r.get(0));
-    Ok([of("main")?, of("temp")?])
-}
-
-/// What's known of the main database's columns, and the views that hold a union:
-/// SQLite gives a union's columns the origins of its first query alone.
+/// What's known of the main database's columns and the connection's temporary ones,
+/// and the views that hold a union: SQLite gives a union's columns the origins of
+/// its first query alone.
 struct Origins {
     known: Known<Name>,
     unions: HashSet<String>,
@@ -222,37 +211,41 @@ struct Origins {
 impl Origins {
     fn load(conn: &rusqlite::Connection, rules: &Arc<[Rule]>) -> rusqlite::Result<Self> {
         let mut catalog = Catalog::new(rules, true);
-        let list = |kind: &str| -> rusqlite::Result<Vec<(String, String)>> {
-            let mut stmt = conn.prepare("select name, coalesce(sql, '') from main.sqlite_master where type = ?1")?;
+        let list = |db: &str, kind: &str| -> rusqlite::Result<Vec<(String, String)>> {
+            let mut stmt = conn.prepare(&format!("select name, coalesce(sql, '') from {db}.sqlite_master where type = ?1"))?;
             stmt.query_map([kind], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
         };
-        let mut columns = conn.prepare("select name from pragma_table_xinfo(?1, 'main')")?;
-        for table in list("table")?.into_iter().map(|(name, _)| name).chain(["sqlite_master".into()]) {
-            // A table whose extension isn't loaded can't be read; its columns stay unknown.
-            let Ok(names) = columns.query_map([&table], |r| r.get::<_, String>(0)).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>) else { continue };
-            for column in names.iter().map(String::as_str).chain(["rowid"]) {
-                catalog.column("main", &table, column, mask::name("main", &table, column));
+        let mut columns = conn.prepare("select name from pragma_table_xinfo(?1, ?2)")?;
+        let mut views = vec![];
+        for (db, own) in [("main", "sqlite_master"), ("temp", "sqlite_temp_master")] {
+            for table in list(db, "table")?.into_iter().map(|(name, _)| name).chain([own.into()]) {
+                // A table whose extension isn't loaded can't be read; its columns stay unknown.
+                let Ok(names) = columns.query_map([table.as_str(), db], |r| r.get::<_, String>(0)).and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>) else { continue };
+                for column in names.iter().map(String::as_str).chain(["rowid"]) {
+                    catalog.column(db, &table, column, mask::name(db, &table, column));
+                }
             }
+            views.extend(list(db, "view")?.into_iter().map(|(name, sql)| (db, mask::words(&sql), name, sql)));
         }
-        let views: Vec<_> = list("view")?.into_iter().map(|(name, sql)| (mask::words(&sql), name, sql)).collect();
         let mut unions = HashSet::new();
         // Views over one of those hold it too.
-        while let Some((_, name, _)) = views.iter().find(|(words, name, _)| !unions.contains(&name.to_lowercase()) && holds_union(words, &unions)) {
+        while let Some((_, _, name, _)) = views.iter().find(|(_, words, name, _)| !unions.contains(&name.to_lowercase()) && holds_union(words, &unions)) {
             unions.insert(name.to_lowercase());
         }
-        let mut origins = HashMap::new();
-        for (words, view, sql) in &views {
+        // In the order the catalog is given the views, which is how it numbers them.
+        let mut origins = vec![];
+        for (db, words, view, sql) in &views {
             // One that no longer works can't be queried either.
-            let Ok(stmt) = conn.prepare(&format!("select * from main.{}", crate::Dialect::SQLITE.ident(view))) else { continue };
+            let Ok(stmt) = conn.prepare(&format!("select * from {db}.{}", crate::Dialect::SQLITE.ident(view))) else { continue };
             let trusted = !holds_union(words, &unions);
-            catalog.view("main", view, Some(sql));
+            catalog.view(db, view, Some(sql));
             for c in stmt.columns_with_metadata() {
-                catalog.column("main", view, c.name(), mask::name("main", view, c.name()));
+                catalog.column(db, view, c.name(), mask::name(db, view, c.name()));
             }
-            origins.insert(sql.clone(), stmt.columns_with_metadata().map(|c| origin(&c).filter(|_| trusted)).collect::<Vec<_>>());
+            origins.push(stmt.columns_with_metadata().map(|c| origin(&c).filter(|_| trusted)).collect::<Vec<_>>());
         }
-        while let Some((i, sql)) = catalog.next_view() {
-            catalog.resolve(i, origins.get(&sql).cloned().ok_or(()));
+        while let Some((i, _)) = catalog.next_view() {
+            catalog.resolve(i, Ok(std::mem::take(&mut origins[i])));
         }
         Ok(Self { known: catalog.finish(), unions })
     }

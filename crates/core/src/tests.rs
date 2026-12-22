@@ -498,6 +498,24 @@ fn sqlite_masks_what_reads_a_table_under_a_masked_view() {
 }
 
 #[test]
+fn sqlite_masks_views_made_and_remade_by_a_script() {
+    let (path, plain) = sqlite_file("masks-remade");
+    RT.block_on(plain.apply(vec!["create table users (id int, email text); insert into users values (1, 'ana@example.com')".into()])).unwrap();
+    let session = with_masks(&plain, "address");
+    // The schema's version is the same both times.
+    let script = "begin; create view v as select id as other from users; select other as x from v; rollback;
+        begin; create view v as select email as address from users; select address as x from v; rollback";
+    assert_eq!(masked_in(&session, script), [[false], [true]]);
+    let script = "create temp view contacts as select email as address, id from users; select address as x, id as y from contacts";
+    assert_eq!(masked_in(&session, script), [[true, false]]);
+    // The same text, reading another table of that name.
+    let script = "create view main.v as select e as c from t; create temp table t (e text); create temp view v as select e as c from t; select c as x from temp.v; select c as x from main.v";
+    RT.block_on(plain.apply(vec!["create table t (e text)".into()])).unwrap();
+    assert_eq!(masked_in(&with_masks(&plain, "temp.t.e"), script), [[true], [false]]);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
 fn mysql_masks_columns() {
     let Some(my) = mysql() else { return };
     let plain = Session::Mysql(my);

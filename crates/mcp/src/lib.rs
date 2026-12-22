@@ -236,8 +236,11 @@ const CANCELED: &str = "Canceled.";
 /// Waits for `query` and gives its results as JSON, each with up to `max` rows.
 fn answer(query: &Query, max: usize) -> Result<String, String> {
     let (mut results, mut stopped) = (Vec::<ResultSet>::new(), false);
+    let mut left_out = false;
     while let Ok(ev) = query.events.recv_blocking() {
         match ev {
+            // Already on its way when we stopped.
+            Event::Columns(_) if stopped => left_out = true,
             Event::Columns(rs) => results.push(rs),
             Event::Rows(chunk) => {
                 let Some(last) = results.last_mut() else { continue };
@@ -261,7 +264,10 @@ fn answer(query: &Query, max: usize) -> Result<String, String> {
             Event::Error { message, .. } => return Err(message),
         }
     }
-    let results: Vec<Value> = results.iter().map(|rs| result(rs, max)).collect();
+    let mut results: Vec<Value> = results.iter().map(|rs| result(rs, max)).collect();
+    if left_out && let Some(last) = results.last_mut() {
+        last["later_results"] = json!("Left out: this result reached max_rows.");
+    }
     serde_json::to_string(&results).map_err(|e| e.to_string())
 }
 
@@ -442,7 +448,7 @@ fn tools(guard: Guard) -> Value {
     let run = |description: &str, read_only: bool| {
         json!({
             "name": "run_query",
-            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), more_rows when cut at max_rows, and masked: the columns whose values the person hid, given as {}.", mask::PLACEHOLDER),
+            "description": format!("{description} Returns JSON: a list of results, each with columns and rows (null for SQL NULL), more_rows when cut at max_rows, later_results when results after it were left out, and masked: the columns whose values the person hid, given as {}.", mask::PLACEHOLDER),
             "inputSchema": {"type": "object", "properties": {
                 "connection": connection,
                 "sql": {"type": "string"},
@@ -515,6 +521,8 @@ mod tests {
         assert_eq!(run("u.email", sql, 9), Ok(hidden));
         assert_eq!(run("", sql, 1), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"]], "more_rows": true}])));
         assert_eq!(run("", "select id from u where id > 9", 9), Ok(json!([{"columns": ["id"], "rows": []}])));
+        let cut = json!([{"columns": ["id"], "rows": [["1"]], "more_rows": true, "later_results": "Left out: this result reached max_rows."}]);
+        assert_eq!(run("", "select id from u; select email from u", 1), Ok(cut));
         assert!(run("", "select nope from u", 9).is_err());
         std::fs::remove_file(&path).unwrap();
     }

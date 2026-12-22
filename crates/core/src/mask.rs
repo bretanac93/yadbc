@@ -204,11 +204,13 @@ pub(crate) fn changes_role(sql: &str, words: &HashSet<String>) -> bool {
     if !["role", "authorization", "session_authorization"].iter().any(|w| has(w)) {
         return false;
     }
-    // Not the `role` column in `update users set role = 'admin'`.
+    // Not the `role` column in `update users set role = 'admin'`, unless a comment
+    // could be keeping the words of a switch apart.
+    let comment = sql.contains("--") || sql.contains("/*");
     let sql = sql.to_lowercase();
     let tokens: Vec<&str> = sql.split_whitespace().collect();
     let switches = |t: &[&str]| t[0].ends_with("set") && (["local", "session"].contains(&t[1]) || (["role", "authorization"].contains(&t[1]) && !t[2].starts_with('=')));
-    has("set_config") || (has("set") && (!has("update") || tokens.windows(3).any(switches)))
+    has("set_config") || (has("set") && (comment || !has("update") || tokens.windows(3).any(switches)))
 }
 
 fn changes_schema(words: &HashSet<String>) -> bool {
@@ -570,7 +572,7 @@ mod tests {
     #[test]
     fn switching_roles_is_told_from_a_column_named_role() {
         let switches = |sql: &str| changes_role(sql, &words(sql));
-        for sql in ["set role a", "begin; SET LOCAL ROLE a", "set role = 'a'", "/* x */ set session authorization a", "select set_config('role', 'a', true)", "update t set x = 1; set role a"] {
+        for sql in ["set role a", "begin; SET LOCAL ROLE a", "set role = 'a'", "/* x */ set session authorization a", "select set_config('role', 'a', true)", "update t set x = 1; set role a", "SET /* update */ LOCAL ROLE x", "set -- update\nrole x"] {
             assert!(switches(sql), "{sql}");
         }
         for sql in ["update users set role = 'admin'", "update users set role='admin' where id = 1", "select role from users", "set search_path to a"] {
