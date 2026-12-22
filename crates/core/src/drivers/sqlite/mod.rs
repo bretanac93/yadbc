@@ -64,6 +64,9 @@ impl Sqlite {
                 this.track(conn);
                 result
             });
+            // Closes the file if this was the last use of it, before saying it's done:
+            // Windows won't delete an open one.
+            drop(this);
             // The error's offset counts from the statement being prepared: the rest of `sql`.
             let at = match &result {
                 Err(rusqlite::Error::SqlInputError { offset, sql: rest, .. }) => {

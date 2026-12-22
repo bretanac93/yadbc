@@ -183,6 +183,17 @@ mod tests {
         }
         assert_eq!((state(a), ids(a).len()), (TxState::AutoCommit, 2), "and works again");
 
+        // Several statements at once inside it, all of them or up to a failing one.
+        transact(TxCommand::Begin).unwrap();
+        let script = format!("insert into {t} (id) values (3); select 1 as one; select id from {t}");
+        assert_eq!(run(a, &script).unwrap().rows(), 3);
+        assert_eq!((state(a), ids(&b).len()), (TxState::Open, 2));
+        assert!(run(a, &format!("insert into {t} (id) values (4); select * from nope; insert into {t} (id) values (5)")).is_err());
+        let after = if matches!(a, Session::Pg(_)) { TxState::Failed } else { TxState::Open };
+        assert_eq!(state(a), after);
+        transact(TxCommand::Rollback).unwrap();
+        assert_eq!((state(a), ids(a).len()), (TxState::AutoCommit, 2));
+
         // Stopping a query: interrupted, or its rows left unread.
         let stopped = |stop: fn(&crate::Query)| {
             transact(TxCommand::Begin).unwrap();
@@ -227,6 +238,7 @@ mod tests {
         let other = RT.block_on(session.fork()).unwrap();
         drop(session);
         assert!(run(&other, "select * from later").is_err());
+        drop(other);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

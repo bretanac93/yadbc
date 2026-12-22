@@ -346,6 +346,15 @@ mod tests {
         assert!(connect(Trust::System).is_err());
         connect(Trust::CaFile(ca)).expect("pinned self-signed cert");
         connect(Trust::Insecure).expect("insecure accepts anything");
+        // The transaction's state and cancel work through TLS too.
+        let session = Session::Pg(RT.block_on(Pg::connect(config.clone(), &Trust::Insecure)).unwrap());
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        assert_eq!(session.transaction().state, TxState::Open);
+        let slow = session.query("select pg_sleep(30)".into());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        slow.cancel();
+        assert_eq!(RT.block_on(crate::schema::collect(slow)).err().as_deref(), Some("canceled"));
+        assert_eq!(session.transaction().state, TxState::Failed);
         assert!(connect(Trust::CaFile("/nonexistent.pem".into())).unwrap_err().contains("CA file"));
     }
 }

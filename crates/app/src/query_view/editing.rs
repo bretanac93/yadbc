@@ -115,10 +115,11 @@ impl QueryView {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
                     this.run(Run::Browse, window, cx);
-                    this.notice = Some(Ok(format!("Saved {} {}.", count, if count == 1 { "row" } else { "rows" })));
+                    this.notice = Some(Ok(format!("Saved {} {}{}", count, if count == 1 { "row" } else { "rows" }, this.saved_where())));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
+                    this.follow_transaction(false, cx);
                     this.notice = Some(Err(format!("Nothing saved: {e}")));
                     cx.notify();
                 }

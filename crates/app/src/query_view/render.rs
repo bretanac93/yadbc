@@ -44,6 +44,7 @@ impl Render for QueryView {
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
             )
             .child(div().flex_1())
+            .children(self.render_transaction(cx))
             .child(
                 Button::new("vim")
                     .xsmall()
@@ -65,7 +66,7 @@ impl Render for QueryView {
         let error = self.exec.error().is_some();
         // Frame-time overlay for performance checks: YADBC_FPS=1.
         let fps = std::env::var_os("YADBC_FPS").is_some().then(|| gpui_fps::fps_monitor(window, cx));
-        v_flex()
+        self.on_transaction_actions(v_flex(), cx)
             .size_full()
             .text_sm()
             .on_action(cx.listener(|this, _: &RunStatement, window, cx| this.run(Run::Editor { current: true }, window, cx)))
@@ -85,6 +86,7 @@ impl Render for QueryView {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.render_transaction_notice(cx))
             .child({
                 let editor = v_flex()
                     .size_full()

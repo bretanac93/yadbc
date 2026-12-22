@@ -127,7 +127,11 @@ pub fn render(update: &Update, cx: &mut Context<crate::Shell>) -> impl IntoEleme
                 .primary()
                 .small()
                 .label("Update and restart")
-                .on_click(cx.listener(|shell, _, _, cx| install(shell, cx)))
+                .on_click(cx.listener(|shell, _, window, cx| {
+                    if shell.can_quit(window, cx) {
+                        install(shell, cx);
+                    }
+                }))
                 .into_any_element(),
         ),
         Update::Available { how: Install::Managed(command), .. } => {
@@ -140,10 +144,15 @@ pub fn render(update: &Update, cx: &mut Context<crate::Shell>) -> impl IntoEleme
                     .primary()
                     .small()
                     .label("Restart now")
-                    .on_click(move |_, _, cx| match update::spawn_detached(&mut std::process::Command::new(&restart)) {
-                        Ok(()) => cx.quit(),
-                        Err(e) => crate::report(format!("couldn't restart {}: {e}", restart.display())),
-                    })
+                    .on_click(cx.listener(move |shell, _, window, cx| {
+                        if !shell.can_quit(window, cx) {
+                            return;
+                        }
+                        match update::spawn_detached(&mut std::process::Command::new(&restart)) {
+                            Ok(()) => cx.quit(),
+                            Err(e) => crate::report(format!("couldn't restart {}: {e}", restart.display())),
+                        }
+                    }))
                     .into_any_element(),
             )
         }
