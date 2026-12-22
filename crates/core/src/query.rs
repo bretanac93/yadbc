@@ -59,11 +59,20 @@ impl Interrupt {
         }
     }
 
-    /// Closes a connection that doesn't answer. MySQL's has nothing reading it
-    /// but the run itself, which ends; SQLite always answers.
+    pub(crate) fn can_give_up(&self) -> bool {
+        !matches!(self, Interrupt::Sqlite(_))
+    }
+
+    /// Closes a connection that doesn't answer. MySQL's is closed by the run,
+    /// which has it, but the server could go on with the statement, and keep its
+    /// locks, long after. SQLite always answers.
+    ///
+    /// Only for one that [can be given up on](Self::can_give_up).
     pub(crate) fn give_up(&self) {
-        if let Interrupt::Pg(canceler) = self {
-            canceler.disconnect();
+        match self {
+            Interrupt::Pg(canceler) => canceler.disconnect(),
+            Interrupt::Mysql(opts, id) => crate::drivers::mysql::kill(opts.clone(), *id),
+            Interrupt::Sqlite(_) | Interrupt::None => {}
         }
     }
 }
@@ -117,7 +126,7 @@ impl Turn {
     }
 
     /// Stops reading rows, or waiting for the turn.
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if matches!(*self.stage(), Stage::Waiting) {
             self.left.notify_one();
@@ -146,6 +155,7 @@ impl Query {
     pub fn cancel(&self) {
         self.turn.stop();
         self.turn.interrupt(&self.interrupt);
+        self.turn.clock.cancel();
     }
 
     /// Drops the rows still to come, letting the database finish: it ends as
@@ -235,13 +245,12 @@ impl Sink {
     pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>) {
         self.flush();
         let ev = match result {
+            // Whether or not it was canceled, nobody knows what it did.
+            Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None },
             _ if self.stopped() => Event::Canceled,
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
-            Err(message) => match self.turn.clock.late(self.interrupted) {
-                Some(Late::Stopped(after)) => Event::TimedOut { after },
-                Some(late) => Event::Error { message: late.to_string(), at: None },
-                None => Event::Error { message, at },
-            },
+            Err(_) if let Some(Late::Stopped(after)) = self.turn.clock.late(self.interrupted) => Event::TimedOut { after },
+            Err(message) => Event::Error { message, at },
         };
         let _ = self.tx.send_blocking(ev);
     }

@@ -270,11 +270,10 @@ impl Pg {
                 // Several statements in one simple query run as a single transaction,
                 // and roll back together on error, leaving the connection clean.
                 let sql = if keep { sql } else { format!("{sql};\nrollback") };
-                return this.limited(&turn, &sql).await;
+                return this.limited(&turn, None, &sql).await;
             }
             let step = Step::new();
-            client.batch_execute(&step.begin()).await.map_err(pg_err)?;
-            let result = this.limited(&turn, &sql).await;
+            let result = this.limited(&turn, Some(&step.begin()), &sql).await;
             let end = if keep && result.is_ok() { step.release() } else { format!("{}; {}", step.undo(), step.release()) };
             let ended = client.batch_execute(&end).await.map_err(pg_err);
             result.and_then(|messages| ended.map(|()| messages))
@@ -283,10 +282,17 @@ impl Pg {
         .map_err(|e| e.to_string())?
     }
 
-    /// Runs `sql` within the time limit. Nothing after it is stopped.
-    async fn limited(&self, turn: &Arc<Turn>, sql: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, String> {
+    /// Runs `first`, if any, and then `sql` within the time limit. Nothing after
+    /// them is stopped.
+    async fn limited(&self, turn: &Arc<Turn>, first: Option<&str>, sql: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, String> {
         let watch = timeout::watch(turn, &Arc::new(Interrupt::Pg(Box::new(self.canceler()))), self.limit);
-        let result = self.client.simple_query(sql).await;
+        let result = async {
+            if let Some(first) = first {
+                self.client.batch_execute(first).await?;
+            }
+            self.client.simple_query(sql).await
+        }
+        .await;
         drop(watch);
         turn.end().await;
         result.map_err(|e| turn.clock.late(interrupted(&e)).map_or_else(|| pg_err(e), |late| late.to_string()))

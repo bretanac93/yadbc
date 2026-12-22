@@ -23,7 +23,8 @@ use crate::{auth, ssh, timeout};
 /// An open MySQL connection. Cheap to clone; queries run one at a time.
 #[derive(Clone)]
 pub struct Mysql {
-    conn: Arc<Mutex<Conn>>,
+    /// None once it was given up on, which closed it.
+    conn: Arc<Mutex<Option<Conn>>>,
     /// The server's id for the connection, to cancel its query from another one.
     id: u32,
     /// Kept to open more connections like this one (password included, in memory only).
@@ -60,7 +61,7 @@ fn interrupted(e: &mysql_async::Error) -> bool {
     matches!(e, mysql_async::Error::Server(s) if [1317, 1028].contains(&s.code))
 }
 
-/// The connection is closed, or is in the middle of an answer that won't come.
+/// What a run gets once the connection was given up on.
 fn gone() -> mysql_async::Error {
     mysql_async::Error::Io(std::io::Error::new(std::io::ErrorKind::NotConnected, "The connection was lost.").into())
 }
@@ -154,7 +155,7 @@ impl Mysql {
             track(&tx, &conn);
             Ok(Mysql {
                 id: conn.id(),
-                conn: Arc::new(Mutex::new(conn)),
+                conn: Arc::new(Mutex::new(Some(conn))),
                 opts,
                 tunnel: None,
                 password_command: None,
@@ -196,6 +197,14 @@ impl Mysql {
         self.closed.load(Ordering::Relaxed)
     }
 
+    /// Closes a connection that stopped answering, before anything else gets a
+    /// turn on it.
+    fn close(&self, conn: &mut Option<Conn>) {
+        self.closed.store(true, Ordering::Relaxed);
+        // Its socket goes with it.
+        *conn = None;
+    }
+
     fn interrupt(&self) -> Arc<Interrupt> {
         Arc::new(Interrupt::Mysql(self.opts.clone(), self.id))
     }
@@ -235,28 +244,37 @@ impl Mysql {
         let this = self.clone();
         RT.spawn(async move {
             let turn = Arc::<Turn>::default();
-            let mut conn = turn.wait(&this.conn).await.ok_or("canceled")?;
-            if this.is_closed() {
-                return Err(err(gone()));
-            }
+            let mut slot = turn.wait(&this.conn).await.ok_or("canceled")?;
+            let Some(conn) = slot.as_mut() else { return Err(err(gone())) };
             // `start transaction` would commit the one that's open.
             let now = this.tx.get();
             before.check_same(&now)?;
             let (joins, step) = (now.holds_writes(), Step::new());
-            conn.query_drop(if joins { step.begin() } else { "start transaction".into() }).await.map_err(|e| this.note(e))?;
             let watch = timeout::watch(&turn, &this.interrupt(), this.limit);
-            let result = turn.clock.unless_given_up(work(&mut conn)).await;
+            let mut began = false;
+            let result = turn
+                .clock
+                .unless_given_up(async {
+                    conn.query_drop(if joins { step.begin() } else { "start transaction".into() }).await?;
+                    began = true;
+                    work(conn).await
+                })
+                .await;
             drop(watch);
             // Nothing after the work is stopped, the commit least of all.
             turn.end().await;
-            let result = result.unwrap_or_else(|| Err(gone()));
-            if result.as_ref().is_err_and(mysql_async::Error::is_fatal) {
-                // Nothing to undo on, or to ask.
+            let result = result.unwrap_or_else(|| {
+                this.close(&mut slot);
+                Err(gone())
+            });
+            let Some(conn) = slot.as_mut().filter(|_| began && !result.as_ref().is_err_and(mysql_async::Error::is_fatal)) else {
+                // Nothing to undo, or nothing to undo it on.
                 return result.map_err(|e| {
+                    let stopped = interrupted(&e);
                     let message = this.note(e);
-                    turn.clock.late(false).map_or(message, |late| late.to_string())
+                    turn.clock.late(stopped).map_or(message, |late| late.to_string())
                 });
-            }
+            };
             let keep = keep && result.is_ok();
             let mut ended = Ok(());
             if joins && !keep {
@@ -266,7 +284,7 @@ impl Mysql {
                 let end = if joins { step.release() } else if keep { "commit".into() } else { "rollback".into() };
                 ended = conn.query_drop(end).await;
             }
-            this.ask_state(&mut conn).await;
+            this.ask_state(conn).await;
             let value = result.map_err(|e| turn.clock.late(interrupted(&e)).map_or_else(|| this.note(e), |late| late.to_string()))?;
             match ended {
                 // Nothing to undo or release: a statement such as `create table`
@@ -284,7 +302,8 @@ impl Mysql {
         let this = self.clone();
         let other = |message: String| CheckError { message, at: None, missing: false };
         RT.spawn(async move {
-            let mut conn = this.conn.lock().await;
+            let mut slot = this.conn.lock().await;
+            let Some(conn) = slot.as_mut() else { return Err(other(err(gone()))) };
             match conn.prep(&sql).await {
                 Ok(stmt) => conn.close(stmt).await.map_err(|e| other(this.note(e))),
                 Err(e) => {
@@ -328,10 +347,8 @@ impl Mysql {
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
             let result = RT.block_on(async {
-                let Some(mut conn) = this_turn.wait(&this.conn).await else { return Ok(0) };
-                if this.is_closed() {
-                    return Err(gone());
-                }
+                let Some(mut slot) = this_turn.wait(&this.conn).await else { return Ok(0) };
+                let Some(conn) = slot.as_mut() else { return Err(gone()) };
                 let watch = timeout::watch(&this_turn, &stop, this.limit);
                 this.tx.set_unsettled(this.tx.get().state == TxState::Manual || may_open_transaction(&sql));
                 let mut began = false;
@@ -344,7 +361,7 @@ impl Mysql {
                         began = true;
                     }
                     drop(conn.query_iter(sql).await?);
-                    track(&this.tx, &conn);
+                    track(&this.tx, conn);
                     let mut result = mysql_async::QueryResult::<mysql_async::TextProtocol>::new(&mut *conn);
                     // A statement without rows has already reported its count.
                     let (mut rows, mut affected, mut has_columns) = (0u64, result.affected_rows(), false);
@@ -378,7 +395,7 @@ impl Mysql {
                         // Between results, note what the last statement did. The
                         // driver only shows the state while no result borrows it.
                         drop(result);
-                        track(&this.tx, &conn);
+                        track(&this.tx, conn);
                         result = mysql_async::QueryResult::new(&mut *conn);
                     }
                     // A later statement's error is held back for the next query
@@ -386,8 +403,14 @@ impl Mysql {
                     result.drop_result().await?;
                     Ok::<_, mysql_async::Error>(if has_columns { rows } else { affected })
                 };
-                let result = this_turn.clock.unless_given_up(work).await.unwrap_or_else(|| Err(gone()));
+                let result = this_turn.clock.unless_given_up(work).await;
                 drop(watch);
+                let Some(result) = result else {
+                    this.close(&mut slot);
+                    this.tx.set_unsettled(false);
+                    this_turn.end().await;
+                    return Err(gone());
+                };
                 let answers = !result.as_ref().is_err_and(mysql_async::Error::is_fatal);
                 if began && answers {
                     let _ = conn.query_drop("rollback").await;
@@ -395,9 +418,9 @@ impl Mysql {
                 if !answers {
                     // Asking it for the state could take forever.
                 } else if result.is_err() || sink.unwanted() {
-                    this.ask_state(&mut conn).await;
+                    this.ask_state(conn).await;
                 } else {
-                    track(&this.tx, &conn);
+                    track(&this.tx, conn);
                 }
                 this.tx.set_unsettled(false);
                 this_turn.end().await;
@@ -456,6 +479,28 @@ fn cell(c: &mysql_async::Column) -> Cell {
         }
         _ => Cell::Text,
     }
+}
+
+/// Ends connection `id` on the server, which rolls back and frees its locks. The
+/// server can't be reached now, so this goes on trying for a few minutes.
+pub(crate) fn kill(opts: Opts, id: u32) {
+    const TRY_FOR: Duration = Duration::from_secs(5);
+    RT.spawn(async move {
+        for _ in 0..24 {
+            let killed = tokio::time::timeout(TRY_FOR, async {
+                let mut conn = Conn::new(opts.clone()).await?;
+                conn.query_drop(format!("kill {id}")).await?;
+                conn.disconnect().await
+            });
+            match killed.await {
+                Ok(Ok(())) => return,
+                // No such connection.
+                Ok(Err(mysql_async::Error::Server(e))) if e.code == 1094 => return,
+                _ => {}
+            }
+            tokio::time::sleep(TRY_FOR).await;
+        }
+    });
 }
 
 /// Stops connection `id`'s query from a new connection, as MySQL wants.
