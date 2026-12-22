@@ -312,8 +312,9 @@ impl QueryView {
                     )),
                     None => bar,
                     Some(_) => {
-                        let saving = self.table.read(cx).delegate().changes.is_saving();
-                        bar.child(Button::new("add-row").small().ghost().label("Add row").disabled(saving).on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
+                        let grid = self.table.read(cx).delegate();
+                        let (saving, can_add) = (grid.changes.is_saving(), grid.changes.can_add_row(grid.rs.columns.len()));
+                        bar.child(Button::new("add-row").small().ghost().label("Add row").disabled(!can_add).on_click(cx.listener(|this, _, _, cx| this.add_row(cx))))
                             .child(Button::new("delete-row").small().ghost().label("Delete row").disabled(saving).on_click(cx.listener(|this, _, _, cx| {
                                 this.change_selected(cx, |g, row, _| g.changes.toggle_delete(&g.rs, row))
                             })))

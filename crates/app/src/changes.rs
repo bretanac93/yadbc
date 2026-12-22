@@ -81,10 +81,19 @@ impl Changes {
         }
     }
 
-    pub fn add_row(&mut self, cols: usize) {
-        if !self.saving {
+    /// Whether a row can be added to a result of `cols` columns. Not before they
+    /// arrive: the row would have no cells, and edits keep the result out of the grid.
+    pub fn can_add_row(&self, cols: usize) -> bool {
+        cols > 0 && !self.saving
+    }
+
+    /// Adds a new row, if it can; true if it did.
+    pub fn add_row(&mut self, cols: usize) -> bool {
+        let can = self.can_add_row(cols);
+        if can {
             self.added.push(vec![None; cols]);
         }
+        can
     }
 
     /// Marks a loaded row for deletion, or unmarks it; a new row is just removed.
@@ -176,6 +185,15 @@ mod tests {
         ch.toggle_delete(&rs, 3); // removes the new row
         ch.toggle_delete(&rs, 2); // undeletes
         assert_eq!(ch.count(), 2);
+    }
+
+    #[test]
+    fn no_new_row_before_the_columns_arrive() {
+        let mut ch = Changes::default();
+        assert!(!ch.add_row(0));
+        assert!(ch.is_empty(), "nothing staged to keep the first result out");
+        assert!(ch.add_row(2));
+        assert_eq!(ch.count(), 1);
     }
 
     #[test]

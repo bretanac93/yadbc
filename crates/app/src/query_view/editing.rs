@@ -106,7 +106,9 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             let cols = grid.rs.columns.len();
-            grid.changes.add_row(cols);
+            if !grid.changes.add_row(cols) {
+                return;
+            }
             let last = grid.rs.rows() + grid.changes.added.len() - 1;
             t.refresh(cx);
             t.set_selection(TableSelection::Row(last), cx);
