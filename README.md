@@ -12,7 +12,7 @@ into the grid as the server sends them.
 - **Browse and edit tables.** Server-side filter, sort and paging; follow foreign keys both ways, with Back and Forward; edits staged and saved in one transaction; CSV import and export.
 - **Safe with production.** Read-only connections, a colour strip per connection, a confirmation before an `update` or `delete` without `where` or before every write, and query timeouts.
 - **Every way in.** SSH tunnels, TLS with custom CAs and client certificates, passwords in the OS keyring, or a command for cloud IAM tokens.
-- **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything lands in your scratchpad for you to run.
+- **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything waits for you to approve, edit or decline.
 
 Website: [cesarbretana.com/yadbc](http://cesarbretana.com/yadbc/)
 
@@ -198,7 +198,7 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 - On every connection, an `update` or `delete` without `where` waits for "Run anyway".
 - **Ask before running: all writes and schema changes** shows the connection, the database and the exact SQL before a run, a grid save or an Explain that writes, and waits for you to confirm it. A CSV import shows the file, how many rows and statements it has, and where its SQL starts. Anything that isn't certain to only read counts as a write, such as calling a function that isn't the database's own. The SQL can't show everything: a view, an operator or your own overload of a built-in function may still write. Read-only connections don't ask.
 - **Timeout in seconds** stops a run, save, import or Explain that has waited that long for the database; there's no limit by default. Reading a paused result doesn't count, and commits are never stopped. yadbc then says what became of the transaction and how to go on. If the database doesn't stop within 30 more seconds, also after you cancel a run on such a connection, its connection is closed and the tab offers to reconnect. Postgres may keep a statement's locks until that statement ends, because it doesn't notice the closed connection sooner. On a very slow network, a cancel that arrives more than 5 seconds late can stop the next query on that connection instead.
-- The last two are for what runs in the app. AI agents with **Read and write** access aren't asked and have no timeout: give them less under **AI agents**, next to those settings.
+- The last two are for what runs in the app, including the agent SQL you approve there. AI agents with **Read and write** access aren't asked and have no timeout: give them less under **AI agents**, next to those settings.
 - **Masking**: hides the values of sensitive columns, see below.
 
 ### Masked columns
@@ -223,7 +223,7 @@ Masking keeps values off the screen and out of shared output. It isn't access co
 - A rule covers a whole column, not a key inside it: an address kept in another column's JSON shows unless that column is masked too.
 - A function that returns a masked column under another name gives it away. So does a table, temporary or not, it was copied to under another name, or a partition queried by its own name.
 - A column renamed by another client, or by a function you call, keeps its old rule until you reconnect.
-- Database error messages, and SQL you type (kept in the editor and history), are shown as they are.
+- Database error messages, and SQL you type or an agent proposes (kept in the editor, history and `proposals.db`), are shown as they are. The activity log leaves out both the messages and text values in SQL.
 - To keep data from someone, or from an agent, connect as a role that can't read it.
 
 ## Themes
@@ -238,17 +238,35 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 
 ## MCP server
 
-`yadbc mcp` (or `yadbc-mcp`) lets an AI assistant use the connections saved in the app, over MCP (stdio), with the same saved passwords, password commands and SSH tunnels. Tools: `list_connections`, `list_tables`, `run_query` (JSON rows, 100 by default, `max_rows` up to 5,000) and `add_to_scratchpad`, which appends SQL to the connection's open tab, under a comment naming the agent, for you to review and run. It starts the app if it's closed.
+`yadbc mcp` (or `yadbc-mcp`) lets an AI assistant use the connections saved in the app, over MCP (stdio), with the same saved passwords, password commands and SSH tunnels. Tools: `list_connections`, `list_tables`, `run_query` (JSON rows, 100 by default, `max_rows` up to 5,000) and `add_to_scratchpad`, which proposes SQL for you to review. It starts the app if it's closed.
 
 **Settings → AI agents** sets up Claude Code, Claude Desktop, Cursor, Codex and opencode with one click (or copies the setup to add by hand), shows when each last used yadbc and what it did, and chooses what agents may run:
 
-- **Scratchpad only** sends SQL to your scratchpad for review.
-- **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
+- **Scratchpad only** sends all SQL to you for review. Nothing runs or is approved by itself.
+- **Read only** (default) lets agents run reads and propose writes. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
 - **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
 Save applies SQL access to all clients. Client setup and removal take effect immediately.
 
 A connection can have its own access, under **Safety** in its settings: one of the three above, or **Disabled**, which hides it from agents entirely. That way agents can write to a local database, read staging and never reach production, with all three open. A connection's own access replaces the global setting, whether it allows more or less; **Same as Settings** follows it. Either way, agents can't write on a read-only connection. Changes apply from the agent's next call.
+
+### Reviewing proposals
+
+SQL an agent proposes waits under **Review proposals**, at the top right, or **Review agent proposals** in the commands (Ctrl+Shift+P). Each shows who sent it, the connection and database it's for, and the exact SQL.
+
+- **Approve and run** runs that SQL, as shown, in a new tab of its connection, once. A second approval does nothing, in another window or after a restart too. It asks first whenever your own SQL would: before an `update` or `delete` with no `where`, or before every write if the connection is set to. Confirming runs the SQL you approved, even if you edited the tab meanwhile; canceling, or running something else there, uses the approval up without running it. The connection's timeout applies too.
+- **Open in editor** puts it in a new tab without running it, or in the connection's latest script when it isn't open. From then on it's your own SQL, so it can't be approved any more.
+- **Decline** keeps it in the list, marked declined.
+
+An approval is you running the SQL, so it works at any access except **Disabled**. Right before sending the SQL, also after such a question, yadbc reads the connection and its access again. It refuses if agents were disabled there, or if the connection was deleted, edited since (apart from its name, color, group and agent access), isn't open, or is on another database. If the tab can't connect, nothing is used up: approve it again. If yadbc closes or the connection drops before the result comes, the proposal says its result is unknown and can't run again. If the SQL leaves its transaction open, the proposal says it only counts once you commit it. If you cancel once it's running, some of it may have taken effect, and the proposal says so. SQL with `:name` parameters or invisible characters can't be approved, only opened in the editor. If a proposal's SQL changes while you look at it, it's shown again and an approval of the old text runs nothing.
+
+A proposal can hold up to 100,000 bytes of SQL, and 50 can wait at once. Past that, the agent is told to split the SQL or to ask you to review the ones waiting.
+
+### Activity log
+
+**Settings → AI agents → Activity** lists every call and decision with its time, client, connection, database and outcome, and filters by client, connection, tool and outcome. Clients name themselves, and yadbc doesn't verify the name.
+
+The log leaves out text values and comments in SQL. Of a database error it keeps only the code, such as `Database error 42P01.` A statement that sets a password is logged as its first two words, such as `alter role …`. Numbers, and table and column names, stay. Proposals keep their full SQL, and the full error if one failed, in `proposals.db`, in yadbc's data folder, and what you run also goes in your query history. On macOS and Linux, only your user can read `proposals.db`, the proposals on their way to the app, and the log.
 
 By hand, with Claude Code:
 

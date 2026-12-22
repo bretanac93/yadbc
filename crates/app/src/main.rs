@@ -13,6 +13,8 @@ mod fonts;
 mod history_panel;
 mod open_connections;
 mod palette;
+mod proposals;
+mod proposals_view;
 mod query_view;
 mod quick_open;
 mod schema_tree;
@@ -31,10 +33,13 @@ use gpui_kit::*;
 use std::sync::Arc;
 
 use history_panel::Recorder;
+use proposals::Desk;
+use proposals_view::{ProposalEvent, ProposalsView};
 use workspace::{Back, Workspace};
 use yadbc_core::access::{self, Access};
 use yadbc_core::connections::Connection;
 use yadbc_core::handoff::{self, Delivery};
+use yadbc_core::proposals::{Proposal, State, Version};
 use yadbc_core::history::{self, History};
 use yadbc_core::{connections, settings};
 use yadbc_core::Pg;
@@ -73,7 +78,7 @@ impl AssetSource for Assets {
     }
 }
 
-actions!(yadbc, [OpenSettings]);
+actions!(yadbc, [OpenSettings, ReviewProposals]);
 // ⌘1…9 (Alt+1…9 elsewhere): switch to that open connection.
 actions!(yadbc, [Connection1, Connection2, Connection3, Connection4, Connection5, Connection6, Connection7, Connection8, Connection9]);
 
@@ -126,6 +131,8 @@ struct Open {
 }
 
 /// Holds the open connections and whichever screen is showing.
+const CLOSED: &str = "the connection was closed.";
+
 struct Shell {
     screen: Screen,
     /// Every open connection, in the strip's order. Each keeps its tabs while another shows.
@@ -140,13 +147,18 @@ struct Shell {
     settings: Option<(Entity<SettingsView>, Subscription)>,
     /// Holds focus when nothing in a screen does, so app-wide keys like Ctrl+, still arrive.
     focus: FocusHandle,
-    /// Where SQL an agent sent went, when it couldn't go to an open tab.
+    /// What agents proposed; `None` until the file is open, and if it can't be.
+    desk: Option<Arc<Desk>>,
+    /// As last read, pending ones first.
+    proposals: Arc<[Proposal]>,
+    /// The version of those.
+    seen: Option<Version>,
+    /// Shown over the screen, as Settings is.
+    review: Option<(Entity<ProposalsView>, Subscription)>,
+    /// What became of SQL an agent sent, or why a connection wasn't replaced.
     notice: Option<SharedString>,
     /// Quitting stopped for an open transaction.
     quit_held: bool,
-    /// Connections (by id) with agent SQL waiting for a reconnect, and the
-    /// notice shown for each: once, though the SQL is checked every second.
-    waiting: Vec<(String, SharedString)>,
     /// A newer release, from the check update_bar runs.
     update: Option<update_bar::Update>,
     /// The version Later dismissed, not offered again until the app restarts.
@@ -175,32 +187,69 @@ impl Shell {
     /// tells the server which connections are open.
     fn watch_inbox(window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
+            let desk = cx
+                .background_executor()
+                .spawn(async {
+                    Desk::open(&yadbc_core::proposals::default_path(), yadbc_core::log::path("mcp"), connections::default_path(), settings::default_path())
+                })
+                .await;
+            let _ = this.update(cx, |this, _| this.desk = desk.map_err(|e| report(format!("agent proposals are off: {e}"))).ok().map(Arc::new));
             loop {
-                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let Ok(open) = this.update(cx, |this, _| this.open_saved()) else { break };
-                let sent = cx
+                let Ok((open, desk, seen)) = this.update(cx, |this, _| (this.open_saved(), this.desk.clone(), this.seen)) else { break };
+                let (arrived, changed, notice) = cx
                     .background_executor()
                     .spawn(async move {
                         let inbox = handoff::inbox();
-                        let saved = || access::saved(&connections::default_path(), &settings::default_path());
+                        let saved = access::saved(&connections::default_path(), &settings::default_path());
                         // Failing that, the server sees nothing open and asks
                         // for a connection by name: nothing is lost.
-                        if let Err(e) = handoff::publish_open(&inbox, &published(open, &saved())) {
+                        if let Err(e) = handoff::publish_open(&inbox, &published(open, &saved)) {
                             eprintln!("couldn't list the open connections for agents: {e}");
                         }
-                        let notes = handoff::pending(&inbox);
-                        // Read after the notes, so it's never older than one.
-                        (!notes.is_empty()).then(|| (notes, saved()))
+                        // Without the file, notes wait for a start that can open it.
+                        let Some(desk) = desk else { return (false, None, None) };
+                        let (mut arrived, mut notice) = (false, None);
+                        for (path, note) in handoff::pending(&inbox) {
+                            match handoff::delivery(&note.connection, &saved) {
+                                Delivery::Deliver(_) => match desk.receive(&path, &note) {
+                                    Ok(new) => arrived |= new,
+                                    Err(e) => eprintln!("couldn't keep SQL an agent sent: {e}"),
+                                },
+                                Delivery::Discard(conn) => {
+                                    if std::fs::remove_file(&path).is_ok() {
+                                        desk.discarded(&note);
+                                        notice = Some(match conn {
+                                            Some(c) => format!("Agent SQL for “{}” was discarded: agents are disabled there.", c.name),
+                                            None => "Agent SQL was discarded: its connection was deleted.".into(),
+                                        });
+                                    }
+                                }
+                                Delivery::Keep => {}
+                            }
+                        }
+                        let changed = desk.changed(seen).unwrap_or_else(|e| {
+                            eprintln!("couldn't read the agent proposals: {e}");
+                            None
+                        });
+                        (arrived, changed, notice)
                     })
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    if let Some((notes, saved)) = sent {
-                        this.receive(notes, &saved, window, cx);
+                    if let Some(notice) = notice {
+                        this.notice = Some(notice.into());
+                        cx.notify();
+                    }
+                    if let Some(changed) = changed {
+                        this.show_proposals(changed, window, cx);
+                    }
+                    if arrived {
+                        window.activate_window();
                     }
                 });
                 if alive.is_err() {
                     break;
                 }
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
             }
         })
         .detach();
@@ -221,72 +270,158 @@ impl Shell {
             .collect()
     }
 
-    /// Delivers, discards or keeps each note agents sent.
-    fn receive(
-        &mut self,
-        notes: Vec<(std::path::PathBuf, handoff::Note)>,
-        saved: &Result<Vec<(Connection, Access)>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let open = published(self.open_saved(), saved);
-        for (path, note) in notes {
-            let opened = self.open.iter().filter_map(|o| o.saved.as_ref()).find(|c| c.id == note.connection);
-            let decision = handoff::delivery(&note.connection, saved, opened);
-            if let Delivery::Keep(waiting) = decision {
-                if let Some(conn) = waiting && !self.waiting.iter().any(|(id, _)| *id == conn.id) {
-                    let notice = SharedString::from(format!("Agent SQL for “{}” is waiting: reconnect, its settings changed.", conn.name));
-                    self.waiting.push((conn.id.clone(), notice.clone()));
-                    self.notice = Some(notice);
-                    cx.notify();
-                }
-                continue;
-            }
-            // No longer waiting for a reconnect.
-            if let Some(ix) = self.waiting.iter().position(|(id, _)| *id == note.connection) {
-                let (_, notice) = self.waiting.remove(ix);
-                self.notice.take_if(|shown| *shown == notice);
-                cx.notify();
-            }
-            match decision {
-                Delivery::Deliver(conn) => {
-                    if handoff::claim(&path, &note, &open) {
-                        self.received(conn, note.text, window, cx);
-                    }
-                }
-                Delivery::Discard(conn) => {
-                    if std::fs::remove_file(&path).is_ok() {
-                        self.notice = Some(match conn {
-                            Some(c) => format!("Agent SQL for “{}” was discarded: agents are disabled there.", c.name).into(),
-                            None => "Agent SQL was discarded: its connection was deleted.".into(),
-                        });
-                        cx.notify();
-                    }
-                }
-                Delivery::Keep(_) => {}
-            }
+    fn show_proposals(&mut self, (version, items): (Version, Vec<Proposal>), window: &mut Window, cx: &mut Context<Self>) {
+        (self.seen, self.proposals) = (Some(version), items.into());
+        if let Some((view, _)) = &self.review {
+            view.update(cx, |v, cx| v.set_items(self.proposals.clone(), window, cx));
         }
+        cx.notify();
     }
 
-    /// SQL from an agent for `conn`: after the active tab's when it's open, else
-    /// at the end of its latest script, which opens on connecting.
-    fn received(&mut self, conn: &Connection, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.open.iter().position(|o| o.saved.as_ref().is_some_and(|c| c.id == conn.id)) {
-            self.activate(ix, window, cx);
-            self.open[ix].workspace.update(cx, |w, cx| w.append_sql(text, window, cx));
-            window.activate_window();
+    fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review.is_some() {
             return;
         }
-        let name = &conn.name;
-        let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&conn.id), &text) {
-            Ok(path) => format!("Agent SQL added to “{}” for “{name}”. Connect to review.", yadbc_core::scripts::name(&path)),
-            Err(e) => {
-                report(format!("couldn't keep SQL an agent sent: {e}"));
-                format!("Couldn’t save agent SQL for “{name}”: {e}")
+        let view = cx.new(|cx| ProposalsView::new(self.proposals.clone(), window, cx));
+        let before = window.focused(cx);
+        let events = cx.subscribe_in(&view, window, move |this, _, ev: &ProposalEvent, window, cx| match ev {
+            ProposalEvent::Close => {
+                this.review = None;
+                before.as_ref().unwrap_or(&this.focus).focus(window, cx);
+                cx.notify();
             }
-        };
-        self.notice = Some(notice.into());
+            ProposalEvent::Approve(p) => this.approve(p.clone(), window, cx),
+            ProposalEvent::Open(p) => this.open_proposal(p.clone(), window, cx),
+            ProposalEvent::Decline(p) => {
+                let (Some(desk), p) = (this.desk.clone(), p.clone()) else { return };
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = cx.background_executor().spawn(async move { desk.decline(&p) }).await;
+                    let _ = this.update_in(cx, |this, window, cx| this.review_done(result, window, cx));
+                })
+                .detach();
+            }
+        });
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        self.review = Some((view, events));
         cx.notify();
+    }
+
+    /// Ends the review screen's action, with why when it did nothing.
+    fn review_done(&mut self, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.review {
+            view.update(cx, |v, cx| match result {
+                Ok(()) => {
+                    v.busy = false;
+                    cx.notify();
+                }
+                Err(why) => v.failed(why, cx),
+            });
+        }
+        // Without waiting for the next check.
+        let (Some(desk), seen) = (self.desk.clone(), self.seen) else { return };
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Some(changed)) = cx.background_executor().spawn(async move { desk.changed(seen) }).await {
+                let _ = this.update_in(cx, |this, window, cx| this.show_proposals(changed, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Where `p` would run: the open workspace of its connection.
+    fn place_of(&self, p: &Proposal) -> Option<(Entity<Workspace>, proposals::Place)> {
+        let open = self.open.iter().find(|o| o.saved.as_ref().is_some_and(|c| c.id == p.connection))?;
+        let connection = open.saved.clone()?;
+        let database = open.database.as_ref().map(ToString::to_string);
+        Some((open.workspace.clone(), proposals::Place { open: handoff::Open { id: connection.id.clone(), database, active: false, target: None }, connection }))
+    }
+
+    /// Runs `p` in a new tab of its connection. The tab connects first, so the
+    /// checks come right before the run and a failed connection uses up nothing.
+    fn approve(&mut self, p: Proposal, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(desk) = self.desk.clone() else { return };
+        let (workspace, place) = self.place_of(&p).unzip();
+        let session = workspace.as_ref().map(|w| w.read(cx).session());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let session = match session {
+                        Some(session) => session.fork().await,
+                        // Refused for having no place before this is looked at.
+                        None => Err("it isn't open".into()),
+                    };
+                    proposals::approve(&desk, &p, place.as_ref(), session)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let result = result.and_then(|(session, approved)| {
+                    // Closed, or switched to another database, meanwhile: dropping
+                    // the approval notes that it didn't run.
+                    let ix = workspace.and_then(|w| this.index_of(&w)).ok_or("The connection was closed, so nothing ran.")?;
+                    this.review = None;
+                    this.open[ix].workspace.update(cx, |w, cx| w.run_approved(session, approved, window, cx));
+                    this.activate(ix, window, cx);
+                    Ok(())
+                });
+                this.review_done(result, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Puts `p`'s SQL in its connection's editor, not run: a new tab when it's
+    /// open, else its latest script, which opens on connecting.
+    fn open_proposal(&mut self, p: Proposal, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(desk) = self.desk.clone() else { return };
+        let (workspace, place) = self.place_of(&p).unzip();
+        let text = handoff::entry(&p.client, p.title.as_deref(), &p.sql);
+        cx.spawn_in(window, async move |this, cx| {
+            let background = cx.background_executor().clone();
+            let refusal = background.spawn({
+                let (desk, p) = (desk.clone(), p.clone());
+                async move { desk.open_refusal(&p, place.as_ref()) }
+            });
+            let result = match (refusal.await, &workspace) {
+                (Some(why), _) => Err(why),
+                (None, Some(workspace)) => {
+                    let opening = this.update_in(cx, |this, window, cx| {
+                        let ix = this.index_of(workspace)?;
+                        Some(this.open[ix].workspace.update(cx, |w, cx| w.open_sql(text, window, cx)))
+                    });
+                    let mut put = match opening {
+                        Ok(Some(opening)) => opening.await,
+                        _ => Err(CLOSED.into()),
+                    };
+                    // Closed while its tab connected: the tab went with it.
+                    if !this.update(cx, |this, _| this.index_of(workspace).is_some()).unwrap_or(false) {
+                        put = Err(CLOSED.into());
+                    }
+                    background.spawn(async move { desk.opened(&p, put) }).await.map(|()| None)
+                }
+                (None, None) => {
+                    let add = async move {
+                        let script = handoff::append_to_latest(&yadbc_core::scripts::dir(&p.connection), &text);
+                        let notice = script.as_ref().ok().map(|path| format!("Agent SQL added to “{}” for {}. Connect to edit it.", yadbc_core::scripts::name(path), p.name()));
+                        desk.opened(&p, script.map(|_| ())).map(|()| notice)
+                    };
+                    background.spawn(add).await
+                }
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let result = result.map(|notice| {
+                    this.review = None;
+                    if let Some(notice) = notice {
+                        this.notice = Some(notice.into());
+                        this.focus.focus(window, cx);
+                    } else if let Some(ix) = workspace.and_then(|w| this.index_of(&w)) {
+                        this.activate(ix, window, cx);
+                    }
+                    cx.notify();
+                });
+                this.review_done(result, window, cx);
+            });
+        })
+        .detach();
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,6 +447,7 @@ impl Shell {
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
             this.add(ev.session.clone(), ev.connection.name.clone().into(), None, Some(ev.connection.clone()), window, cx);
         }));
+        self.review = None;
         self.screen = Screen::Connections(view);
         cx.notify();
     }
@@ -402,6 +538,7 @@ impl Shell {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.get(ix) else { return };
         self.active = ix;
+        self.review = None;
         self.screen = Screen::Query;
         self._subscription = None;
         open.workspace.update(cx, |w, cx| w.focus(window, cx));
@@ -428,14 +565,15 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match (&self.settings, &self.screen) {
-            (Some((view, _)), _) => view.clone().into_any_element(),
-            (None, Screen::Connections(view)) => view.clone().into_any_element(),
-            (None, Screen::Query) => match self.open.get(self.active) {
+        let body = match (&self.settings, &self.review, &self.screen) {
+            (Some((view, _)), ..) => view.clone().into_any_element(),
+            (None, Some((view, _)), _) => view.clone().into_any_element(),
+            (None, None, Screen::Connections(view)) => view.clone().into_any_element(),
+            (None, None, Screen::Query) => match self.open.get(self.active) {
                 Some(open) => open.workspace.clone().into_any_element(),
                 None => div().into_any_element(),
             },
-            (None, Screen::Message(text)) => div().p_6().child(text.clone()).into_any_element(),
+            (None, None, Screen::Message(text)) => div().p_6().child(text.clone()).into_any_element(),
         };
         let notice = self.notice.clone().map(|text| {
             use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -464,6 +602,9 @@ impl Render for Shell {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
+            .when(self.settings.is_none() && self.desk.is_some(), |el| {
+                el.on_action(cx.listener(|this, _: &ReviewProposals, window, cx| this.open_review(window, cx)))
+            })
             .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(palette::Mode::Open, window, cx)))
             .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(palette::Mode::Commands, window, cx)))
             .on_action(|_: &palette::ToggleVim, _, cx| vim::toggle(cx))
@@ -561,10 +702,15 @@ impl Shell {
         let sizes = Sizes { initials: 34.0, more: 84.0, gap: 4.0 };
         // While picking, a "New connection" tab stands where the new one will open.
         let picking = matches!(self.screen, Screen::Connections(_));
+        let waiting = match self.proposals.iter().filter(|p| p.state == State::Pending).count() {
+            0 => None,
+            1 => Some("Review 1 proposal".to_string()),
+            n => Some(format!("Review {n} proposals")),
+        };
         // Less the + button, the theme and settings buttons, that tab, and on
         // macOS the traffic lights.
         let lights = if cfg!(target_os = "macos") { 80.0 } else { 0.0 };
-        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - lights - if picking { 180.0 } else { 0.0 };
+        let room = f32::from(window.viewport_size().width) - 16.0 - 30.0 - sizes.gap - 68.0 - lights - if waiting.is_some() { 150.0 } else { 0.0 } - if picking { 180.0 } else { 0.0 };
         let chips = open_connections::fit(&labeled, active, sizes, room);
 
         let theme = cx.theme();
@@ -704,6 +850,14 @@ impl Shell {
                 })),
         )
         .child(div().flex_1())
+        .children(waiting.map(|label| {
+            Button::new("review-proposals")
+                .small()
+                .primary()
+                .label(label)
+                .tooltip("SQL that agents proposed, waiting for your decision")
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(ReviewProposals), cx))
+        }))
         .child(crate::theme::picker("theme-strip"))
         .child(settings_button("settings-strip"))
     }
@@ -855,9 +1009,12 @@ fn main() {
                     _subscription: None,
                     settings: None,
                     focus: cx.focus_handle(),
+                    desk: None,
+                    proposals: Arc::new([]),
+                    seen: None,
+                    review: None,
                     notice: None,
                     quit_held: false,
-                    waiting: vec![],
                     update: None,
                     dismissed_update: None,
                 };

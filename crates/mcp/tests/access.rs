@@ -5,11 +5,16 @@
 #![cfg(not(windows))]
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{Value, json};
 use yadbc_core::handoff;
+
+fn log(inbox: &Path) -> PathBuf {
+    inbox.with_file_name("logs").join("mcp.log")
+}
 
 struct Client {
     root: PathBuf,
@@ -35,6 +40,11 @@ impl Client {
             // An empty file is an empty SQLite database.
             std::fs::write(root.join(format!("{db}.db")), "").unwrap();
         }
+        // A log from a version that let everyone read it.
+        let log = log(&inbox);
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_yadbc-mcp"))
             .env("HOME", &root)
             .env("XDG_CONFIG_HOME", root.join("config"))
@@ -166,6 +176,11 @@ fn a_masking_rule_applies_from_the_next_call() {
         assert!(e.contains("masked value"), "{e}");
     }
     assert_eq!(handoff::pending(&c.inbox).len(), 0);
+    // Nor does the log keep a value: an agent that knows one, or a refusal.
+    let known = json!({"connection": "local", "sql": "select count(*) from u where email = 'ana@example.com'"});
+    c.call("run_query", known).unwrap();
+    let log = std::fs::read_to_string(log(&c.inbox)).unwrap();
+    assert!(log.contains("masked value") && !log.contains("ana@"), "{log}");
 }
 
 #[test]
@@ -191,4 +206,13 @@ fn an_open_transaction_doesnt_outlive_write_access() {
     let _ = c.call("run_query", json!({"sql": "commit"}));
     let found = c.call("run_query", json!({"sql": format!("select count(*) from pg_class where relname = '{table}'")})).unwrap();
     assert!(found.contains(r#""rows":[["0"]]"#), "{found}");
+}
+
+#[test]
+fn an_old_log_is_private_once_the_server_starts() {
+    let mut client = Client::start("old-log");
+    // Answered after the start, and logs nothing.
+    client.request("initialize", json!({}));
+    let mode = std::fs::metadata(log(&client.inbox)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
 }

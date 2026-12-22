@@ -16,6 +16,10 @@ serde_json = "1"
 jiff = "1"
 url = "2"
 percent-encoding = "2"
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 [features]
 # Lets scripts click and screenshot the running app (debug builds only).

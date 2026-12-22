@@ -61,7 +61,7 @@ fn all_results(q: &Query) -> (Vec<ResultSet>, Option<(String, Option<usize>)>) {
         match ev {
             Event::Columns(rs) => out.push(rs),
             Event::Rows(chunk) => out.last_mut().unwrap().append(chunk),
-            Event::Error { message, at } => return (out, Some((message, at))),
+            Event::Error { message, at, .. } => return (out, Some((message, at))),
             _ => {}
         }
     }
@@ -135,6 +135,23 @@ fn sqlite_interrupt_stops_a_query_with_no_rows_yet() {
     assert!(took < Duration::from_millis(200), "{took:?}");
 }
 
+#[test]
+fn a_cancel_right_after_sending_runs_nothing_more() {
+    let path = std::env::temp_dir().join(format!("yadbc-early-cancel-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+    // The interrupt can come before the first statement starts, and be lost.
+    let sql = "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 100000000) select x from c";
+    for _ in 0..20 {
+        let q = sqlite(path.to_string_lossy().into(), sql.into());
+        q.cancel();
+        assert_eq!(collect(&q).err().as_deref(), Some("canceled"));
+    }
+    let left: i64 = rusqlite::Connection::open(&path).unwrap().query_row("select count(*) from t", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// The byte offset an error points at, if any.
 fn error_at(q: &Query) -> Option<usize> {
     while let Ok(ev) = q.events.recv_blocking() {
@@ -160,6 +177,28 @@ fn errors_point_into_the_sql() {
         assert_eq!(results.len(), 1);
         let (_, at) = error.expect("syntax error");
         assert_eq!(&sql[at.unwrap()..], "frm t", "points into the second statement");
+    }
+}
+
+#[test]
+fn errors_carry_the_databases_code() {
+    let code = |q: Query| loop {
+        match q.events.recv_blocking().expect("an error") {
+            Event::Error { code, message, .. } => return (code, message),
+            Event::Done { .. } => panic!("no error"),
+            _ => {}
+        }
+    };
+    assert_eq!(code(sqlite(":memory:".into(), "select * from nope".into())).0.as_deref(), Some("1"));
+    if let Some(pg) = pg() {
+        assert_eq!(code(pg.query("select * from nope".into())).0.as_deref(), Some("42P01"));
+        // The message is whatever the SQL says: only the code is safe to log.
+        let (code, message) = code(pg.query("do $$ begin raise exception 'token=hunter2'; end $$".into()));
+        assert_eq!(code.as_deref(), Some("P0001"));
+        assert!(message.contains("hunter2"), "{message}");
+    }
+    if let Some(my) = mysql() {
+        assert_eq!(code(my.query("select * from nope_at_all".into())).0.as_deref(), Some("1146"));
     }
 }
 

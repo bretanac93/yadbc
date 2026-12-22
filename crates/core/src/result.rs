@@ -129,7 +129,8 @@ pub enum Event {
     /// (INSERT, UPDATE, DDL…) the rows it affected.
     Done { rows: u64, elapsed: Duration },
     /// `at`: byte offset in the SQL the error points at, when the database says.
-    Error { message: String, at: Option<usize> },
+    /// `code`: the database's own, such as `42P01`; none when it didn't come from it.
+    Error { message: String, at: Option<usize>, code: Option<String> },
     /// Stopped for taking longer than the session's limit, `after`. Rows sent
     /// before it are kept.
     TimedOut { after: Duration },

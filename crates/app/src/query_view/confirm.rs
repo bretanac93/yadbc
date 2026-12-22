@@ -5,6 +5,7 @@ use yadbc_core::connections::{Confirm, Connection};
 use yadbc_sql::caution::{Caution, caution};
 
 use super::*;
+use crate::proposals::Approved;
 
 /// What the connection asks about, its name to show when it does, and its time limit.
 #[derive(Clone)]
@@ -29,6 +30,9 @@ impl Safety {
 /// What runs once confirmed.
 pub(super) enum Act {
     Run(Run),
+    /// A proposal the person approved. Dropping the question drops the approval,
+    /// which notes that it didn't run.
+    Approved(Box<Approved>),
     /// The staged edits, which are read again when it's confirmed.
     Save {
         table: String,
@@ -89,7 +93,7 @@ struct Details {
 fn question(act: &Act, connection: &str, database: Option<&str>) -> String {
     let place = database.map_or(connection.to_string(), |d| format!("{connection} · {d}"));
     match act {
-        Act::Run(_) => format!("Run on {place}?"),
+        Act::Run(_) | Act::Approved(_) => format!("Run on {place}?"),
         Act::Save { table, rows, .. } => format!("Save {} to {table} on {place}?", counted(*rows)),
         Act::Import(i) => {
             let file = i.path.file_name().unwrap_or_default().to_string_lossy();
@@ -118,7 +122,7 @@ impl Act {
     fn shown(&self) -> Option<&String> {
         match self {
             Act::Save { shown, .. } | Act::Import(Import { shown, .. }) => shown.as_ref(),
-            Act::Run(_) | Act::Explain => None,
+            Act::Run(_) | Act::Approved(_) | Act::Explain => None,
         }
     }
 }
@@ -165,6 +169,7 @@ impl QueryView {
         self.focus_after(&act, window, cx);
         match act {
             Act::Run(what) => self.run_confirmed(what, Some(&sql), window, cx),
+            Act::Approved(approved) => self.send_approved(*approved, window, cx),
             Act::Save { .. } => self.save_confirmed(Some(&sql), window, cx),
             Act::Import(import) => self.import(import, window, cx),
             Act::Explain => self.explain_confirmed(Some(&sql), window, cx),
@@ -181,7 +186,7 @@ impl QueryView {
     /// The buttons go away with the question: puts the focus back where it's from.
     fn focus_after(&self, act: &Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
-            Act::Run(Run::Editor { .. }) | Act::Explain => self.focus_editor(window, cx),
+            Act::Run(Run::Editor { .. }) | Act::Approved(_) | Act::Explain => self.focus_editor(window, cx),
             _ if let Some(review) = self.reviewing() => review.editor.update(cx, |e, cx| e.focus(window, cx)),
             _ => self.table.focus_handle(cx).focus(window, cx),
         }
@@ -199,7 +204,7 @@ impl QueryView {
         let title = details.as_ref().map(|d| question(act, connection, d.database.loaded().and_then(|d| d.as_deref())));
         let go = match (act, details) {
             (_, None) => "Run anyway".to_string(),
-            (Act::Run(_), _) => format!("Run on {connection}"),
+            (Act::Run(_) | Act::Approved(_), _) => format!("Run on {connection}"),
             (Act::Save { .. }, _) => format!("Save to {connection}"),
             (Act::Explain, _) => format!("Explain on {connection}"),
             (Act::Import(_), _) => format!("Import into {connection}"),

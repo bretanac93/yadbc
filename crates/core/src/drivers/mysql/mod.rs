@@ -571,10 +571,14 @@ impl Mysql {
                 this_turn.end().await;
                 if answered { result } else { Err(gone()) }
             });
+            let code = match &result {
+                Err(mysql_async::Error::Server(s)) => Some(s.code.to_string()),
+                _ => None,
+            };
             sink.interrupted = result.as_ref().is_err_and(interrupted);
             let result = result.map_err(|e| this.note(e));
             let at = result.as_ref().err().and_then(|m| position(m, &text));
-            sink.finish(result, at);
+            sink.finish(result, at, code);
         });
         Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }

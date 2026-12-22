@@ -33,8 +33,16 @@ pub(super) enum Step {
     Follow(usize),
     /// Rows for the result in the grid; `first`: its first ones.
     GridRows { chunk: Chunk, first: bool },
-    /// The run ended. `rows`, for history: shown, or affected; `error` with where it points in the SQL.
-    Ended { rows: Option<u64>, error: Option<(String, Option<usize>)> },
+    /// The run ended. `rows`, for history: shown, or affected; or its `error`.
+    Ended { rows: Option<u64>, error: Option<Failure> },
+}
+
+/// Why a run failed, as the database said.
+pub(super) struct Failure {
+    pub(super) message: String,
+    /// Where it points in the SQL.
+    pub(super) at: Option<usize>,
+    pub(super) code: Option<String>,
 }
 
 #[derive(Default)]
@@ -184,14 +192,14 @@ impl Execution {
                 let shown = self.shown.map(|i| self.rows[i] as u64);
                 Step::Ended { rows: Some(shown.unwrap_or(rows)), error: None }
             }
-            Event::Error { message, at } => {
+            Event::Error { message, at, code } => {
                 self.phase = Phase::Failed { message: message.clone(), elapsed: self.elapsed() };
-                Step::Ended { rows: None, error: Some((message, at)) }
+                Step::Ended { rows: None, error: Some(Failure { message, at, code }) }
             }
             Event::TimedOut { after } => {
                 let message = format!("Timed out after {} s.", after.as_secs());
                 self.phase = Phase::TimedOut { message: message.clone(), after };
-                Step::Ended { rows: None, error: Some((message, None)) }
+                Step::Ended { rows: None, error: Some(Failure { message, at: None, code: None }) }
             }
             Event::Canceled => {
                 self.phase = Phase::Canceled;
@@ -333,13 +341,13 @@ mod tests {
         assert_eq!(exec.status(&ResultSet::default()), "Done in 0 ms · 7 rows affected");
 
         let mut exec = running();
-        let Step::Ended { error: Some((message, at)), .. } = exec.apply(Event::Error { message: "bad".into(), at: Some(3) }) else { panic!() };
-        assert_eq!((message.as_str(), at, exec.error()), ("bad", Some(3), Some("bad")));
+        let Step::Ended { error: Some(Failure { message, at, code }), .. } = exec.apply(Event::Error { message: "bad".into(), at: Some(3), code: Some("42601".into()) }) else { panic!() };
+        assert_eq!((message.as_str(), at, code.as_deref(), exec.error()), ("bad", Some(3), Some("42601"), Some("bad")));
         assert!(!exec.is_running() && !exec.is_done());
 
         let mut exec = running();
         let after = Duration::from_secs(30);
-        let Step::Ended { rows: None, error: Some((message, None)) } = exec.apply(Event::TimedOut { after }) else { panic!() };
+        let Step::Ended { rows: None, error: Some(Failure { message, at: None, code: None }) } = exec.apply(Event::TimedOut { after }) else { panic!() };
         assert_eq!((message.as_str(), exec.status(&grid).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
         assert!(exec.is_partial(), "an export says so");
         exec.explain_timeout("Roll back.".into());

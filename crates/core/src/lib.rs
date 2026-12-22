@@ -2,6 +2,7 @@
 //! future MCP server can all share it.
 
 pub mod access;
+pub mod activity;
 pub mod auth;
 pub mod check;
 pub mod clients;
@@ -16,6 +17,8 @@ pub mod layout;
 pub mod log;
 pub mod mask;
 pub mod params;
+mod private;
+pub mod proposals;
 pub mod schema;
 pub mod scripts;
 pub mod session;

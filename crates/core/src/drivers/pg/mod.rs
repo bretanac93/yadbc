@@ -600,8 +600,9 @@ impl Pg {
                 result
             });
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
+            let code = result.as_ref().err().and_then(|e| e.code()).map(|c| c.code().to_string());
             sink.interrupted = result.as_ref().is_err_and(interrupted);
-            sink.finish(result.map_err(pg_err), at);
+            sink.finish(result.map_err(pg_err), at, code);
         });
         Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }

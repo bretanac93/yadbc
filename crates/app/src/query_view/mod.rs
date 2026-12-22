@@ -20,10 +20,11 @@ use yadbc_core::schema::{Browse, TableKind};
 use std::collections::BTreeMap;
 
 use yadbc_sql::{Bound, bind, parameters, statement_at};
-use yadbc_core::{Event, ResultSet};
+use yadbc_core::{Event, Query, ResultSet};
 
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
+use crate::proposals::{Dispatch, Ended};
 use crate::completions::SqlCompletions;
 use crate::schema_tree::SchemaTree;
 
@@ -46,7 +47,7 @@ mod transaction;
 use browsing::Browsing;
 use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
-use execution::{Execution, Step};
+use execution::{Failure, Execution, Step};
 use grid::Grid;
 use crate::vim::VimCursor;
 pub use params::ParamStore;
@@ -134,6 +135,11 @@ pub struct QueryView {
     safety: Safety,
     /// What waits for the user to confirm it.
     confirm: Option<Pending>,
+    /// The agent's proposal this tab is running. One still being asked about is
+    /// in `confirm`, and goes away with it.
+    approved: Option<crate::proposals::Approved>,
+    /// Checking an approval once more, then sending it.
+    sending: Option<(Arc<Dispatch>, Task<()>)>,
     /// The last Explain's plan, shown instead of the results until something runs.
     plan: Load<yadbc_core::explain::Plan>,
     /// Cancels the Explain that `plan` is loading.
@@ -283,6 +289,8 @@ impl QueryView {
             run_after: None,
             safety,
             confirm: None,
+            approved: None,
+            sending: None,
             plan: Load::Idle,
             explaining: None,
             checker: None,
@@ -334,6 +342,9 @@ impl QueryView {
                 edit_on_double_click,
                 // Whatever typing hasn't been written yet, when the tab closes or the app quits.
                 cx.on_release(|this, cx| {
+                    if let Some((dispatch, _)) = &this.sending {
+                        dispatch.cancel();
+                    }
                     this.save_script(cx);
                 }),
                 cx.on_app_quit(|this, cx| {
@@ -348,6 +359,56 @@ impl QueryView {
     pub fn run_sql(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         self.set_sql(sql, window, cx);
         self.run(Run::Editor { current: false }, window, cx);
+    }
+
+    /// Runs a proposal the person approved, after the same questions as their
+    /// own SQL, and notes how it ended.
+    pub fn run_approved(&mut self, approved: crate::proposals::Approved, window: &mut Window, cx: &mut Context<Self>) {
+        let sql = approved.sql().to_string();
+        self.set_sql(sql.clone(), window, cx);
+        if self.sql(cx) != sql {
+            self.notice = Some(Err("Not run: the editor can't hold this SQL as it was shown.".into()));
+            return;
+        }
+        match self.caution(&sql) {
+            Some(caution) => self.ask(Act::Approved(Box::new(approved)), sql, caution.unfiltered, window, cx),
+            None => self.send_approved(approved, window, cx),
+        }
+    }
+
+    /// Runs the approved SQL, not the editor's, if it still may. The last step
+    /// of an approval, whatever was asked before it.
+    fn send_approved(&mut self, approved: crate::proposals::Approved, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let dispatch = Arc::new(Dispatch::default());
+        let ours = dispatch.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn({
+                    let dispatch = dispatch.clone();
+                    async move { approved.send(&session, &dispatch) }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sending = None;
+                match sent {
+                    Ok((approved, query)) => {
+                        dispatch.arrived(&query);
+                        let sql = approved.sql().to_string();
+                        this.notice = (this.sql(cx) != sql).then(|| Ok("This is the result of the SQL you approved, not of what's in the editor now.".into()));
+                        (this.approved, this.bound, this.sql_start) = (Some(approved), None, 0);
+                        this.start(query, sql, None, window, cx);
+                    }
+                    Err(why) => {
+                        this.notice = Some(Err(why));
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.sending = Some((ours, task));
+        cx.notify();
     }
 
     /// Formats the selection, or all of the editor's SQL; Undo takes it back.
@@ -383,24 +444,6 @@ impl QueryView {
     pub fn detach_script(&mut self) -> Option<PathBuf> {
         self._autosave = None;
         self.script.take().map(|(p, _)| p)
-    }
-
-    /// Adds `text` after this tab's SQL, saves the script, and puts the cursor
-    /// at the end. False for a tab with no script, such as a browsed table.
-    pub fn append_sql(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.script.is_none() {
-            return false;
-        }
-        let sql = yadbc_core::handoff::append_to(&self.sql(cx), text);
-        self.editor.update(cx, |e, cx| {
-            e.set_value(sql, window, cx);
-            let end = e.text().offset_to_position(e.text().len());
-            e.set_cursor_position(end, window, cx);
-        });
-        if self.save_script(cx) {
-            cx.emit(TabEvent::Saved);
-        }
-        true
     }
 
     pub fn script(&self) -> Option<&Path> {
@@ -454,12 +497,24 @@ impl QueryView {
         }
     }
 
+    /// Notes how an approved run ended, if this was one. `timed_out`: that it
+    /// did, and what became of the transaction.
+    fn end_approved(&mut self, rows: Option<u64>, error: Option<&Failure>, timed_out: Option<&str>) {
+        let Some(approved) = self.approved.take() else { return };
+        approved.end(match (error, timed_out) {
+            (_, Some(message)) => Ended::TimedOut(message),
+            (Some(e), _) => Ended::failed(&e.message, e.code.as_deref(), self.session.is_closed()),
+            (None, _) if rows.is_none() => Ended::Canceled,
+            (None, _) => Ended::Done { open: self.session.transaction().is_open() },
+        });
+    }
+
     /// Writes the query that just ended to the history.
-    fn record(&mut self, rows: Option<u64>, error: Option<String>, cx: &mut Context<Self>) {
+    fn record(&mut self, rows: Option<u64>, error: Option<&Failure>, cx: &mut Context<Self>) {
         let (Some(recorder), Some(sql)) = (&self.recorder, self.ran.take()) else { return };
         let elapsed = self.exec.elapsed();
         let ran_at = history::now().saturating_sub(elapsed.as_secs());
-        recorder.record(&Entry { sql, ran_at, elapsed, rows, error });
+        recorder.record(&Entry { sql, ran_at, elapsed, rows, error: error.map(|e| e.message.clone()) });
         cx.emit(TabEvent::Recorded);
     }
 
@@ -498,7 +553,7 @@ impl QueryView {
 
     /// A query or an Explain is under way: Cancel stops it, and nothing else starts.
     fn running(&self) -> bool {
-        self.exec.is_running() || matches!(self.plan, Load::Loading(_))
+        self.exec.is_running() || self.sending.is_some() || matches!(self.plan, Load::Loading(_))
     }
 
     /// The SQL to run from the editor, trimmed, and where it starts: the selection,
@@ -608,6 +663,11 @@ impl QueryView {
         {
             return self.ask(Act::Run(what), sql, caution.unfiltered, window, cx);
         }
+        self.start(self.session.query(sql.clone()), sql, browse, window, cx);
+    }
+
+    /// Shows `query`, just sent, which runs `sql`: the page `browse` describes, if any.
+    fn start(&mut self, query: Query, sql: String, browse: Option<Browse>, window: &mut Window, cx: &mut Context<Self>) {
         self.plan = Load::Idle;
         self.ran = browse.is_none().then(|| sql.clone());
         if browse.is_none() {
@@ -617,7 +677,7 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
-        self.exec = Execution::start(self.session.query(sql));
+        self.exec = Execution::start(query);
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
@@ -979,7 +1039,11 @@ impl QueryView {
     fn cancel(&mut self) {
         // What waited for a paused query to stop goes with it.
         self.run_after = None;
-        self.exec.cancel();
+        match &self.sending {
+            // Its task says how that went: the SQL may be on its way already.
+            Some((dispatch, _)) => dispatch.cancel(),
+            None => self.exec.cancel(),
+        }
         if let Load::Loading(_) = self.plan
             && let Some(stopper) = &self.explaining
         {
@@ -1010,22 +1074,28 @@ impl QueryView {
                 Step::Ended { rows, error: None } => {
                     stopped = rows.is_none();
                     self.restore_place(cx);
+                    self.end_approved(rows, None, None);
                     self.record(rows, None, cx);
                     if rows.is_some() && self.changes_schema {
                         self.sidebar.update(cx, |s, cx| s.reload(cx));
                     }
                 }
-                Step::Ended { error: Some((message, at)), .. } => {
+                Step::Ended { error: Some(failure), .. } => {
                     stopped = true;
+                    // An approved run's SQL isn't in the editor if that was edited since.
+                    let edited = self.approved.as_ref().is_some_and(|a| a.sql() != self.sql(cx));
                     if let Some(b) = &mut self.browsing {
                         b.restore = None;
                     }
                     let ran = self.ran.as_ref().map_or(transaction::Ran::One, |sql| transaction::Ran::of(sql, self.session.dialect()));
-                    self.record(None, Some(message.clone()), cx);
-                    if timed_out {
-                        let next = self.after_timeout(ran);
-                        self.exec.explain_timeout(format!("{message} {next}"));
+                    let explained = timed_out.then(|| format!("{} {}", failure.message, self.after_timeout(ran)));
+                    self.end_approved(None, Some(&failure), explained.as_deref());
+                    self.record(None, Some(&failure), cx);
+                    if let Some(explained) = explained {
+                        self.exec.explain_timeout(explained);
                     }
+                    let Failure { message, at, .. } = failure;
+                    let at = at.filter(|_| !edited);
                     let original = |at| self.bound.as_ref().map_or(at, |b| b.original_offset(at));
                     self.error_at = at.map(|at| self.sql_start + original(at));
                     if let Some(at) = self.error_at {
