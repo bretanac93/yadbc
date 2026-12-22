@@ -108,7 +108,7 @@ impl Sqlite {
                     let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
                         let _ = handle.set(conn.get_interrupt_handle());
                         let _watch = timeout::watch(&this_turn, &stop, this.limit);
-                        let result = run(conn, &sql, &mut sink, &this.tx, replaced);
+                        let result = lock_wait_within(conn, this.limit, || run(conn, &sql, &mut sink, &this.tx, replaced));
                         this.track(conn);
                         result
                     });
@@ -177,7 +177,7 @@ impl Sqlite {
             let handle = Arc::new(OnceLock::from(conn.get_interrupt_handle()));
             turn.start();
             let watch = timeout::watch(&turn, &Arc::new(Interrupt::Sqlite(handle)), this.limit);
-            let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql));
+            let result = lock_wait_within(conn, this.limit, || conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql)));
             drop(watch);
             // Nothing after the work is stopped, the commit least of all.
             RT.block_on(turn.end());
@@ -199,9 +199,29 @@ impl Sqlite {
     }
 }
 
-/// Whether an interrupt stopped it.
+/// Runs `work` waiting for another connection's lock only just longer than
+/// `limit`: an interrupt doesn't end that wait, 5 s unless `pragma busy_timeout`
+/// says otherwise.
+fn lock_wait_within<T>(conn: &rusqlite::Connection, limit: Option<Duration>, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let Some(limit) = limit else { return work() };
+    let wait = || conn.query_row("pragma busy_timeout", [], |row| row.get::<_, u32>(0)).map(|ms| Duration::from_millis(ms.into()));
+    let (before, short) = (wait()?, limit.saturating_add(Duration::from_millis(100)));
+    if before <= short {
+        return work();
+    }
+    conn.busy_timeout(short)?;
+    let result = work();
+    // Unless `work` set another.
+    if wait().is_ok_and(|now| now != short) {
+        return result;
+    }
+    let _ = conn.busy_timeout(before);
+    result
+}
+
+/// Whether an interrupt stopped it, or may have while it waited for a lock.
 fn interrupted(e: &rusqlite::Error) -> bool {
-    e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted | rusqlite::ErrorCode::DatabaseBusy))
 }
 
 fn state(conn: &rusqlite::Connection) -> TxState {

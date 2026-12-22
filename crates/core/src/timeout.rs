@@ -358,6 +358,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// SQLite sleeps until another connection's lock is gone, deaf to interrupts.
+    #[test]
+    fn sqlite_times_out_waiting_for_a_lock() {
+        let path = std::env::temp_dir().join(format!("yadbc-locked-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let other = rusqlite::Connection::open(&path).unwrap();
+        other.execute_batch("create table t (id integer primary key); begin immediate").unwrap();
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy())).with_timeout(Some(LIMIT));
+        let insert = "insert into t values (1)";
+        let started = std::time::Instant::now();
+        assert_eq!(run(&session, insert).err().as_deref(), Some(LATE));
+        assert_eq!(RT.block_on(session.apply(vec![insert.into()])).unwrap_err(), LATE);
+        // Saves join an open transaction, and it survives one that's late.
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        assert_eq!(RT.block_on(session.apply(vec![insert.into()])).unwrap_err(), LATE);
+        assert_eq!(session.transaction().state, TxState::Open);
+        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        other.execute_batch("rollback").unwrap();
+        RT.block_on(session.apply(vec![insert.into()])).unwrap();
+        assert_eq!(run(&session, "select id from t").unwrap().rows(), 1);
+        // The connection's own setting is back, or the user's.
+        for (set, wait) in [("select 1", "5000"), ("pragma busy_timeout = 7000", "7000"), ("select 1", "7000")] {
+            run(&session, set).unwrap();
+            assert_eq!(run(&session.clone().with_timeout(None), "pragma busy_timeout").unwrap().get(0, 0), Some(wait), "{set}");
+        }
+        drop((session, other));
+        std::fs::remove_file(&path).unwrap();
+    }
+
     #[test]
     fn pg_timeouts() {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
