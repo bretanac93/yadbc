@@ -196,6 +196,7 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 - On every connection, an `update` or `delete` without `where` waits for "Run anyway".
 - **Ask before running: all writes and schema changes** shows the connection, the database and the exact SQL before a run, a grid save or an Explain that writes, and waits for you to confirm it. A CSV import shows the file, how many rows and statements it has, and where its SQL starts. Anything that isn't certain to only read counts as a write, such as calling a function that isn't the database's own. The SQL can't show everything: a view, an operator or your own overload of a built-in function may still write. Read-only connections don't ask.
 - **Timeout in seconds** stops a run, save, import or Explain that has waited that long for the database; there's no limit by default. Reading a paused result doesn't count, and commits are never stopped. yadbc then says what became of the transaction and how to go on. If the database doesn't stop within 30 more seconds, also after you cancel a run on such a connection, its connection is closed and the tab offers to reconnect. Postgres may keep a statement's locks until that statement ends, because it doesn't notice the closed connection sooner. On a very slow network, a cancel that arrives more than 5 seconds late can stop the next query on that connection instead.
+- The last two are for what runs in the app. AI agents with **Read and write** access aren't asked and have no timeout: give them less under **AI agents**, next to those settings.
 
 ## Themes
 
@@ -217,7 +218,9 @@ Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are add
 - **Read only** (default) lets agents run reads and send writes to the scratchpad. On Postgres and MySQL a read is one statement in a read-only transaction that is always rolled back; SQLite files are opened read-only. A function that opens its own connection (`dblink`) could still write, so for a hard guarantee, connect as a read-only role.
 - **Read and write** allows immediate writes and schema changes. Use only with disposable databases.
 
-Save applies SQL access to all clients. Read-only connections still refuse writes. Client setup and removal take effect immediately.
+Save applies SQL access to all clients. Client setup and removal take effect immediately.
+
+A connection can have its own access, under **Safety** in its settings: one of the three above, or **Disabled**, which hides it from agents entirely. That way agents can write to a local database, read staging and never reach production, with all three open. A connection's own access replaces the global setting, whether it allows more or less; **Same as Settings** follows it. Either way, agents can't write on a read-only connection. Changes apply from the agent's next call.
 
 By hand, with Claude Code:
 

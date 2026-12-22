@@ -14,6 +14,7 @@ use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use yadbc_core::Session;
+use yadbc_core::access::Access;
 use yadbc_core::connections::{self, Connection, Kind, Saved, ServerSettings};
 
 use crate::connection_form::*;
@@ -65,6 +66,7 @@ pub struct ConnectionsView {
     color: Choice,
     confirm: Choice,
     timeout: Entity<InputState>,
+    agents: Choice,
     read_only: bool,
     /// The folded sections that are open.
     open: Vec<Section>,
@@ -122,6 +124,7 @@ impl ConnectionsView {
         let password_from = choice(vec![PW_SAVED, PW_COMMAND]);
         let color = choice(COLOR_LABELS.to_vec());
         let confirm = choice(CONFIRMS.map(|(label, _)| label).to_vec());
+        let agents = choice(std::iter::once(AGENTS_FOLLOW).chain(Access::ALL.map(Access::label)).collect());
         let group = cx.new(|cx| SelectState::new(group_items(&saved), Some(IndexPath::default()), window, cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections"));
         // The form shows different fields per driver and trust choice.
@@ -133,6 +136,7 @@ impl ConnectionsView {
             cx.subscribe_in(&trust, window, rerender),
             cx.subscribe_in(&password_from, window, rerender),
             cx.subscribe_in(&ssl_mode, window, rerender),
+            cx.subscribe_in(&agents, window, rerender),
             cx.subscribe(&search, |_, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify()
@@ -166,6 +170,7 @@ impl ConnectionsView {
             color,
             confirm,
             timeout,
+            agents,
             read_only: false,
             open: vec![],
             ssh_host,
@@ -354,8 +359,8 @@ impl ConnectionsView {
     }
 
     /// The choices, in [`ConnectionForm::choices`] order.
-    fn choices(&self) -> [&Choice; 7] {
-        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route, &self.color, &self.confirm]
+    fn choices(&self) -> [&Choice; 8] {
+        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route, &self.color, &self.confirm, &self.agents]
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -823,6 +828,16 @@ impl Render for ConnectionsView {
                     .into_any_element(),
                 Section::Safety => {
                     let hint = |text: &'static str| div().text_sm().text_color(muted).child(text);
+                    let agents = draft.agents;
+                    let writes = agents == Access::ReadWrite.label();
+                    let agents_hint = match agents {
+                        AGENTS_FOLLOW => "Follows Settings → AI agents.",
+                        _ if agents == Access::Disabled.label() => "Agents can't use this connection or see that it exists.",
+                        _ if agents == Access::Scratchpad.label() => "Agents see its tables. You review and run all SQL.",
+                        _ if writes && read_only => "This connection is read-only, so agents can only read.",
+                        _ if writes => "Writes take effect immediately. Use only with disposable databases.",
+                        _ => "Agents can run reads. You review writes in the scratchpad.",
+                    };
                     Form::new()
                         .child(
                             Field::new().label("Ask before running").child(
@@ -840,6 +855,15 @@ impl Render for ConnectionsView {
                                     .gap_1()
                                     .child(Input::new(&self.timeout).aria_label("Timeout in seconds"))
                                     .child(hint("How long a run, save or import may wait for the database before it's stopped.")),
+                            ),
+                        )
+                        .child(
+                            Field::new().label("AI agents").child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(Select::new(&self.agents).accessibility_label("AI agents"))
+                                    .child(div().text_sm().text_color(if writes && !read_only { cx.theme().danger } else { muted }).child(agents_hint)),
                             ),
                         )
                         .into_any_element()

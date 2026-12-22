@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::access::Access;
+use crate::connections::Connection;
 use crate::scripts;
 
 /// `~/.local/share/yadbc/inbox` on Linux.
@@ -34,6 +36,17 @@ pub struct Open {
     /// The one showing.
     #[serde(default)]
     pub active: bool,
+    /// The [`Connection::fingerprint`] it was opened with; `None` from an app
+    /// older than this. The list lags an edit by up to a second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl Open {
+    /// Whether this is an entry for `conn` from before it pointed elsewhere.
+    pub fn outdated(&self, conn: &Connection) -> bool {
+        self.id == conn.id && self.target.as_ref().is_some_and(|t| *t != conn.fingerprint())
+    }
 }
 
 /// The app counts as running if it checked the inbox this recently.
@@ -131,6 +144,33 @@ pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
     }).collect()
 }
 
+/// What the app does with a note, by what the files say now.
+#[derive(Debug, PartialEq)]
+pub enum Delivery<'a> {
+    /// Add it to this connection's scratchpad.
+    Deliver(&'a Connection),
+    /// Agents lost the connection since they sent it: this one, or `None` if
+    /// it was deleted.
+    Discard(Option<&'a Connection>),
+    /// Leave it for the next check: nobody can tell whether it's allowed, or
+    /// this connection is still open on what it pointed to before. Its scripts
+    /// are that workspace's too, so the SQL could end up run there.
+    Keep(Option<&'a Connection>),
+}
+
+/// Decides on a note for `connection`, given what [`crate::access::saved`]
+/// says and, if it's open, the connection its workspace was opened from.
+pub fn delivery<'a>(connection: &str, saved: &'a Result<Vec<(Connection, Access)>, String>, opened: Option<&Connection>) -> Delivery<'a> {
+    let Ok(saved) = saved else { return Delivery::Keep(None) };
+    match saved.iter().find(|(c, _)| c.id == connection) {
+        Some((c, access)) if *access > Access::Disabled => match opened {
+            Some(opened) if !opened.same_target(c) => Delivery::Keep(Some(c)),
+            _ => Delivery::Deliver(c),
+        },
+        found => Delivery::Discard(found.map(|(c, _)| c)),
+    }
+}
+
 /// Only one app can claim a note, and only while its target matches.
 pub fn claim(path: &Path, note: &Note, open: &[Open]) -> bool {
     let current = open.iter().find(|o| o.id == note.connection);
@@ -215,7 +255,7 @@ mod tests {
         assert!(claim(&notes[0].0, &notes[0].1, &[]));
         let path = &notes[1].0;
         assert!(!claim(path, note, &[]));
-        let mut open = [Open { id: "c2".into(), database: None, active: true }];
+        let mut open = [Open { id: "c2".into(), database: None, active: true, target: None }];
         assert!(!claim(path, note, &open));
         open[0].database = Some("archive".into());
         assert!(claim(path, note, &open));
@@ -231,8 +271,27 @@ mod tests {
     }
 
     #[test]
+    fn notes_reach_only_connections_agents_still_have() {
+        let conn = |id: &str| Connection { id: id.into(), ..Connection::new(id.into(), crate::connections::Kind::Sqlite { path: "/x.db".into() }) };
+        let saved = Ok(vec![(conn("open"), Access::Scratchpad), (conn("closed"), Access::Disabled)]);
+        assert_eq!(delivery("open", &saved, None), Delivery::Deliver(&conn("open")));
+        assert_eq!(delivery("closed", &saved, None), Delivery::Discard(Some(&conn("closed"))));
+        assert_eq!(delivery("deleted", &saved, None), Delivery::Discard(None));
+        assert_eq!(delivery("open", &Err("no such file".into()), None), Delivery::Keep(None));
+        // Open: delivered there, unless the saved one points elsewhere since.
+        let renamed = Connection { name: "x".into(), ..conn("open") };
+        assert_eq!(delivery("open", &saved, Some(&renamed)), Delivery::Deliver(&conn("open")));
+        let before = |id| Connection { kind: crate::connections::Kind::Sqlite { path: "/prod.db".into() }, ..conn(id) };
+        assert_eq!(delivery("open", &saved, Some(&before("open"))), Delivery::Keep(Some(&conn("open"))));
+        // Nor to a tab that would run it without the question it should ask now.
+        let asks = Connection { confirm: crate::connections::Confirm::Writes, ..conn("open") };
+        assert_eq!(delivery("open", &Ok(vec![(asks.clone(), Access::Scratchpad)]), Some(&conn("open"))), Delivery::Keep(Some(&asks)));
+        assert_eq!(delivery("closed", &saved, Some(&before("closed"))), Delivery::Discard(Some(&conn("closed"))));
+    }
+
+    #[test]
     fn scratchpad_waits_for_the_pinned_database() {
-        let current = Open { id: "c".into(), database: Some("archive".into()), active: false };
+        let current = Open { id: "c".into(), database: Some("archive".into()), active: false, target: None };
         assert!(matches_database(Some("archive"), Some(&current)));
         assert!(!matches_database(Some("other"), Some(&current)));
         assert!(!matches_database(None, Some(&current)));
@@ -245,8 +304,8 @@ mod tests {
         let inbox = std::env::temp_dir().join(format!("yadbc-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&inbox);
         let open = [
-            Open { id: "billing".into(), database: None, active: false },
-            Open { id: "orders".into(), database: Some("analytics".into()), active: true },
+            Open { id: "billing".into(), database: None, active: false, target: None },
+            Open { id: "orders".into(), database: Some("analytics".into()), active: true, target: Some("t".into()) },
         ];
         publish_open(&inbox, &open).unwrap();
         assert_eq!(open_in_app(&inbox), [], "not running: nothing open");

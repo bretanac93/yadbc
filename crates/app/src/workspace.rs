@@ -270,11 +270,6 @@ impl Workspace {
         }
     }
 
-    /// Whether this is the saved connection `id`.
-    pub fn is_connection(&self, id: &str) -> bool {
-        self.scripts.as_ref().is_some_and(|(dir, _)| *dir == scripts::dir(id))
-    }
-
     /// Adds SQL an agent sent after the active tab's; a browsed table's tab has
     /// no script, so it goes to a new tab then.
     pub fn append_sql(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
