@@ -284,6 +284,8 @@ impl Sink {
         true
     }
 
+    /// Canceled. Look right before sending a statement too: the server ignores
+    /// a cancel that comes before it.
     pub(crate) fn stopped(&self) -> bool {
         self.turn.stopped()
     }
@@ -316,15 +318,15 @@ impl Sink {
         }
     }
 
-    pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>) {
+    pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>, code: Option<String>) {
         self.flush();
         let ev = match result {
             // Whether or not it was canceled, nobody knows what it did.
-            Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None },
+            Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None, code: None },
             _ if self.stopped() => Event::Canceled,
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
             Err(_) if let Some(Late::Stopped(after)) = self.turn.clock.late(self.interrupted) => Event::TimedOut { after },
-            Err(message) => Event::Error { message, at },
+            Err(message) => Event::Error { message, at, code },
         };
         let _ = self.tx.send_blocking(ev);
     }
@@ -335,7 +337,7 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, turn) = Sink::new();
     thread::spawn(move || {
         if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
-            return sink.finish(Ok(0), None);
+            return sink.finish(Ok(0), None, None);
         }
         for r in 0..rows {
             for c in 0..cols {
@@ -348,10 +350,10 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
                 }
             }
             if !sink.row_done() {
-                return sink.finish(Ok(r as u64 + 1), None);
+                return sink.finish(Ok(r as u64 + 1), None, None);
             }
         }
-        sink.finish(Ok(rows as u64), None);
+        sink.finish(Ok(rows as u64), None, None);
     });
     Query { events, stopper: Stopper { turn, interrupt: Arc::new(Interrupt::None) }, _owner: None }
 }

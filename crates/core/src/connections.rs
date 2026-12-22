@@ -184,6 +184,21 @@ impl Connection {
         Connection { name: String::new(), color: None, group: None, agents: None, ..self.clone() }
     }
 
+    /// The database SQL runs on: the one `switched` to, else the connection's
+    /// own. SQLite's is its file; `None` for a MySQL connection that picks none.
+    pub fn database(&self, switched: Option<&str>) -> Option<String> {
+        if let Some(database) = switched {
+            return Some(database.into());
+        }
+        match &self.kind {
+            // As Postgres does without one.
+            Kind::Postgres(s) if s.database.is_empty() => Some(s.user.clone()),
+            Kind::Postgres(s) | Kind::Mysql(s) => Some(s.database.clone()),
+            Kind::Sqlite { path } => Some(Path::new(path).file_name().map_or(path.clone(), |f| f.to_string_lossy().into_owned())),
+        }
+        .filter(|d| !d.is_empty())
+    }
+
     /// Whether a session opened from `self` is still one to `saved`.
     pub fn same_target(&self, saved: &Connection) -> bool {
         self.target() == saved.target()
@@ -466,6 +481,18 @@ mod tests {
         symlink("loop.toml", dir.join("loop.toml")).unwrap();
         assert!(replace_file(&dir.join("loop.toml"), "").is_err());
         assert_eq!(std::fs::read_dir(dir.join("dotfiles")).unwrap().count(), 1, "no temporary files left");
+    }
+
+    #[test]
+    fn the_database_is_always_named() {
+        let on = |database: &str| ServerSettings { user: "app".into(), database: database.into(), ..ServerSettings::default() };
+        let name = |kind: Kind, switched| Connection::new("x".into(), kind).database(switched);
+        assert_eq!(name(Kind::Postgres(on("billing")), None).as_deref(), Some("billing"));
+        assert_eq!(name(Kind::Postgres(on("billing")), Some("archive")).as_deref(), Some("archive"));
+        assert_eq!(name(Kind::Postgres(on("")), None).as_deref(), Some("app"));
+        assert_eq!(name(Kind::Mysql(on("shop")), None).as_deref(), Some("shop"));
+        assert_eq!(name(Kind::Mysql(on("")), None), None);
+        assert_eq!(name(Kind::Sqlite { path: "/data/shop.db".into() }, None).as_deref(), Some("shop.db"));
     }
 
     #[test]

@@ -388,6 +388,9 @@ impl Pg {
                         client.batch_execute("begin transaction read only; select 1").await?;
                         began = true;
                     }
+                    if sink.stopped() {
+                        return Ok(0);
+                    }
                     let stream = client.simple_query_raw(&sql).await?;
                     futures_util::pin_mut!(stream);
                     let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
@@ -441,8 +444,9 @@ impl Pg {
                 result
             });
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
+            let code = result.as_ref().err().and_then(|e| e.code()).map(|c| c.code().to_string());
             sink.interrupted = result.as_ref().is_err_and(interrupted);
-            sink.finish(result.map_err(pg_err), at);
+            sink.finish(result.map_err(pg_err), at, code);
         });
         Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }

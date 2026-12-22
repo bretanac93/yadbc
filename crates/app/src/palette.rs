@@ -20,7 +20,7 @@ use crate::query_view::{
 };
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowHistory, ShowSchema, ShowScripts, Workspace};
-use crate::{OpenSettings, Screen, Shell, theme};
+use crate::{OpenSettings, ReviewProposals, Screen, Shell, theme};
 
 actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]);
 
@@ -71,6 +71,7 @@ fn commands() -> Vec<Listed> {
         own("Close connection", CloseConnection),
         own("Toggle Vim keys", ToggleVim),
         own("Change theme", ChangeTheme),
+        own("Review agent proposals", ReviewProposals),
         own("Open settings", OpenSettings),
     ]
 }

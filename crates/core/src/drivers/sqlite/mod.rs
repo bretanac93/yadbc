@@ -127,8 +127,12 @@ impl Sqlite {
                 }
                 _ => None,
             };
+            let code = match &result {
+                Err(rusqlite::Error::SqliteFailure(error, _) | rusqlite::Error::SqlInputError { error, .. }) => Some(error.extended_code.to_string()),
+                _ => None,
+            };
             sink.interrupted = result.as_ref().is_err_and(interrupted);
-            sink.finish(result.map_err(|e| e.to_string()), at);
+            sink.finish(result.map_err(|e| e.to_string()), at, code);
         });
         Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
