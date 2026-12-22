@@ -130,6 +130,9 @@ pub enum Event {
     Done { rows: u64, elapsed: Duration },
     /// `at`: byte offset in the SQL the error points at, when the database says.
     Error { message: String, at: Option<usize> },
+    /// Stopped for taking longer than the session's limit, `after`. Rows sent
+    /// before it are kept.
+    TimedOut { after: Duration },
     /// Stopped by `Query::cancel`. Rows sent before it are kept.
     Canceled,
 }

@@ -8,14 +8,15 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use crate::Event;
+use crate::{Event, timeout};
 use crate::check::CheckError;
 use crate::mask::{self, Catalog, Known, Name, Rule, Statement};
-use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper};
-use crate::transaction::{Step, Tracker, Transaction, TxState};
+use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
+use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
 /// databases it attaches.
@@ -59,6 +60,8 @@ pub struct Sqlite {
     pub read_only: bool,
     /// Opened by the first query.
     conn: Arc<Mutex<Option<Open>>>,
+    /// See [`crate::Session::with_timeout`].
+    pub(crate) limit: Option<Duration>,
     pub(crate) tx: Tracker,
     /// Interrupts `conn`, once that's open.
     interrupt: Arc<std::sync::Mutex<Option<rusqlite::InterruptHandle>>>,
@@ -82,7 +85,7 @@ impl Sqlite {
                 handle.interrupt();
             }
         });
-        Self { path, read_only, conn: Arc::default(), tx: Tracker::default(), interrupt, gone, owner: Some(owner), masks }
+        Self { path, read_only, conn: Arc::default(), limit: None, tx: Tracker::default(), interrupt, gone, owner: Some(owner), masks }
     }
 
     /// Marks the columns `rules` cover as masked in every result, here and on
@@ -104,20 +107,22 @@ impl Sqlite {
 
     /// Another connection to the same file.
     pub(crate) fn reconnect(&self) -> Self {
-        Self::with_access(self.path.clone(), self.read_only, self.masks.clone())
+        Self { limit: self.limit, ..Self::with_access(self.path.clone(), self.read_only, self.masks.clone()) }
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
         let (mut sink, events, turn) = Sink::new();
         let (this, this_turn) = (Self { owner: None, ..self.clone() }, turn.clone());
-        let interrupt = Arc::new(OnceLock::new());
-        let handle = interrupt.clone();
+        let handle = Arc::new(OnceLock::new());
+        let interrupt = Arc::new(Interrupt::Sqlite(handle.clone()));
+        let stop = interrupt.clone();
         thread::spawn(move || {
             let result = match RT.block_on(sink.wait(&this.conn, &this.gone)) {
                 Some(mut slot) => {
                     let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
                         let _ = handle.set(conn.get_interrupt_handle());
-                        let result = run(conn, &sql, &mut sink, &this, replaced);
+                        let _watch = timeout::watch(&this_turn, &stop, this.limit);
+                        let result = lock_wait_within(conn, this.limit, || run(conn, &sql, &mut sink, &this, replaced));
                         this.track(conn);
                         result
                     });
@@ -136,9 +141,10 @@ impl Sqlite {
                 }
                 _ => None,
             };
+            sink.interrupted = result.as_ref().is_err_and(interrupted);
             sink.finish(result.map_err(|e| e.to_string()), at);
         });
-        Query { events, stopper: Stopper { turn, interrupt: Interrupt::Sqlite(interrupt) }, _owner: self.owner.clone() }
+        Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
 
     /// On a read-only connection of its own.
@@ -173,7 +179,8 @@ impl Sqlite {
     pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
         let this = Self { owner: None, ..self.clone() };
         RT.spawn_blocking(move || {
-            let mut slot = this.conn.clone().blocking_lock_owned();
+            let turn = Arc::<Turn>::default();
+            let mut slot = RT.block_on(turn.wait(&this.conn)).ok_or(CANCELED)?;
             before.check_same(&this.tx.get())?;
             let (conn, replaced) = this.connection(&mut slot).map_err(|e| e.to_string())?;
             if replaced {
@@ -181,14 +188,21 @@ impl Sqlite {
             }
             let (joins, step) = (!conn.is_autocommit(), Step::new());
             let (begin, end) = if joins { (step.begin(), step.release()) } else { ("begin".into(), "commit".into()) };
-            let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql)).and_then(|()| conn.execute_batch(&end));
+            let handle = Arc::new(OnceLock::from(conn.get_interrupt_handle()));
+            turn.start();
+            let watch = timeout::watch(&turn, &Arc::new(Interrupt::Sqlite(handle)), this.limit);
+            let result = lock_wait_within(conn, this.limit, || conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql)));
+            drop(watch);
+            // Nothing after the work is stopped, the commit least of all.
+            RT.block_on(turn.end());
+            let result = result.and_then(|()| conn.execute_batch(&end));
             // Some errors, such as a full disk, have already undone everything.
             if result.is_err() && !conn.is_autocommit() {
                 let undo = if joins { format!("{}; {}", step.undo(), step.release()) } else { "rollback".into() };
                 let _ = conn.execute_batch(&undo);
             }
             this.track(conn);
-            result.map_err(|e| e.to_string())
+            result.map_err(|e| turn.failure(e.to_string(), interrupted(&e)))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -197,6 +211,31 @@ impl Sqlite {
     pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
         check(self.path.clone(), sql).await
     }
+}
+
+/// Runs `work` waiting for another connection's lock only just longer than
+/// `limit`: an interrupt doesn't end that wait, 5 s unless `pragma busy_timeout`
+/// says otherwise.
+fn lock_wait_within<T>(conn: &rusqlite::Connection, limit: Option<Duration>, work: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    let Some(limit) = limit else { return work() };
+    let wait = || conn.query_row("pragma busy_timeout", [], |row| row.get::<_, u32>(0)).map(|ms| Duration::from_millis(ms.into()));
+    let (before, short) = (wait()?, limit.saturating_add(Duration::from_millis(100)));
+    if before <= short {
+        return work();
+    }
+    conn.busy_timeout(short)?;
+    let result = work();
+    // Unless `work` set another.
+    if wait().is_ok_and(|now| now != short) {
+        return result;
+    }
+    let _ = conn.busy_timeout(before);
+    result
+}
+
+/// Whether an interrupt stopped it, or may have while it waited for a lock.
+fn interrupted(e: &rusqlite::Error) -> bool {
+    matches!(e.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted | rusqlite::ErrorCode::DatabaseBusy))
 }
 
 fn state(conn: &rusqlite::Connection) -> TxState {

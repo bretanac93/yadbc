@@ -2,7 +2,7 @@
 //! connection, and checked and turned back into one.
 
 use yadbc_core::access::Access;
-use yadbc_core::connections::{COLORS, Connection, Kind, ServerSettings, SslMode};
+use yadbc_core::connections::{COLORS, Confirm, Connection, Kind, ServerSettings, SslMode};
 use yadbc_core::mask;
 use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
@@ -18,6 +18,7 @@ pub const DIRECT: &str = "Direct";
 pub const THROUGH_SSH: &str = "Through SSH";
 pub const PW_SAVED: &str = "Saved password";
 pub const PW_COMMAND: &str = "A command's output";
+pub const CONFIRMS: [(&str, Confirm); 2] = [("Updates and deletes with no WHERE", Confirm::Unfiltered), ("All writes and schema changes", Confirm::Writes)];
 /// A connection without its own agent access; the other choices are [`Access`]'s labels.
 pub const AGENTS_FOLLOW: &str = "Same as Settings";
 /// The colour choices: "None", then core's [`COLORS`] capitalized.
@@ -54,6 +55,9 @@ pub struct ConnectionForm {
     /// The masking rules, separated by commas.
     pub masks: String,
     pub color: &'static str,
+    pub confirm: &'static str,
+    /// In seconds; empty for no limit.
+    pub timeout: String,
     pub agents: &'static str,
     pub read_only: bool,
     /// The group's id, kept as is: the view picks it.
@@ -97,6 +101,8 @@ impl From<&Connection> for ConnectionForm {
             ssh_key: ssh.key,
             masks: mask::to_text(&conn.masks),
             color: COLOR_LABELS.into_iter().find(|l| conn.color.as_deref().is_some_and(|c| l.eq_ignore_ascii_case(c))).unwrap_or("None"),
+            confirm: CONFIRMS.iter().find(|(_, c)| *c == conn.confirm).map_or("", |(l, _)| *l),
+            timeout: conn.timeout.map_or(String::new(), |t| t.to_string()),
             agents: conn.agents.map_or(AGENTS_FOLLOW, Access::label),
             read_only: conn.read_only,
             group: conn.group.clone(),
@@ -106,7 +112,7 @@ impl From<&Connection> for ConnectionForm {
 
 impl ConnectionForm {
     /// The text fields, in a fixed order the view pairs its inputs with.
-    pub fn texts(&self) -> [&String; 15] {
+    pub fn texts(&self) -> [&String; 16] {
         [
             &self.name,
             &self.host,
@@ -123,10 +129,11 @@ impl ConnectionForm {
             &self.ssh_user,
             &self.ssh_key,
             &self.masks,
+            &self.timeout,
         ]
     }
 
-    pub fn texts_mut(&mut self) -> [&mut String; 15] {
+    pub fn texts_mut(&mut self) -> [&mut String; 16] {
         [
             &mut self.name,
             &mut self.host,
@@ -143,16 +150,17 @@ impl ConnectionForm {
             &mut self.ssh_user,
             &mut self.ssh_key,
             &mut self.masks,
+            &mut self.timeout,
         ]
     }
 
     /// The choices, in a fixed order the view pairs its selects with.
-    pub fn choices(&self) -> [&'static str; 7] {
-        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route, self.color, self.agents]
+    pub fn choices(&self) -> [&'static str; 8] {
+        [self.driver, self.ssl_mode, self.trust, self.password_from, self.route, self.color, self.confirm, self.agents]
     }
 
-    pub fn choices_mut(&mut self) -> [&mut &'static str; 7] {
-        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route, &mut self.color, &mut self.agents]
+    pub fn choices_mut(&mut self) -> [&mut &'static str; 8] {
+        [&mut self.driver, &mut self.ssl_mode, &mut self.trust, &mut self.password_from, &mut self.route, &mut self.color, &mut self.confirm, &mut self.agents]
     }
 
     /// Checks the form and builds the connection: `id` when it updates a saved
@@ -222,6 +230,10 @@ impl ConnectionForm {
             };
             if mysql { Kind::Mysql(settings) } else { Kind::Postgres(settings) }
         };
+        let timeout = match text(&self.timeout) {
+            t if t.is_empty() => None,
+            t => Some(t.parse().map_err(|_| format!("Timeout must be a whole number of seconds, 1 or more, not “{t}”. Leave it empty for no limit."))?),
+        };
         let name = match text(&self.name) {
             name if !name.is_empty() => name,
             _ => match (&kind, kind.server()) {
@@ -233,6 +245,9 @@ impl ConnectionForm {
         let mut conn = Connection::new(name, kind);
         conn.color = COLORS.into_iter().find(|c| c.eq_ignore_ascii_case(self.color)).map(String::from);
         conn.read_only = self.read_only;
+        // A choice that isn't there asks about everything.
+        conn.confirm = CONFIRMS.iter().find(|(l, _)| *l == self.confirm).map_or(Confirm::Writes, |(_, c)| *c);
+        conn.timeout = timeout;
         conn.agents = Access::ALL.into_iter().find(|a| a.label() == self.agents);
         conn.group = self.group.clone();
         conn.masks = mask::parse(&self.masks)?;
@@ -253,7 +268,7 @@ pub enum Section {
     Masking,
     /// Group and read-only.
     Organize,
-    /// What AI agents may do.
+    /// What asks before it runs, how long it may take, and what AI agents may do.
     Safety,
 }
 
@@ -320,7 +335,14 @@ impl ConnectionForm {
                     parts.push("read-only".into());
                 }
             }
-            Section::Safety => parts.push(format!("AI agents: {}", self.agents.to_lowercase())),
+            Section::Safety => {
+                parts.push(if self.asks_about_writes() { "Asks before every write" } else { "Asks when WHERE is missing" }.into());
+                parts.push(match self.timeout.trim() {
+                    "" => "no timeout".into(),
+                    t => format!("{t} s timeout"),
+                });
+                parts.push(format!("AI agents: {}", self.agents.to_lowercase()));
+            }
         }
         parts.join(" · ")
     }
@@ -335,9 +357,14 @@ impl ConnectionForm {
             }
             Section::Ssh => self.route == THROUGH_SSH,
             Section::Masking => !self.masks.trim().is_empty(),
-            // Their summaries say all they hold.
-            Section::Organize | Section::Safety => false,
+            // Its summary says all it holds.
+            Section::Organize => false,
+            Section::Safety => self.asks_about_writes() || !self.timeout.trim().is_empty(),
         }
+    }
+
+    fn asks_about_writes(&self) -> bool {
+        self.confirm != CONFIRMS[0].0
     }
 }
 
@@ -383,6 +410,7 @@ mod tests {
         let mut prod = Connection::new("prod".into(), Kind::Postgres(pg));
         (prod.color, prod.read_only, prod.group) = (Some("red".into()), true, Some("shop".into()));
         prod.masks = mask::parse("public.users.email, ssn").unwrap();
+        (prod.confirm, prod.timeout) = (Confirm::Writes, std::num::NonZeroU32::new(30));
         let my = Connection::new("my".into(), Kind::Mysql(ServerSettings { port: 3307, ..ServerSettings::default() }));
         let agents = Access::ALL.map(|a| Connection { agents: Some(a), ..my.clone() });
         for conn in [prod, my, Connection::new("local".into(), Kind::Sqlite { path: "/x.db".into() })].into_iter().chain(agents) {
@@ -416,8 +444,9 @@ mod tests {
         assert_eq!(pg.summary(Section::Ssh, None), "Off");
         assert_eq!(pg.summary(Section::Masking, None), "Off");
         assert_eq!(pg.summary(Section::Organize, None), "No group");
-        assert_eq!(pg.summary(Section::Safety, None), "AI agents: same as settings");
-        assert_eq!(ConnectionForm { agents: "Read only", ..blank_pg() }.summary(Section::Safety, None), "AI agents: read only");
+        assert_eq!(pg.summary(Section::Safety, None), "Asks when WHERE is missing · no timeout · AI agents: same as settings");
+        let safe = ConnectionForm { confirm: CONFIRMS[1].0, timeout: " 30 ".into(), agents: "Read only", ..blank_pg() };
+        assert_eq!(safe.summary(Section::Safety, None), "Asks before every write · 30 s timeout · AI agents: read only");
         let set = ConnectionForm {
             ssl_mode: "Require",
             trust: TRUST_NONE,
@@ -452,6 +481,9 @@ mod tests {
         assert!(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }.customized(Section::Ssh));
         assert_eq!(Section::for_driver(SQLITE), [Section::Masking, Section::Organize, Section::Safety]);
         assert!(ConnectionForm { masks: "users.".into(), ..blank_pg() }.customized(Section::Masking));
+        for form in [ConnectionForm { timeout: "x".into(), ..blank_pg() }, ConnectionForm { confirm: CONFIRMS[1].0, ..blank_pg() }] {
+            assert!(form.customized(Section::Safety), "{form:?}");
+        }
     }
 
     #[test]
@@ -459,6 +491,9 @@ mod tests {
         let err = |form: ConnectionForm| form.to_connection(None, "").unwrap_err();
         assert_eq!(err(ConnectionForm { driver: SQLITE, ..blank_pg() }), "Choose the database file.");
         assert!(err(ConnectionForm { port: "54x".into(), ..blank_pg() }).starts_with("Port must be a number"));
+        for timeout in ["0", "-1", "1.5", "30s"] {
+            assert!(err(ConnectionForm { timeout: timeout.into(), ..blank_pg() }).starts_with("Timeout must be"), "{timeout}");
+        }
         assert_eq!(err(ConnectionForm { trust: TRUST_FILE, ..blank_pg() }), "Choose the certificate file to trust.");
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }), "Enter the SSH host.");
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ..blank_pg() }), "Enter the SSH user.");

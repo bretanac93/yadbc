@@ -299,7 +299,8 @@ fn answer(query: &Query, max: usize) -> Result<String, String> {
             }
             // Our own stop at `max`: the rows so far are the answer.
             Event::Canceled | Event::Error { .. } if stopped => break,
-            Event::Canceled => return Err(CANCELED.into()),
+            // Its sessions have no limit.
+            Event::Canceled | Event::TimedOut { .. } => return Err(CANCELED.into()),
             Event::Error { message, .. } => return Err(message),
         }
     }

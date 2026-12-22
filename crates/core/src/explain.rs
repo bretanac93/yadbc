@@ -71,6 +71,7 @@ pub(crate) async fn last_result(query: Query) -> Result<ResultSet, String> {
             Event::Rows(chunk) => last.get_or_insert_default().append(chunk),
             Event::Done { .. } => {}
             Event::Error { message, .. } => return Err(message),
+            Event::TimedOut { after } => return Err(crate::timeout::Late::Stopped(after).to_string()),
             Event::Canceled => return Err("Canceled.".into()),
         }
     }

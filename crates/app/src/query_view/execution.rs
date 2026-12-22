@@ -19,6 +19,8 @@ pub(super) enum Phase {
     /// `rows`: returned, or affected for a statement with no result.
     Done { elapsed: Duration, rows: u64 },
     Failed { message: String, elapsed: Duration },
+    /// Stopped for taking longer than the connection's limit.
+    TimedOut { message: String, after: Duration },
     /// Stopped by the user. The rows read before stay.
     Canceled,
 }
@@ -74,12 +76,12 @@ impl Execution {
 
     /// Stopped before the end: what's loaded isn't all there is.
     pub(super) fn is_partial(&self) -> bool {
-        matches!(self.phase, Phase::Paused | Phase::Canceled)
+        matches!(self.phase, Phase::Paused | Phase::Canceled | Phase::TimedOut { .. })
     }
 
     pub(super) fn error(&self) -> Option<&str> {
         match &self.phase {
-            Phase::Failed { message, .. } => Some(message),
+            Phase::Failed { message, .. } | Phase::TimedOut { message, .. } => Some(message),
             _ => None,
         }
     }
@@ -101,6 +103,7 @@ impl Execution {
     pub(super) fn elapsed(&self) -> Duration {
         match &self.phase {
             Phase::Done { elapsed, .. } | Phase::Failed { elapsed, .. } => *elapsed,
+            Phase::TimedOut { after, .. } => *after,
             _ => self.started.map_or(Duration::ZERO, |s| s.elapsed()),
         }
     }
@@ -127,6 +130,7 @@ impl Execution {
     pub(super) fn resume(&mut self) {
         if self.phase == Phase::Paused {
             self.phase = Phase::Running;
+            self.hold(false);
         }
     }
 
@@ -134,8 +138,23 @@ impl Execution {
     pub(super) fn pause_at(&mut self, limit: Option<usize>) -> bool {
         if self.is_running() && limit.is_some_and(|l| self.loaded() >= l) {
             self.phase = Phase::Paused;
+            self.hold(true);
         }
         self.is_paused()
+    }
+
+    /// The time a person spends on a paused result doesn't count towards the limit.
+    fn hold(&self, held: bool) {
+        if let Some(q) = &self.query {
+            q.hold(held);
+        }
+    }
+
+    /// Says more about a run that timed out than that it did.
+    pub(super) fn explain_timeout(&mut self, explained: String) {
+        if let Phase::TimedOut { message, .. } = &mut self.phase {
+            *message = explained;
+        }
     }
 
     pub(super) fn apply(&mut self, event: Event) -> Step {
@@ -169,6 +188,11 @@ impl Execution {
                 self.phase = Phase::Failed { message: message.clone(), elapsed: self.elapsed() };
                 Step::Ended { rows: None, error: Some((message, at)) }
             }
+            Event::TimedOut { after } => {
+                let message = format!("Timed out after {} s.", after.as_secs());
+                self.phase = Phase::TimedOut { message: message.clone(), after };
+                Step::Ended { rows: None, error: Some((message, None)) }
+            }
             Event::Canceled => {
                 self.phase = Phase::Canceled;
                 Step::Ended { rows: None, error: None }
@@ -195,6 +219,7 @@ impl Execution {
         match &self.phase {
             Phase::Idle => "Ready".into(),
             Phase::Failed { elapsed, .. } => format!("Failed after {} ms", elapsed.as_millis()),
+            Phase::TimedOut { after, .. } => format!("Timed out after {} s", after.as_secs()),
             Phase::Canceled => format!("Canceled · {} rows kept", fmt_count(grid.rows())),
             Phase::Paused => format!("{} rows loaded · more available", fmt_count(grid.rows())),
             Phase::Done { elapsed, rows } if grid.columns.is_empty() => {
@@ -311,6 +336,14 @@ mod tests {
         let Step::Ended { error: Some((message, at)), .. } = exec.apply(Event::Error { message: "bad".into(), at: Some(3) }) else { panic!() };
         assert_eq!((message.as_str(), at, exec.error()), ("bad", Some(3), Some("bad")));
         assert!(!exec.is_running() && !exec.is_done());
+
+        let mut exec = running();
+        let after = Duration::from_secs(30);
+        let Step::Ended { rows: None, error: Some((message, None)) } = exec.apply(Event::TimedOut { after }) else { panic!() };
+        assert_eq!((message.as_str(), exec.status(&grid).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
+        assert!(exec.is_partial(), "an export says so");
+        exec.explain_timeout("Roll back.".into());
+        assert_eq!((exec.error(), exec.elapsed(), exec.is_running()), (Some("Roll back."), after, false));
 
         let mut exec = running();
         exec.apply(Event::Canceled);

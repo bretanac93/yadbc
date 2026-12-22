@@ -47,7 +47,7 @@ fn run(label: &str, session: &Session, sql: &str) {
             }
             Event::Done { .. } => {}
             Event::Error { message, .. } => panic!("{label}: {message}"),
-            Event::Canceled => panic!("{label}: canceled"),
+            Event::TimedOut { .. } | Event::Canceled => panic!("{label}: stopped"),
         }
     }
     let total = start.elapsed();

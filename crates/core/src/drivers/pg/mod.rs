@@ -18,7 +18,7 @@ use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
 use crate::tls::{ClientCert, Tls, Trust, tls};
 use crate::connections::{ServerSettings, SslMode};
 use crate::transaction::{CANCELED, Step, Tracker, Transaction};
-use crate::{auth, ssh};
+use crate::{auth, ssh, timeout};
 
 /// Postgres reports a 1-based character position; turn it into a byte offset.
 fn pg_position(e: &tokio_postgres::Error, sql: &str) -> Option<usize> {
@@ -26,6 +26,11 @@ fn pg_position(e: &tokio_postgres::Error, sql: &str) -> Option<usize> {
     let Some(ErrorPosition::Original(n)) = e.as_db_error()?.position() else { return None };
     let n = (*n as usize).checked_sub(1)?;
     sql.char_indices().map(|(i, _)| i).chain([sql.len()]).nth(n)
+}
+
+/// Whether a cancel stopped it.
+fn interrupted(e: &tokio_postgres::Error) -> bool {
+    e.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED)
 }
 
 /// Server errors carry severity, message, detail and hint; the plain
@@ -59,6 +64,10 @@ pub struct Pg {
     password_command: Option<String>,
     /// Held by whatever is using the connection, so nothing runs in between.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// See [`crate::Session::with_timeout`].
+    pub(crate) limit: Option<Duration>,
+    /// The task that reads and writes for the connection; it closes without it.
+    link: AbortHandle,
     pub(crate) tx: Tracker,
     /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
     gone: Arc<AtomicBool>,
@@ -89,6 +98,11 @@ type Attribute = (u32, i16);
 
 /// Longest a query waits for the tables to be read again.
 const REFRESH_WITHIN: Duration = Duration::from_secs(10);
+
+/// The same under the session's time `limit`: just past it, so the run then knows it's late.
+fn within(limit: Option<Duration>) -> Duration {
+    limit.map_or(REFRESH_WITHIN, |l| REFRESH_WITHIN.min(l.saturating_add(Duration::from_millis(50))))
+}
 
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
 
@@ -238,7 +252,7 @@ impl Pg {
         if !self.masks.is_stale() {
             return;
         }
-        match tokio::time::timeout(REFRESH_WITHIN, self.refresh_masks()).await {
+        match tokio::time::timeout(within(self.limit), self.refresh_masks()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
             Err(_) => eprintln!("couldn't read the tables to mask in time"),
@@ -305,6 +319,7 @@ impl Pg {
         let config = Arc::new(config);
         let mut pg = Self::connect_with(config, self.tls.clone(), self.tunnel.clone()).await?;
         pg.password_command = self.password_command.clone();
+        pg.limit = self.limit;
         Ok(pg)
     }
 
@@ -343,7 +358,7 @@ impl Pg {
 
     fn new(
         client: tokio_postgres::Client,
-        connection: AbortHandle,
+        link: AbortHandle,
         tls: Tls,
         config: Arc<tokio_postgres::Config>,
         tunnel: Option<Arc<ssh::Tunnel>>,
@@ -357,6 +372,8 @@ impl Pg {
             tunnel,
             password_command: None,
             turn,
+            limit: None,
+            link,
             tx,
             gone,
             owner: None,
@@ -371,7 +388,7 @@ impl Pg {
             // notice a closed connection, so it's told as well.
             if turn.try_lock().is_err() {
                 canceler.cancel();
-                connection.abort();
+                canceler.disconnect();
             }
         }));
         pg
@@ -407,40 +424,66 @@ impl Pg {
         let this = Pg { owner: None, ..self.clone() };
         RT.spawn(async move {
             let Some(_held) = turn.wait(&this.turn).await else { return Err(CANCELED.into()) };
-            let run = async |sql: String| {
-                if !turn.start() || this.gone.load(Ordering::SeqCst) {
-                    return Err(CANCELED.into());
-                }
-                let result = this.client.simple_query(&sql).await.map_err(pg_err);
-                turn.end().await;
-                if turn.stopped() { Err(CANCELED.into()) } else { result }
-            };
             let (client, now) = (&this.client, this.tx.get());
             before.check_same(&now)?;
             if !now.is_open() {
                 // Several statements in one simple query run as a single transaction,
                 // and roll back together on error, leaving the connection clean.
                 let sql = if keep { sql } else { format!("{sql};\nrollback") };
-                return run(sql).await;
+                return this.limited(&turn, None, &sql).await;
             }
             let step = Step::new();
-            client.batch_execute(&step.begin()).await.map_err(pg_err)?;
-            let result = run(sql).await;
+            let result = this.limited(&turn, Some(&step.begin()), &sql).await;
             let end = if keep && result.is_ok() { step.release() } else { format!("{}; {}", step.undo(), step.release()) };
-            let ended = client.batch_execute(&end).await.map_err(pg_err);
-            result.and_then(|messages| ended.map(|()| messages))
+            match turn.clock.clean_up(this.limit, client.batch_execute(&end)).await {
+                Some(ended) => result.and_then(|messages| ended.map(|()| messages).map_err(pg_err)),
+                None => Err(turn.failure(close(client, &this.link).await, false)),
+            }
         })
         .await
         .map_err(|e| e.to_string())?
     }
 
-    /// Cancels the query running on this connection, from another one.
-    pub(crate) fn canceler(&self) -> Canceler {
-        Canceler { token: self.client.cancel_token(), tls: self.tls.clone(), config: self.config.clone(), tunnel: self.tunnel.clone() }
+    /// Runs `first`, if any, and then `sql` within the time limit. Only `sql` is
+    /// interrupted: stopping a savepoint would fail the open transaction. If
+    /// `first` takes too long, the connection is closed.
+    async fn limited(&self, turn: &Arc<Turn>, first: Option<&str>, sql: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, String> {
+        let watch = timeout::watch(turn, &self.interrupt(), self.limit);
+        let result = async {
+            if let Some(first) = first {
+                self.client.batch_execute(first).await?;
+            }
+            if !turn.start() || self.gone.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.client.simple_query(sql).await.map(Some)
+        }
+        .await;
+        drop(watch);
+        turn.end().await;
+        match result {
+            Ok(Some(messages)) if !turn.stopped() => Ok(messages),
+            Ok(_) => Err(CANCELED.into()),
+            Err(e) => {
+                let stopped = interrupted(&e);
+                Err(turn.failure(pg_err(e), stopped))
+            }
+        }
     }
 
-    pub(crate) fn interrupt(&self) -> Interrupt {
-        Interrupt::Pg(Box::new(self.canceler()))
+    /// Cancels the query running on this connection, from another one.
+    pub(crate) fn canceler(&self) -> Canceler {
+        Canceler {
+            token: self.client.cancel_token(),
+            tls: self.tls.clone(),
+            config: self.config.clone(),
+            link: self.link.clone(),
+            tunnel: self.tunnel.clone(),
+        }
+    }
+
+    pub(crate) fn interrupt(&self) -> Arc<Interrupt> {
+        Arc::new(Interrupt::Pg(Box::new(self.canceler())))
     }
 
     /// Streams `sql` over the simple (text) protocol: cells arrive as text,
@@ -463,6 +506,8 @@ impl Pg {
     fn run(&self, sql: String, read_only: bool) -> Query {
         let (mut sink, events, turn) = Sink::new();
         let (this, this_turn) = (Pg { owner: None, ..self.clone() }, turn.clone());
+        let interrupt = self.interrupt();
+        let stop = interrupt.clone();
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
@@ -471,6 +516,7 @@ impl Pg {
                 use tokio_postgres::SimpleQueryMessage::*;
                 let client = &this.client;
                 let Some(_held) = sink.wait(&this.turn, &this.gone).await else { return Ok(0) };
+                let watch = timeout::watch(&this_turn, &stop, this.limit);
                 let (mut began, mut masking) = (false, None);
                 let result = async {
                     if this.has_masks() {
@@ -490,8 +536,8 @@ impl Pg {
                         client.batch_execute("begin transaction read only; select 1").await?;
                         began = true;
                     }
-                    // Stopped, or the tab closed, during the work above.
-                    if sink.unwanted() || this.gone.load(Ordering::SeqCst) {
+                    // Stopped, out of time, or the tab closed, during the work above.
+                    if sink.too_late(&this.gone) {
                         return Ok(0);
                     }
                     let stream = client.simple_query_raw(&sql).await?;
@@ -543,9 +589,10 @@ impl Pg {
                     Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
                 }
                 .await;
+                drop(watch);
                 this_turn.end().await;
-                if began {
-                    let _ = client.batch_execute("rollback").await;
+                if began && this_turn.clock.clean_up(this.limit, client.batch_execute("rollback")).await.is_none() {
+                    close(client, &this.link).await;
                 }
                 if masking.is_some_and(|m| m.pending || m.read.changes_schema()) {
                     this.masks.changed();
@@ -553,9 +600,10 @@ impl Pg {
                 result
             });
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
+            sink.interrupted = result.as_ref().is_err_and(interrupted);
             sink.finish(result.map_err(pg_err), at);
         });
-        Query { events, stopper: Stopper { turn, interrupt: self.interrupt() }, _owner: self.owner.clone() }
+        Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
 }
 
@@ -564,11 +612,17 @@ pub(crate) struct Canceler {
     token: tokio_postgres::CancelToken,
     tls: Tls,
     config: Arc<tokio_postgres::Config>,
+    link: AbortHandle,
     /// Open until the server has been told.
     tunnel: Option<Arc<ssh::Tunnel>>,
 }
 
 impl Canceler {
+    /// Closes the connection from this end, for a server that doesn't answer.
+    pub(crate) fn disconnect(&self) {
+        self.link.abort();
+    }
+
     pub(crate) fn cancel(&self) -> tokio::task::JoinHandle<()> {
         let (token, config, tunnel) = (self.token.clone(), self.config.clone(), self.tunnel.clone());
         let connector = wire::Connector::new(self.tls.clone(), &config, Tracker::default());
@@ -584,6 +638,13 @@ impl Canceler {
             let _ = token.cancel_query(connector).await;
         })
     }
+}
+
+/// Closes a connection that stopped answering, and returns once it is, with the
+/// error that whatever runs there now gets.
+async fn close(client: &tokio_postgres::Client, link: &AbortHandle) -> String {
+    link.abort();
+    client.batch_execute("").await.err().map_or_else(String::new, pg_err)
 }
 
 /// Reads and writes for the connection until it closes, or until aborted.
@@ -680,6 +741,12 @@ mod tests {
         drop(held);
         while query.events.recv_blocking().is_ok() {}
         pg.gone.store(false, Ordering::SeqCst);
+        // Nor does one that ran out of time.
+        let slow = Pg { limit: Some(Duration::from_millis(100)), ..pg.clone() };
+        slow.masks.changed();
+        let held = RT.block_on(pg.aside.lock());
+        assert!(matches!(slow.query("insert into yadbc_stop values (1)".into()).events.recv_blocking(), Ok(Event::TimedOut { .. })));
+        drop(held);
         let rs = RT.block_on(crate::schema::collect(pg.query("select count(*) from yadbc_stop".into()))).unwrap();
         assert_eq!(rs.get(0, 0), Some("0"));
         RT.block_on(pg.execute_atomically("drop table yadbc_stop".into(), Transaction::default())).unwrap();

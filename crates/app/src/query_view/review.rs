@@ -15,12 +15,18 @@ pub(super) struct Review {
     hidden: bool,
     /// The database and table they change.
     target: String,
-    editor: Entity<EditorState>,
+    pub(super) editor: Entity<EditorState>,
+}
+
+/// Whether `column`'s values are hidden. A name the result doesn't have can't
+/// be known to be safe.
+pub(super) fn is_masked(rs: &ResultSet, column: &str) -> bool {
+    (0..rs.columns.len()).filter(|&c| rs.columns[c] == column).map(|c| rs.is_masked(c)).reduce(|a, b| a || b).unwrap_or(true)
 }
 
 /// `changes` to show, not to save: the values of `rs`'s masked columns, keys
 /// included, as the placeholder. Also whether there were any. NULL still shows.
-fn hide_masked(changes: &[Change], rs: &ResultSet) -> (Vec<Change>, bool) {
+pub(super) fn hide_masked(changes: &[Change], rs: &ResultSet) -> (Vec<Change>, bool) {
     let mut changes = changes.to_vec();
     let mut hidden = false;
     for change in &mut changes {
@@ -30,9 +36,7 @@ fn hide_masked(changes: &[Change], rs: &ResultSet) -> (Vec<Change>, bool) {
             Change::Insert { values } => values.iter_mut().chain([].iter_mut()),
         };
         for (column, value) in values {
-            // A name the result doesn't have can't be known to be safe.
-            let masked = (0..rs.columns.len()).filter(|&c| rs.columns[c] == *column).map(|c| rs.is_masked(c)).reduce(|a, b| a || b).unwrap_or(true);
-            if let Some(value) = value.as_mut().filter(|_| masked) {
+            if let Some(value) = value.as_mut().filter(|_| is_masked(rs, column)) {
                 *value = PLACEHOLDER.into();
                 hidden = true;
             }

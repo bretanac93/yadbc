@@ -3,6 +3,7 @@
 
 use crate::Session;
 use crate::drivers::{mysql, pg, sqlite};
+use crate::timeout::Late;
 use crate::{Event, Query, ResultSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -105,6 +106,7 @@ pub async fn collect(query: Query) -> Result<ResultSet, String> {
             Event::Rows(chunk) => rs.append(chunk),
             Event::Done { .. } => return Ok(rs),
             Event::Error { message, .. } => return Err(message),
+            Event::TimedOut { after } => return Err(Late::Stopped(after).to_string()),
             Event::Canceled => return Err("canceled".into()),
         }
     }

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use yadbc_core::scripts;
 
 use crate::quick_open::{self, Item, Kind, Place, Target};
-use crate::query_view::{ParamStore, QueryView, TabEvent};
+use crate::query_view::{ParamStore, QueryView, Safety, TabEvent};
 use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
 use crate::schema_tree::{OpenTable, SchemaTree};
 
@@ -70,6 +70,7 @@ pub struct Workspace {
     session: Session,
     /// The connection's colour tag, drawn across the top.
     color: Option<String>,
+    safety: Safety,
     sidebar: Entity<SchemaTree>,
     history: Option<Entity<HistoryPanel>>,
     recorder: Option<Recorder>,
@@ -111,6 +112,7 @@ impl Workspace {
             this.open_table(ev.schema.clone(), ev.table.clone(), window, cx);
         });
         let color = saved.as_ref().and_then(|c| c.color.clone());
+        let safety = Safety::new(saved.as_ref());
         let connection = saved.map(|c| c.id);
         let history = recorder.clone().map(|r| cx.new(|cx| HistoryPanel::new(r.history, r.connection, window, cx)));
         // An index, trigger or function's definition, to read or change.
@@ -133,6 +135,7 @@ impl Workspace {
         let mut this = Self {
             session,
             color,
+            safety,
             sidebar,
             history,
             recorder,
@@ -213,9 +216,9 @@ impl Workspace {
                 format!("Query {}", self.queries_opened)
             }
         };
-        let (sidebar, recorder, params) = (self.sidebar.clone(), self.recorder.clone(), self.params.clone());
+        let (sidebar, recorder, params, safety) = (self.sidebar.clone(), self.recorder.clone(), self.params.clone(), self.safety.clone());
         let tab = cx.new(|cx| {
-            let mut view = QueryView::new(session, sidebar, title.into(), recorder, params, window, cx);
+            let mut view = QueryView::new(session, sidebar, title.into(), recorder, params, safety, window, cx);
             if let Some((_, text)) = &script {
                 view.set_sql(text.clone(), window, cx);
             }

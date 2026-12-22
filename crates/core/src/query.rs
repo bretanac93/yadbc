@@ -10,6 +10,8 @@ use tokio::sync::{Notify, OwnedMutexGuard};
 use tokio::task::JoinHandle;
 
 use crate::result::{Chunk, Event, ResultSet};
+use crate::timeout::{Clock, Late};
+use crate::transaction::CANCELED;
 use crate::{Receiver, Sender};
 
 const CHUNK_ROWS: usize = 4096;
@@ -38,11 +40,11 @@ pub struct Query {
 /// Stops one operation on a session, and nothing else there.
 pub struct Stopper {
     pub(crate) turn: Arc<Turn>,
-    pub(crate) interrupt: Interrupt,
+    pub(crate) interrupt: Arc<Interrupt>,
 }
 
 impl Stopper {
-    pub(crate) fn new(interrupt: Interrupt) -> Self {
+    pub(crate) fn new(interrupt: Arc<Interrupt>) -> Self {
         Self { turn: Arc::default(), interrupt }
     }
 
@@ -50,6 +52,7 @@ impl Stopper {
     pub fn cancel(&self) {
         self.turn.stop();
         self.turn.interrupt(&self.interrupt);
+        self.turn.clock.cancel();
     }
 }
 
@@ -102,6 +105,21 @@ impl Interrupt {
             Interrupt::Mysql(opts, id) => Some(crate::drivers::mysql::cancel(opts.clone(), *id)),
         }
     }
+
+    /// SQLite always answers.
+    pub(crate) fn can_give_up(&self) -> bool {
+        !matches!(self, Interrupt::Sqlite(_))
+    }
+
+    /// Closes a connection that doesn't answer. MySQL's is closed by the run,
+    /// which has it.
+    ///
+    /// Only for one that [can be given up on](Self::can_give_up).
+    pub(crate) fn give_up(&self) {
+        if let Interrupt::Pg(canceler) = self {
+            canceler.disconnect();
+        }
+    }
 }
 
 /// A query's turn on its connection, which does one thing at a time. An
@@ -113,6 +131,7 @@ pub(crate) struct Turn {
     stage: Mutex<Stage>,
     /// Told when a query gives up its place in the queue.
     left: Notify,
+    pub(crate) clock: Clock,
 }
 
 #[derive(Default)]
@@ -163,14 +182,14 @@ impl Turn {
     }
 
     /// Stops reading rows, or waiting for the turn.
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if matches!(*self.stage(), Stage::Waiting) {
             self.left.notify_one();
         }
     }
 
-    fn interrupt(&self, interrupt: &Interrupt) {
+    pub(crate) fn interrupt(&self, interrupt: &Interrupt) {
         if let Stage::Running(sent) = &mut *self.stage()
             && sent.as_ref().is_none_or(|s| s.is_finished())
         {
@@ -180,6 +199,18 @@ impl Turn {
 
     pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// What to say of work on this turn that failed with `error`. `interrupted`:
+    /// the database says it was told to stop.
+    pub(crate) fn failure(&self, error: String, interrupted: bool) -> String {
+        match self.clock.late(interrupted) {
+            // Whether or not it was canceled, nobody knows what it did.
+            Some(late @ Late::GivenUp(_)) => late.to_string(),
+            _ if self.stopped() => CANCELED.into(),
+            Some(late) => late.to_string(),
+            None => error,
+        }
     }
 
     fn stage(&self) -> MutexGuard<'_, Stage> {
@@ -192,7 +223,7 @@ impl Query {
     pub(crate) fn refused(message: String) -> Self {
         let (sink, events, turn) = Sink::new();
         sink.finish(Err(message), None);
-        Self { events, stopper: Stopper { turn, interrupt: Interrupt::None }, _owner: None }
+        Self { events, stopper: Stopper { turn, interrupt: Arc::new(Interrupt::None) }, _owner: None }
     }
 
     /// Stops the query: on the server too, not just the stream we read.
@@ -207,6 +238,12 @@ impl Query {
     pub fn skip_rest(&self) {
         self.stopper.turn.stop();
     }
+
+    /// Stops the clock of the session's time limit while nobody reads the rows,
+    /// and starts it again.
+    pub fn hold(&self, held: bool) {
+        self.stopper.turn.clock.hold(held);
+    }
 }
 
 /// Batches rows into chunks and ships them to the UI.
@@ -216,6 +253,10 @@ pub(crate) struct Sink {
     pub(crate) chunk: Chunk,
     last_flush: Instant,
     started: Instant,
+    /// The database says the run failed because it was told to stop.
+    pub(crate) interrupted: bool,
+    /// The time limit passed before the person's SQL was sent.
+    unsent: bool,
 }
 
 impl Sink {
@@ -224,7 +265,7 @@ impl Sink {
         let (tx, rx) = async_channel::bounded(8);
         let turn = Arc::<Turn>::default();
         let now = Instant::now();
-        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now };
+        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false, unsent: false };
         (sink, rx, turn)
     }
 
@@ -236,11 +277,18 @@ impl Sink {
         (wanted && self.turn.start()).then_some(held)
     }
 
+    /// Whether not to send the person's SQL after all, once a driver has done
+    /// what comes before it: then finish the run without it.
+    pub(crate) fn too_late(&mut self, gone: &AtomicBool) -> bool {
+        self.unsent = self.turn.clock.late(true).is_some();
+        self.unsent || self.unwanted() || gone.load(Ordering::SeqCst)
+    }
+
     /// Returns false once canceled or the receiver is gone, so the producer stops.
     pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
         self.flush();
         self.chunk = Chunk::new(names.len());
-        self.tx.send_blocking(Event::Columns(ResultSet::new(names, masked))).is_ok() && !self.stopped()
+        self.send(Event::Columns(ResultSet::new(names, masked))) && !self.stopped()
     }
 
     /// Call after each full row.
@@ -266,14 +314,33 @@ impl Sink {
         if self.chunk.rows() == 0 {
             return true;
         }
-        self.tx.send_blocking(Event::Rows(self.chunk.take())).is_ok()
+        let rows = self.chunk.take();
+        self.send(Event::Rows(rows))
+    }
+
+    /// Waits for room if the reader is behind, which isn't the database's time.
+    fn send(&self, event: Event) -> bool {
+        match self.tx.try_send(event) {
+            Ok(()) => true,
+            Err(async_channel::TrySendError::Closed(_)) => false,
+            Err(async_channel::TrySendError::Full(event)) => {
+                self.turn.clock.sending(true);
+                let sent = self.tx.send_blocking(event).is_ok();
+                self.turn.clock.sending(false);
+                sent
+            }
+        }
     }
 
     pub(crate) fn finish(mut self, result: Result<u64, String>, at: Option<usize>) {
         self.flush();
         let ev = match result {
+            // Whether or not it was canceled, nobody knows what it did.
+            Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None },
             _ if self.stopped() => Event::Canceled,
+            Ok(_) if self.unsent && let Some(Late::Stopped(after)) = self.turn.clock.late(true) => Event::TimedOut { after },
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
+            Err(_) if let Some(Late::Stopped(after)) = self.turn.clock.late(self.interrupted) => Event::TimedOut { after },
             Err(message) => Event::Error { message, at },
         };
         let _ = self.tx.send_blocking(ev);
@@ -303,7 +370,7 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
         }
         sink.finish(Ok(rows as u64), None);
     });
-    Query { events, stopper: Stopper { turn, interrupt: Interrupt::None }, _owner: None }
+    Query { events, stopper: Stopper { turn, interrupt: Arc::new(Interrupt::None) }, _owner: None }
 }
 
 #[cfg(test)]

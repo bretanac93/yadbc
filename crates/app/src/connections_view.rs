@@ -64,6 +64,8 @@ pub struct ConnectionsView {
     sqlite_path: Entity<InputState>,
     route: Choice,
     color: Choice,
+    confirm: Choice,
+    timeout: Entity<InputState>,
     agents: Choice,
     read_only: bool,
     /// The folded sections that are open.
@@ -111,6 +113,7 @@ impl ConnectionsView {
         let (client_cert, client_key) = (input("Empty: none"), input("/path/to/client.key"));
         let masks = input("public.users.email, users.phone, ssn");
         let password_command = input("aws rds generate-db-auth-token --hostname … --port 5432 --username …");
+        let timeout = input("No limit");
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let ssh_secret = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("If the key or server needs one"));
         let mut choice = |items: Vec<&'static str>| {
@@ -122,6 +125,7 @@ impl ConnectionsView {
         let route = choice(vec![DIRECT, THROUGH_SSH]);
         let password_from = choice(vec![PW_SAVED, PW_COMMAND]);
         let color = choice(COLOR_LABELS.to_vec());
+        let confirm = choice(CONFIRMS.map(|(label, _)| label).to_vec());
         let agents = choice(std::iter::once(AGENTS_FOLLOW).chain(Access::ALL.map(Access::label)).collect());
         let group = cx.new(|cx| SelectState::new(group_items(&saved), Some(IndexPath::default()), window, cx));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections"));
@@ -166,6 +170,8 @@ impl ConnectionsView {
             sqlite_path,
             route,
             color,
+            confirm,
+            timeout,
             agents,
             read_only: false,
             open: vec![],
@@ -335,7 +341,7 @@ impl ConnectionsView {
     }
 
     /// The text inputs, in [`ConnectionForm::texts`] order.
-    fn inputs(&self) -> [&Entity<InputState>; 15] {
+    fn inputs(&self) -> [&Entity<InputState>; 16] {
         [
             &self.name,
             &self.host,
@@ -352,12 +358,13 @@ impl ConnectionsView {
             &self.ssh_user,
             &self.ssh_key,
             &self.masks,
+            &self.timeout,
         ]
     }
 
     /// The choices, in [`ConnectionForm::choices`] order.
-    fn choices(&self) -> [&Choice; 7] {
-        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route, &self.color, &self.agents]
+    fn choices(&self) -> [&Choice; 8] {
+        [&self.driver, &self.ssl_mode, &self.trust, &self.password_from, &self.route, &self.color, &self.confirm, &self.agents]
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -832,9 +839,10 @@ impl Render for ConnectionsView {
                     )
                     .into_any_element(),
                 Section::Safety => {
+                    let hint = |text: &'static str| div().text_sm().text_color(muted).child(text);
                     let agents = draft.agents;
                     let writes = agents == Access::ReadWrite.label();
-                    let hint = match agents {
+                    let agents_hint = match agents {
                         AGENTS_FOLLOW => "Follows Settings → AI agents.",
                         _ if agents == Access::Disabled.label() => "Agents can't use this connection or see that it exists.",
                         _ if agents == Access::Scratchpad.label() => "Agents see its tables. You review and run all SQL.",
@@ -844,12 +852,30 @@ impl Render for ConnectionsView {
                     };
                     Form::new()
                         .child(
+                            Field::new().label("Ask before running").child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(Select::new(&self.confirm).accessibility_label("Ask before running"))
+                                    .child(hint(if read_only { "This connection is read-only: the database refuses writes, so nothing asks." } else { "Anything that isn't certain to only read counts as a write." })),
+                            ),
+                        )
+                        .child(
+                            Field::new().label("Timeout in seconds").child(
+                                v_flex()
+                                    .w_full()
+                                    .gap_1()
+                                    .child(Input::new(&self.timeout).aria_label("Timeout in seconds"))
+                                    .child(hint("How long a run, save or import may wait for the database before it's stopped.")),
+                            ),
+                        )
+                        .child(
                             Field::new().label("AI agents").child(
                                 v_flex()
                                     .w_full()
                                     .gap_1()
                                     .child(Select::new(&self.agents).accessibility_label("AI agents"))
-                                    .child(div().text_sm().text_color(if writes && !read_only { cx.theme().danger } else { muted }).child(hint)),
+                                    .child(div().text_sm().text_color(if writes && !read_only { cx.theme().danger } else { muted }).child(agents_hint)),
                             ),
                         )
                         .into_any_element()
