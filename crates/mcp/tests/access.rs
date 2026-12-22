@@ -41,7 +41,7 @@ impl Client {
             .env("XDG_DATA_HOME", root.join("data"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(root.join("stderr")).unwrap())
             .spawn()
             .unwrap();
         let (to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
@@ -140,4 +140,7 @@ fn every_call_follows_the_files() {
         let e = c.call(tool, count.clone()).unwrap_err();
         assert!(!e.contains("local"), "{tool}: {e}");
     }
+    // Clients read stderr too.
+    let stderr = std::fs::read_to_string(c.root.join("stderr")).unwrap();
+    assert!(stderr.contains("couldn't be read") && !stderr.contains("local"), "{stderr}");
 }

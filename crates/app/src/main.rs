@@ -33,7 +33,8 @@ use std::sync::Arc;
 use history_panel::Recorder;
 use workspace::{Back, Workspace};
 use yadbc_core::access::{self, Access};
-use yadbc_core::handoff;
+use yadbc_core::connections::Connection;
+use yadbc_core::handoff::{self, Delivery};
 use yadbc_core::history::{self, History};
 use yadbc_core::{connections, settings};
 use yadbc_core::Pg;
@@ -157,6 +158,13 @@ fn engine(session: &Session) -> &'static str {
     }
 }
 
+/// The open connections as the MCP server sees them: only those still on the
+/// connection saved now.
+fn published(open: Vec<(Connection, handoff::Open)>, saved: &Result<Vec<(Connection, Access)>, String>) -> Vec<handoff::Open> {
+    let saved = saved.as_deref().unwrap_or_default();
+    open.into_iter().filter(|(c, _)| open_connections::still_saved(c, saved.iter().map(|(c, _)| c))).map(|(_, open)| open).collect()
+}
+
 impl Shell {
     /// Checks every second for SQL agents sent through the MCP server, and
     /// tells the server which connections are open.
@@ -164,46 +172,42 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
-                let Ok(open) = this.update(cx, |this, _| this.published()) else { break };
-                let (sent, closed) = cx
+                let Ok(open) = this.update(cx, |this, _| this.open_saved()) else { break };
+                let (saved, sent) = cx
                     .background_executor()
                     .spawn(async move {
                         let inbox = handoff::inbox();
+                        let saved = access::saved(&connections::default_path(), &settings::default_path());
                         // Failing that, the server sees nothing open and asks
                         // for a connection by name: nothing is lost.
-                        if let Err(e) = handoff::publish_open(&inbox, &open) {
+                        if let Err(e) = handoff::publish_open(&inbox, &published(open, &saved)) {
                             eprintln!("couldn't list the open connections for agents: {e}");
                         }
-                        let files = (connections::default_path(), settings::default_path());
-                        let mut closed = None;
-                        let mut sent = handoff::pending(&inbox);
-                        // Agents may have lost the connection since they sent it.
-                        // When the files can't be read, a note waits.
-                        sent.retain(|(path, note)| match access::current(&files.0, &files.1, &note.connection) {
-                            Ok(Some((conn, Access::Disabled))) => {
-                                if std::fs::remove_file(path).is_ok() {
-                                    closed = Some(conn.name);
-                                }
-                                false
-                            }
-                            Ok(_) => true,
-                            Err(_) => false,
-                        });
-                        (sent, closed)
+                        (saved, handoff::pending(&inbox))
                     })
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    if let Some(name) = closed {
-                        this.notice = Some(format!("Agent SQL for “{name}” was discarded: agents are disabled there.").into());
-                        cx.notify();
-                    }
                     if sent.is_empty() {
                         return;
                     }
-                    let open = this.published();
+                    let open = published(this.open_saved(), &saved);
                     for (path, note) in sent {
-                        if handoff::claim(&path, &note, &open) {
-                            this.received(note.connection, note.text, window, cx);
+                        match handoff::delivery(&note.connection, &saved) {
+                            Delivery::Deliver(conn) => {
+                                if handoff::claim(&path, &note, &open) {
+                                    this.received(conn, note.text, window, cx);
+                                }
+                            }
+                            Delivery::Discard(conn) => {
+                                if std::fs::remove_file(&path).is_ok() {
+                                    this.notice = Some(match conn {
+                                        Some(c) => format!("Agent SQL for “{}” was discarded: agents are disabled there.", c.name).into(),
+                                        None => "Agent SQL was discarded: its connection was deleted.".into(),
+                                    });
+                                    cx.notify();
+                                }
+                            }
+                            Delivery::Keep => {}
                         }
                     }
                 });
@@ -215,35 +219,42 @@ impl Shell {
         .detach();
     }
 
-    /// The open saved connections, for the MCP server; ones from the command line have no id.
-    fn published(&self) -> Vec<handoff::Open> {
+    /// The open connections that came from a saved one, as they were then;
+    /// ones from the command line have no id.
+    fn open_saved(&self) -> Vec<(Connection, handoff::Open)> {
         let showing = matches!(self.screen, Screen::Query).then_some(self.active);
         self.open
             .iter()
             .enumerate()
             .filter_map(|(i, o)| {
-                let id = o.saved.as_ref()?.id.clone();
-                Some(handoff::Open { id, database: o.database.as_ref().map(ToString::to_string), active: showing == Some(i) })
+                let conn = o.saved.clone()?;
+                let open = handoff::Open { id: conn.id.clone(), database: o.database.as_ref().map(ToString::to_string), active: showing == Some(i) };
+                Some((conn, open))
             })
             .collect()
     }
 
-    /// SQL from an agent: after the active tab's of its connection when that's open, else
-    /// at the end of that connection's latest script, which opens on connecting.
-    fn received(&mut self, connection: String, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.open.iter().position(|o| o.workspace.read(cx).is_connection(&connection)) {
+    /// SQL from an agent for `conn`: after the active tab's when it's open, else
+    /// at the end of its latest script, which opens on connecting.
+    fn received(&mut self, conn: &Connection, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = |o: &Open| o.saved.as_ref().filter(|c| c.id == conn.id).cloned();
+        let ix = self.open.iter().position(|o| opened(o).is_some());
+        if let Some(ix) = ix.filter(|ix| opened(&self.open[*ix]).is_some_and(|c| c.same_target(conn))) {
             self.activate(ix, window, cx);
             self.open[ix].workspace.update(cx, |w, cx| w.append_sql(text, window, cx));
             window.activate_window();
             return;
         }
-        let saved = connections::load(&connections::default_path()).unwrap_or_default().connections;
-        let name = saved.iter().find(|c| c.id == connection).map_or("a connection".to_string(), |c| format!("“{}”", c.name));
-        let notice = match handoff::append_to_latest(&yadbc_core::scripts::dir(&connection), &text) {
-            Ok(path) => format!("Agent SQL added to “{}” for {name}. Connect to review.", yadbc_core::scripts::name(&path)),
+        let dir = yadbc_core::scripts::dir(&conn.id);
+        // Open on what the connection pointed to before: that workspace keeps
+        // saving its scripts, the latest one included.
+        let kept = if ix.is_some() { handoff::add_script(&dir, &text) } else { handoff::append_to_latest(&dir, &text) };
+        let name = &conn.name;
+        let notice = match kept {
+            Ok(path) => format!("Agent SQL added to “{}” for “{name}”. Connect to review.", yadbc_core::scripts::name(&path)),
             Err(e) => {
                 report(format!("couldn't keep SQL an agent sent: {e}"));
-                format!("Couldn’t save agent SQL for {name}: {e}")
+                format!("Couldn’t save agent SQL for “{name}”: {e}")
             }
         };
         self.notice = Some(notice.into());

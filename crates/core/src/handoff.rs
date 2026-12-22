@@ -10,6 +10,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::access::Access;
+use crate::connections::Connection;
 use crate::scripts;
 
 /// `~/.local/share/yadbc/inbox` on Linux.
@@ -93,6 +95,16 @@ pub fn append_to_latest(dir: &Path, text: &str) -> Result<PathBuf, String> {
         Some(path) => path,
         None => scripts::create(dir).map_err(|e| e.to_string())?,
     };
+    append(dir, path, text)
+}
+
+/// Puts `text` in a new script in `dir`, for when a workspace has the latest
+/// one open and would save over what's appended to it.
+pub fn add_script(dir: &Path, text: &str) -> Result<PathBuf, String> {
+    append(dir, scripts::create(dir).map_err(|e| e.to_string())?, text)
+}
+
+fn append(dir: &Path, path: PathBuf, text: &str) -> Result<PathBuf, String> {
     let existing = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     std::fs::write(&path, append_to(&existing, text)).map_err(|e| e.to_string())?;
     let mut open = scripts::open_tabs(dir);
@@ -129,6 +141,27 @@ pub fn pending(inbox: &Path) -> Vec<(PathBuf, Note)> {
         };
         Some((path, note))
     }).collect()
+}
+
+/// What the app does with a note, by what the files say now.
+#[derive(Debug, PartialEq)]
+pub enum Delivery<'a> {
+    /// Add it to this connection's scratchpad.
+    Deliver(&'a Connection),
+    /// Agents lost the connection since they sent it: this one, or `None` if
+    /// it was deleted.
+    Discard(Option<&'a Connection>),
+    /// Nobody can tell whether it's allowed: leave it for the next check.
+    Keep,
+}
+
+/// Decides on a note for `connection`, given what [`crate::access::saved`] says.
+pub fn delivery<'a>(connection: &str, saved: &'a Result<Vec<(Connection, Access)>, String>) -> Delivery<'a> {
+    let Ok(saved) = saved else { return Delivery::Keep };
+    match saved.iter().find(|(c, _)| c.id == connection) {
+        Some((c, access)) if *access > Access::Disabled => Delivery::Deliver(c),
+        found => Delivery::Discard(found.map(|(c, _)| c)),
+    }
 }
 
 /// Only one app can claim a note, and only while its target matches.
@@ -226,8 +259,23 @@ mod tests {
         let first = append_to_latest(&dir, "-- a\nselect 1\n").unwrap();
         assert_eq!(append_to_latest(&dir, "-- b\nselect 2\n").unwrap(), first);
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "-- a\nselect 1\n\n-- b\nselect 2\n");
-        assert_eq!(scripts::open_tabs(&dir), [first]);
+        assert_eq!(scripts::open_tabs(&dir), std::slice::from_ref(&first));
+        // A script of its own leaves the latest alone.
+        let own = add_script(&dir, "-- c\nselect 3\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "-- c\nselect 3\n");
+        assert!(!std::fs::read_to_string(&first).unwrap().contains("select 3"));
+        assert_eq!(scripts::open_tabs(&dir), [first, own]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn notes_reach_only_connections_agents_still_have() {
+        let conn = |id: &str| Connection { id: id.into(), ..Connection::new(id.into(), crate::connections::Kind::Sqlite { path: "/x.db".into() }) };
+        let saved = Ok(vec![(conn("open"), Access::Scratchpad), (conn("closed"), Access::Disabled)]);
+        assert_eq!(delivery("open", &saved), Delivery::Deliver(&conn("open")));
+        assert_eq!(delivery("closed", &saved), Delivery::Discard(Some(&conn("closed"))));
+        assert_eq!(delivery("deleted", &saved), Delivery::Discard(None));
+        assert_eq!(delivery("open", &Err("no such file".into())), Delivery::Keep);
     }
 
     #[test]

@@ -59,18 +59,38 @@ pub fn resolve(global: Guard, connection: &Connection) -> Access {
     if connection.read_only { access.min(Access::ReadOnly) } else { access }
 }
 
+/// Every saved connection and what agents may do on it, as the files say now.
+/// Blocking: call off the UI thread.
+///
+/// # Errors
+/// When the connections file is missing or can't be read. That says nothing
+/// about any connection: give no access, and forget nothing.
+pub fn saved(connections: &Path, settings: &Path) -> Result<Vec<(Connection, Access)>, String> {
+    let global = settings::load(settings).agents;
+    let saved = connections::load_existing(connections)?.ok_or_else(|| format!("{}: no such file", connections.display()))?;
+    Ok(saved.connections.into_iter().map(|c| {
+        let access = resolve(global, &c);
+        (c, access)
+    }).collect())
+}
+
 /// The saved connection `id` and what agents may do on it, as the files say
 /// now; `None` if it was deleted. Blocking: call off the UI thread.
 ///
 /// # Errors
-/// When the connections file can't be read. Treat that as no access.
+/// As [`saved`]. Treat that as no access.
 pub fn current(connections: &Path, settings: &Path, id: &str) -> Result<Option<(Connection, Access)>, String> {
-    let global = settings::load(settings).agents;
-    let saved = connections::load(connections)?.connections;
-    Ok(saved.into_iter().find(|c| c.id == id).map(|c| {
-        let access = resolve(global, &c);
-        (c, access)
-    }))
+    Ok(saved(connections, settings)?.into_iter().find(|(c, _)| c.id == id))
+}
+
+/// What agents may still do on `target`, allowed `access` before a wait,
+/// given what [`current`] says after it. `None`: nothing, as it was deleted,
+/// closed to agents, changed to point elsewhere, or can't be checked.
+pub fn recheck(target: &Connection, access: Access, now: &Result<Option<(Connection, Access)>, String>) -> Option<Access> {
+    match now {
+        Ok(Some((saved, now))) if *now > Access::Disabled && target.same_target(saved) => Some(access.min(*now)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +146,27 @@ mod tests {
         assert_eq!(now("2"), Ok(None));
         std::fs::write(&conns, "[[connection]").unwrap();
         assert!(now("1").is_err());
+        std::fs::remove_file(&conns).unwrap();
+        assert!(now("1").is_err(), "a missing file isn't a deleted connection");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn access_after_a_wait_only_shrinks() {
+        use Access::*;
+        let conn = Connection::new("x".into(), Kind::Sqlite { path: "/x.db".into() });
+        let after = |before, saved: &Connection, now| recheck(&conn, before, &Ok(Some((saved.clone(), now))));
+        assert_eq!(after(ReadWrite, &conn, ReadWrite), Some(ReadWrite));
+        assert_eq!(after(ReadWrite, &conn, ReadOnly), Some(ReadOnly));
+        assert_eq!(after(ReadOnly, &conn, Scratchpad), Some(Scratchpad));
+        assert_eq!(after(ReadOnly, &conn, ReadWrite), Some(ReadOnly), "raised meanwhile: from the next call");
+        assert_eq!(after(ReadWrite, &conn, Disabled), None);
+        let renamed = Connection { name: "y".into(), color: Some("red".into()), agents: Some(ReadWrite), ..conn.clone() };
+        assert_eq!(after(ReadWrite, &renamed, ReadWrite), Some(ReadWrite));
+        let moved = Connection { kind: Kind::Sqlite { path: "/prod.db".into() }, ..conn.clone() };
+        assert_eq!(after(ReadWrite, &moved, ReadWrite), None);
+        assert_eq!(after(ReadWrite, &Connection { read_only: true, ..conn.clone() }, ReadOnly), None);
+        assert_eq!(recheck(&conn, ReadWrite, &Ok(None)), None);
+        assert_eq!(recheck(&conn, ReadWrite, &Err("unreadable".into())), None);
     }
 }

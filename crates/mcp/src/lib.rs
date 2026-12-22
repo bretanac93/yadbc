@@ -163,7 +163,9 @@ impl Server {
     fn list_tables(&mut self, args: &Value) -> Result<String, String> {
         let only = args["schema"].as_str();
         let target = self.target(args)?;
+        let (connection, access) = (target.connection.clone(), target.access);
         let session = self.session(target)?.clone();
+        recheck(&connection, access)?;
         let mut out = String::new();
         for schema in self.rt.block_on(session.schema())? {
             if only.is_some_and(|s| s != schema.name) {
@@ -191,14 +193,17 @@ impl Server {
         let sql = args["sql"].as_str().ok_or("Give the sql to run.")?.to_string();
         let max = args["max_rows"].as_u64().unwrap_or(DEFAULT_ROWS).min(MAX_ROWS);
         let target = self.target(args)?;
-        let access = target.access;
-        if access < Access::ReadOnly {
-            return Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", target.connection.name));
-        }
+        let connection = target.connection.clone();
+        let runs = |access: Access| match access {
+            Access::ReadOnly | Access::ReadWrite => Ok(access),
+            _ => Err(format!("Agents don't run queries on {}. Use add_to_scratchpad; the person runs it.", connection.name)),
+        };
+        let access = runs(target.access)?;
         let session = self.session(target)?;
         if yadbc_sql::statements(&sql, session.dialect()).len() > 1 {
             return Err("Run one statement at a time.".into());
         }
+        let access = runs(recheck(&connection, access)?)?;
         let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
         let (mut results, mut stopped) = (Vec::<Value>::new(), false);
         while let Ok(ev) = query.events.recv_blocking() {
@@ -277,19 +282,28 @@ fn guard() -> Guard {
     settings::load(&settings::default_path()).agents
 }
 
+/// What the agent may still do on `connection`. Opening a session can take
+/// long enough for the person to change their mind.
+fn recheck(connection: &Connection, access: Access) -> Result<Access, String> {
+    let now = access::current(&connections::default_path(), &settings::default_path(), &connection.id);
+    access::recheck(connection, access, &now).ok_or_else(|| "The connection changed or is no longer available. Name a connection from list_connections.".into())
+}
+
 /// The saved connections, read on each call. The parser's message quotes the
-/// file, which can name connections closed to agents, so it stays here.
+/// file, which can name connections closed to agents, so it goes nowhere, not
+/// even to stderr, which the client reads.
 fn saved() -> Result<Vec<Connection>, String> {
-    connections::load(&connections::default_path()).map(|saved| saved.connections).map_err(|e| {
-        eprintln!("couldn't read the saved connections: {e}");
-        "The saved connections couldn't be read. Opening yadbc shows why.".to_string()
+    connections::load(&connections::default_path()).map(|saved| saved.connections).map_err(|_| {
+        let message = "The saved connections couldn't be read. Opening yadbc shows why.";
+        eprintln!("{message}");
+        message.to_string()
     })
 }
 
-/// The most agents may do on any connection. With none saved, what a new one
-/// would allow.
+/// The most agents may do on any connection. With none they can use, what a new
+/// one would allow: a closed one mustn't show in which tools there are.
 fn most(guard: Guard, saved: &[Connection]) -> Access {
-    saved.iter().map(|c| access::resolve(guard, c)).max().unwrap_or(guard.into())
+    saved.iter().map(|c| access::resolve(guard, c)).filter(|a| *a > Access::Disabled).max().unwrap_or(guard.into())
 }
 
 impl Server {
@@ -326,8 +340,8 @@ const NONE_AVAILABLE: &str = "No connections are available to agents. In the yad
 /// there; else the only one saved. With it, the database: the pinned one, or
 /// the one the app has switched it to.
 ///
-/// Connections closed to agents are left out before any of that, and errors
-/// read the same as if they weren't saved.
+/// Connections closed to agents are left out before any of that: the choice
+/// and its errors are the same as if they weren't saved or open.
 fn choose(
     asked: Option<&str>,
     pinned: Option<&Pinned>,
@@ -354,22 +368,16 @@ fn choose(
             None => Err(format!("The last connection changed or is no longer available. Name a connection from list_connections. Available: {}", names())),
         };
     }
-    // Open connections since deleted from the saved list don't count.
-    let showing = open.iter().find(|o| o.active).and_then(|o| saved.iter().find(|c| c.id == o.id));
-    if let Some(showing) = showing {
-        return match usable.iter().find(|c| c.id == showing.id) {
-            Some(c) => Ok(as_open(c)),
-            // The person is looking at a connection closed to agents: ask,
-            // since another one is probably not the one they mean.
-            None => Err(format!("Give a connection. Available: {}", names())),
-        };
+    // Open connections since deleted or closed to agents don't count.
+    let open: Vec<(&Connection, bool)> = open.iter().filter_map(|o| Some((*usable.iter().find(|c| c.id == o.id)?, o.active))).collect();
+    if let Some((c, _)) = open.iter().find(|(_, active)| *active) {
+        return Ok(as_open(c));
     }
-    let open: Vec<&Connection> = usable.iter().copied().filter(|c| open.iter().any(|o| o.id == c.id)).collect();
     match (open.as_slice(), usable.as_slice()) {
-        ([c], _) | ([], [c]) => Ok(as_open(c)),
+        ([(c, _)], _) | ([], [c]) => Ok(as_open(c)),
         ([], _) => Err(format!("Give a connection: yadbc has none open. Available: {}", names())),
         (many, _) => {
-            let open: Vec<String> = many.iter().map(|c| format!("{:?}", c.name)).collect();
+            let open: Vec<String> = many.iter().map(|(c, _)| format!("{:?}", c.name)).collect();
             Err(format!("Give a connection: several are open in yadbc and none is showing: {}", open.join(", ")))
         }
     }
@@ -511,7 +519,7 @@ mod tests {
         assert_eq!(most(Guard::Strict, &[prod.clone(), local.clone()]), Access::ReadWrite, "one writable connection is enough");
         local.read_only = true;
         assert_eq!(most(Guard::Off, &[prod.clone(), local]), Access::ReadOnly);
-        assert_eq!(most(Guard::Off, &[prod]), Access::Disabled);
+        assert_eq!(most(Guard::Reads, &[prod]), most(Guard::Reads, &[]), "a closed connection doesn't show");
         assert_eq!(most(Guard::Reads, &[]), Access::ReadOnly);
         assert_eq!(client_label("claude-code"), "Claude Code");
         assert_eq!(client_label("some-new-client"), "some-new-client");
@@ -548,10 +556,18 @@ mod tests {
         // Pinned while it was still allowed.
         let pin = Pinned { connection: saved("secret"), database: None };
         hidden(pick(None, Some(&pin), &all, &[]));
-        // Showing: asks, rather than falling back to the other one open.
-        hidden(pick(None, None, &all, &[open("secret", None, true), open("billing", None, false)]));
-        // The only one open, with others to choose from.
-        hidden(pick(None, None, &all, &[open("secret", None, false)]));
+        // Open or showing: the same answer as when it isn't, whatever else is open.
+        for others in [vec![], vec![open("billing", None, false)], vec![open("billing", None, false), open("orders", None, false)]] {
+            for active in [false, true] {
+                for saved in [&all[..1], &all[..2], &all[..]] {
+                    let mut with = others.clone();
+                    with.push(open("secret", None, active));
+                    let got = pick(None, None, saved, &with);
+                    assert_eq!(got, pick(None, None, &saved[1..], &others));
+                    assert!(got.map_or_else(|e| !e.contains("secret-prod"), |t| t.connection.id != "secret"));
+                }
+            }
+        }
         // The only one saved.
         assert_eq!(hidden(pick(None, None, &all[..1], &[open("secret", None, true)])), NONE_AVAILABLE);
         assert_eq!(hidden(pick(Some("secret-prod"), None, &all[..1], &[])), NONE_AVAILABLE);
