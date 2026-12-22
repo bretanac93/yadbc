@@ -21,6 +21,18 @@ pub struct Table {
     pub indexes: Vec<Object>,
     pub foreign_keys: Vec<Object>,
     pub triggers: Vec<Object>,
+    /// The same foreign keys as [`Table::foreign_keys`], column by column, to follow.
+    pub references: Vec<ForeignKey>,
+}
+
+/// A foreign key: `columns[i]` holds a value of `ref_columns[i]` in `ref_schema.ref_table`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
 }
 
 /// An index, foreign key, trigger or function.
@@ -57,13 +69,18 @@ pub struct Column {
 //
 // Its `schema::OBJECTS` query gives (schema, table or "" for a function, kind,
 // name, detail, definition), kind being index, foreign key, trigger or function.
+//
+// Its `schema::FOREIGN_KEYS` query gives (schema, table, constraint name, column,
+// referenced schema, table and column): one row per column, a constraint's rows
+// together and in order. A NULL referenced column means the referenced table's
+// primary key (SQLite's `references t`).
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
-        let (sql, objects) = match self {
-            Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS),
-            Session::Mysql(_) => (mysql::schema::COLUMNS, mysql::schema::OBJECTS),
-            Session::Sqlite(_) => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS),
+        let (sql, objects, foreign_keys) = match self {
+            Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS, pg::schema::FOREIGN_KEYS),
+            Session::Mysql(_) => (mysql::schema::COLUMNS, mysql::schema::OBJECTS, mysql::schema::FOREIGN_KEYS),
+            Session::Sqlite(_) => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS, sqlite::schema::FOREIGN_KEYS),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
         let mut schemas = build(&collect(self.query(sql.to_string())).await?);
@@ -71,6 +88,10 @@ impl Session {
         match collect(self.query(objects.to_string())).await {
             Ok(rs) => attach(&mut schemas, &rs),
             Err(e) => eprintln!("couldn't load indexes, triggers and functions: {e}"),
+        }
+        match collect(self.query(foreign_keys.to_string())).await {
+            Ok(rs) => attach_references(&mut schemas, &rs),
+            Err(e) => eprintln!("couldn't load foreign keys to follow: {e}"),
         }
         Ok(schemas)
     }
@@ -107,7 +128,7 @@ fn build(rs: &ResultSet) -> Vec<Schema> {
                 "foreign" => TableKind::ForeignTable,
                 _ => TableKind::Table,
             };
-            tables.push(Table { name: table.into(), kind, columns: vec![], indexes: vec![], foreign_keys: vec![], triggers: vec![] });
+            tables.push(Table { name: table.into(), kind, columns: vec![], indexes: vec![], foreign_keys: vec![], triggers: vec![], references: vec![] });
         }
         // NULL column name: the left join found a table with no columns.
         if let Some(name) = rs.get(r, 3) {
@@ -149,6 +170,55 @@ fn attach(schemas: &mut Vec<Schema>, rs: &ResultSet) {
             }
         }
     }
+}
+
+/// Puts each foreign key of a driver's `schema::FOREIGN_KEYS` on its table.
+fn attach_references(schemas: &mut [Schema], rs: &ResultSet) {
+    let mut keys: Vec<(String, String, ForeignKey)> = vec![];
+    for r in 0..rs.rows() {
+        let text = |c| rs.get(r, c).unwrap_or_default().to_string();
+        let (schema, table, name) = (text(0), text(1), text(2));
+        let same = keys.last().is_some_and(|(s, t, fk)| (s, t, &fk.name) == (&schema, &table, &name));
+        if !same {
+            let fk = ForeignKey { name, columns: vec![], ref_schema: text(4), ref_table: text(5), ref_columns: vec![] };
+            keys.push((schema, table, fk));
+        }
+        let fk = &mut keys.last_mut().unwrap().2;
+        fk.columns.push(text(3));
+        // Empty: the referenced table's primary key, filled in below.
+        fk.ref_columns.extend(rs.get(r, 6).map(String::from));
+    }
+    for (schema, table, mut fk) in keys {
+        if fk.ref_columns.is_empty() {
+            let pk = find(schemas, &fk.ref_schema, &fk.ref_table).map(|t| t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect());
+            fk.ref_columns = pk.unwrap_or_default();
+        }
+        // Not one value per column: nothing to follow.
+        if fk.ref_columns.len() != fk.columns.len() {
+            continue;
+        }
+        if let Some(t) = find_mut(schemas, &schema, &table) {
+            t.references.push(fk);
+        }
+    }
+}
+
+/// The table `schema.table` among `schemas`, if listed.
+pub fn find<'a>(schemas: &'a [Schema], schema: &str, table: &str) -> Option<&'a Table> {
+    schemas.iter().find(|s| s.name == schema)?.tables.iter().find(|t| t.name == table)
+}
+
+fn find_mut<'a>(schemas: &'a mut [Schema], schema: &str, table: &str) -> Option<&'a mut Table> {
+    schemas.iter_mut().find(|s| s.name == schema)?.tables.iter_mut().find(|t| t.name == table)
+}
+
+/// The foreign keys that reference `schema.table`, with the schema and table that hold each.
+pub fn referencing<'a>(schemas: &'a [Schema], schema: &'a str, table: &'a str) -> impl Iterator<Item = (&'a str, &'a Table, &'a ForeignKey)> {
+    schemas.iter().flat_map(move |s| {
+        s.tables.iter().flat_map(move |t| {
+            t.references.iter().filter(move |fk| fk.ref_schema == schema && fk.ref_table == table).map(move |fk| (s.name.as_str(), t, fk))
+        })
+    })
 }
 
 /// "before update" from `CREATE TRIGGER x BEFORE UPDATE ON t …`.
@@ -226,6 +296,7 @@ mod tests {
         conn.execute_batch(
             "create table users (id integer primary key, email text not null, bio text);
              create table \"we\"\"ird\" (x references users (id));
+             create table zlinks (buyer int references users, seller int references users (id));
              create view active as select id from users;
              create unique index users_email on users (email);
              create trigger users_touch after update on users begin select 1; end;",
@@ -237,7 +308,10 @@ mod tests {
         assert_eq!(schemas.len(), 1);
         let tables = &schemas[0].tables;
         let names: Vec<_> = tables.iter().map(|t| (t.name.as_str(), t.kind)).collect();
-        assert_eq!(names, [("active", TableKind::View), ("users", TableKind::Table), ("we\"ird", TableKind::Table)]);
+        assert_eq!(
+            names,
+            [("active", TableKind::View), ("users", TableKind::Table), ("we\"ird", TableKind::Table), ("zlinks", TableKind::Table)]
+        );
         assert_eq!(
             tables[1].columns,
             [col("id", "INTEGER", true, true), col("email", "TEXT", false, false), col("bio", "TEXT", true, false)]
@@ -247,6 +321,17 @@ mod tests {
         assert_eq!(names(&tables[1].triggers), [("users_touch".into(), "after update".into())]);
         assert!(tables[1].triggers[0].definition.starts_with("CREATE TRIGGER users_touch"));
         assert_eq!(names(&tables[2].foreign_keys), [("(x) → users(id)".into(), String::new())]);
+        // `references users` means its primary key.
+        let fk = |name: &str, col: &str| ForeignKey {
+            name: name.into(),
+            columns: vec![col.into()],
+            ref_schema: "main".into(),
+            ref_table: "users".into(),
+            ref_columns: vec!["id".into()],
+        };
+        assert_eq!(tables[3].references, [fk("0", "seller"), fk("1", "buyer")]);
+        let from: Vec<_> = referencing(&schemas, "main", "users").map(|(s, t, fk)| (s, t.name.as_str(), fk.columns[0].as_str())).collect();
+        assert_eq!(from, [("main", "we\"ird", "x"), ("main", "zlinks", "seller"), ("main", "zlinks", "buyer")]);
         // The generated SELECT works on the oddly named table.
         let mut b = Browse::new("main", "we\"ird");
         RT.block_on(collect(session.query(b.query(&session)))).unwrap();
@@ -286,6 +371,16 @@ mod tests {
         let (lines, orders) = (&s.tables[0], &s.tables[1]);
         assert_eq!(objs(&orders.indexes), [("PRIMARY", "unique (id, line)")]);
         assert_eq!(objs(&lines.foreign_keys), [("lines_ibfk_1", "(order_id, line) → orders(id, line)")]);
+        assert_eq!(
+            lines.references,
+            [ForeignKey {
+                name: "lines_ibfk_1".into(),
+                columns: vec!["order_id".into(), "line".into()],
+                ref_schema: "yadbc_m".into(),
+                ref_table: "orders".into(),
+                ref_columns: vec!["id".into(), "line".into()],
+            }]
+        );
         assert_eq!(objs(&lines.triggers), [("lines_touch", "before insert")]);
         assert_eq!(objs(&s.functions), [("noop(n int, out m int)", "procedure"), ("twice(n int)", "int")]);
         assert!(s.functions[1].definition.starts_with("create function `twice`(n int) returns int\nreturn n * 2"), "{}", s.functions[1].definition);
@@ -344,6 +439,18 @@ mod tests {
         assert_eq!(objs(&lines.indexes), [("lines_order", "(order_id)")]);
         assert_eq!(objs(&orders.indexes), [("orders_pkey", "unique (id, line)")]);
         assert_eq!(objs(&lines.foreign_keys), [("lines_order_id_line_fkey", "(order_id, line) → yadbc_t.orders(id, line)")]);
+        assert_eq!(
+            lines.references,
+            [ForeignKey {
+                name: "lines_order_id_line_fkey".into(),
+                columns: vec!["order_id".into(), "line".into()],
+                ref_schema: "yadbc_t".into(),
+                ref_table: "orders".into(),
+                ref_columns: vec!["id".into(), "line".into()],
+            }]
+        );
+        let from: Vec<_> = referencing(&schemas, "yadbc_t", "orders").map(|(s, t, _)| (s, t.name.as_str())).collect();
+        assert_eq!(from, [("yadbc_t", "lines")]);
         assert_eq!(objs(&lines.triggers), [("lines_touch", "before insert or update")]);
         assert_eq!(objs(&s.functions), [("noop(n integer)", "procedure"), ("touch()", "trigger")]);
         assert!(s.functions[1].definition.starts_with("CREATE OR REPLACE FUNCTION yadbc_t.touch()"));

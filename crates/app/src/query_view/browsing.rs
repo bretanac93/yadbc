@@ -2,7 +2,7 @@
 //! state that exists only while a table is open, and its decisions.
 
 use gpui_kit::component::input::EditorState;
-use gpui_kit::component::table::ColumnSort;
+use gpui_kit::component::table::{ColumnSort, TableSelection};
 use yadbc_core::schema::Browse;
 use gpui_kit::{Entity, Pixels};
 use yadbc_core::structure::Structure;
@@ -19,12 +19,15 @@ pub(super) struct Browsing {
     pub structure: Load<Structure>,
     /// The structure's SQL, read-only.
     pub ddl: Option<Entity<EditorState>>,
+    /// The row to scroll to and the selection to make once the page is in,
+    /// when coming back to it.
+    pub restore: Option<(usize, TableSelection)>,
 }
 
 impl Browsing {
     pub fn new(schema: &str, table: &str, order: Option<(String, bool)>, view: usize) -> Self {
         let browse = Browse { order, ..Browse::new(schema, table) };
-        Self { browse, view, pk: None, structure: Load::Idle, ddl: None }
+        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None }
     }
 
     /// Sorts by a column header's new state, from the first page. Returns the

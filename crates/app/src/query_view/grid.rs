@@ -17,6 +17,9 @@ pub(super) struct Grid {
     /// Sorted column name, and whether descending.
     pub(super) sort: Option<(String, bool)>,
     pub(super) on_sort: Option<OnSort>,
+    /// Columns of a foreign key in the browsed table: their cells link to the row referenced.
+    pub(super) key_columns: Vec<String>,
+    pub(super) on_follow: Option<OnFollow>,
     /// Edits waiting for Save; only while browsing a table with a primary key.
     pub(super) changes: Changes,
     /// The cell being edited in place, and its input.
@@ -109,6 +112,35 @@ impl TableDelegate for Grid {
         let theme = cx.theme();
         let new_row = row >= self.rs.rows();
         let edited = new_row || self.changes.edits.contains_key(&(row, col));
+        // A saved, unchanged key value links to the row it references.
+        let unchanged = !edited && !self.changes.deleted.contains(&row);
+        let link = (unchanged && self.rs.get(row, col).is_some())
+            .then(|| self.on_follow.clone().filter(|_| self.key_columns.contains(&self.rs.columns[col])))
+            .flatten();
+        if let Some(on_follow) = link {
+            let label = self.rs.get(row, col).unwrap_or_default();
+            let label = label.lines().next().unwrap_or("").chars().take(MAX_CELL_CHARS).collect::<String>();
+            let id = row * self.rs.columns.len() + col;
+            // A link: dashed underline in the link colour; a click opens the row it references.
+            // In a row, so the link is as wide as its text.
+            return h_flex().child(
+                div()
+                    .id(("follow", id))
+                    .text_color(theme.link)
+                    .border_b_1()
+                    .border_dashed()
+                    .border_color(theme.link.opacity(0.6))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(theme.link))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let on_follow = on_follow.clone();
+                        // The view re-queries, which updates this table: not while it's mid-update.
+                        window.defer(cx, move |window, cx| on_follow(row, col, window, cx));
+                    })
+                    .child(label),
+            );
+        }
         let cell = match self.value(row, col) {
             None => div().text_color(theme.muted_foreground).child("DEFAULT"),
             Some(None) => div().text_color(theme.muted_foreground).child("NULL"),

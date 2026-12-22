@@ -693,6 +693,12 @@ fn main() {
             KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
             KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
             KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
+            KeyBinding::new("alt-enter", query_view::FollowReference, Some("DataTable")),
+        ]);
+        let (back, forward) = if cfg!(target_os = "macos") { ("cmd-[", "cmd-]") } else { ("alt-left", "alt-right") };
+        cx.bind_keys([
+            KeyBinding::new(back, query_view::GoBack, Some("DataTable")),
+            KeyBinding::new(forward, query_view::GoForward, Some("DataTable")),
         ]);
         let start = parse_args(cx);
         let base = if cfg!(target_os = "macos") {

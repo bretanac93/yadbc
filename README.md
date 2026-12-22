@@ -9,7 +9,7 @@ into the grid as the server sends them.
 - **Fast.** First rows on screen in milliseconds; a million rows load in about a second (see [Benchmark](#benchmark)).
 - **An editor that knows your database.** Autocomplete from the live schema, errors underlined as you type (checked by the database itself), formatting, `:name` parameters, vim keys.
 - **Explain, visualised.** The plan as a tree with each step's time and its rows against the estimate, measured and rolled back.
-- **Browse and edit tables.** Server-side filter, sort and paging; edits staged and saved in one transaction; CSV import and export.
+- **Browse and edit tables.** Server-side filter, sort and paging; follow foreign keys both ways, with Back and Forward; edits staged and saved in one transaction; CSV import and export.
 - **Safe with production.** Read-only connections, a colour strip per connection, and a confirmation before an `update` or `delete` without `where`.
 - **Every way in.** SSH tunnels, TLS with custom CAs and client certificates, passwords in the OS keyring, or a command for cloud IAM tokens.
 - **For agents too.** An MCP server gives AI assistants your saved connections: reads run, and SQL that changes anything lands in your scratchpad for you to run.
@@ -117,6 +117,8 @@ On macOS, use Cmd for these, except Ctrl+Space.
 ## Browsing and editing tables
 
 Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort and the column widths you set are remembered per table for saved connections.
+
+**Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
 
 **Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
 
