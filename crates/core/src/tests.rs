@@ -522,6 +522,8 @@ fn mysql_masks_columns() {
     masks_columns(&plain, "yadbc_test");
     // Reading the tables doesn't change what the person's session reports.
     let session = with_masks(&plain, "email");
+    // The planner's samples of masked values.
+    assert_eq!(masked_in(&session, "select column_name, histogram as x from information_schema.column_statistics"), [[false, true]]);
     let run = |sql: &str| all_results(&session.query(sql.into()));
     for sql in ["create table yadbc_count (id int, email varchar(9))", "insert into yadbc_count values (1, 'a'), (2, 'b'), (3, 'c')"] {
         assert_eq!(run(sql).1, None);
@@ -570,6 +572,16 @@ fn pg_masks_columns() {
     RT.block_on(plain.apply(vec!["drop table yadbc_copy; create table yadbc_copy (id int, email text)".into()])).unwrap();
     assert_eq!(masked_in(&pg, "select id, email as e from yadbc_copy"), [[false, true]]);
     RT.block_on(plain.apply(vec!["drop table yadbc_doc, yadbc_copy".into()])).unwrap();
+    // The planner's samples of masked values. `attmissingval` is a column's default.
+    let samples = "select c.relname, a.attname from pg_attribute a join pg_class c on c.oid = a.attrelid \
+        where a.atttypid in ('anyarray'::regtype, 'pg_mcv_list'::regtype, 'pg_statistic[]'::regtype) and a.attname <> 'attmissingval' and c.relkind in ('r', 'v')";
+    let samples = collect(&plain.query(samples.into())).unwrap();
+    assert!(samples.rows() > 10);
+    for (table, column) in (0..samples.rows()).map(|r| (samples.get(r, 0).unwrap(), samples.get(r, 1).unwrap())) {
+        assert_eq!(masked_in(&pg, &format!("select {column} as x from {table}")), [[true]], "{table}.{column}");
+    }
+    assert_eq!(masked_in(&pg, "select attname, most_common_vals::text as x, null_frac from pg_stats"), [[false, true, false]]);
+    assert_eq!(masked_in(&pg, "select most_common_vals as x from pg_stats_ext"), [[true]]);
     // An error still points into the SQL.
     let sql = "select nope from pg_class";
     assert_eq!(run(sql).1.unwrap().1, Some(7));

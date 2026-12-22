@@ -85,6 +85,8 @@ pub(crate) struct Catalog<K> {
     through_views: bool,
     /// With `through_views`, the table each column is in.
     tables: HashMap<K, String>,
+    /// Where the server keeps samples of every column's values, for its planner.
+    samples: &'static [(&'static str, &'static str, &'static str)],
 }
 
 impl<K: Clone + Eq + Hash> Catalog<K> {
@@ -92,7 +94,13 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
         let names: HashSet<String> = rules.iter().map(|r| r.column.to_lowercase()).collect();
         let telling = names.iter().cloned().chain(rules.iter().filter_map(|r| r.table.as_ref()).map(|t| t.to_lowercase())).collect();
         let known = Known { columns: HashMap::new(), telling, names };
-        Self { rules: rules.clone(), known, views: vec![], index: HashMap::new(), through_views, tables: HashMap::new() }
+        Self { rules: rules.clone(), known, views: vec![], index: HashMap::new(), through_views, tables: HashMap::new(), samples: &[] }
+    }
+
+    /// Masks these columns (schema, table, column) whatever the rules: they hold
+    /// samples of other columns' values, masked ones included.
+    pub fn with_samples(self, samples: &'static [(&'static str, &'static str, &'static str)]) -> Self {
+        Self { samples, ..self }
     }
 
     /// A view and the SQL it stands for, given before its columns. `None` when
@@ -105,7 +113,8 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
     }
 
     pub fn column(&mut self, schema: &str, table: &str, column: &str, key: K) {
-        let masked = self.rules.iter().any(|r| r.covers(schema, table, column));
+        let sample = |&(s, t, c): &(&str, &str, &str)| s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table) && c.eq_ignore_ascii_case(column);
+        let masked = self.rules.iter().any(|r| r.covers(schema, table, column)) || self.samples.iter().any(sample);
         if masked {
             self.known.telling.insert(table.to_lowercase());
         }

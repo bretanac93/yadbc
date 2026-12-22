@@ -459,9 +459,12 @@ fn shown(sql: &str, columns: &[mysql_async::Column]) -> Vec<Option<Name>> {
     columns.iter().map(origin).collect()
 }
 
+/// Where `analyze table … update histogram` keeps samples of a column's values.
+const SAMPLES: &[(&str, &str, &str)] = &[("information_schema", "column_statistics", "histogram")];
+
 /// Reads every table and view column, and what the views that matter read.
 async fn load(conn: &mut Conn, rules: &Arc<[Rule]>) -> mysql_async::Result<Known<Name>> {
-    let mut catalog = Catalog::new(rules, false);
+    let mut catalog = Catalog::new(rules, false).with_samples(SAMPLES);
     let views: Vec<(String, String, Option<String>)> = conn
         .query(
             "select table_schema, table_name, view_definition from information_schema.views \
