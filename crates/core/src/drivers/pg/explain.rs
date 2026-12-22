@@ -2,25 +2,12 @@
 
 use serde_json::Value;
 
-use crate::explain::{Node, Plan, last_result};
-use crate::schema::collect;
-use crate::transaction::{self, TxState};
-use crate::Session;
+use crate::Pg;
+use crate::explain::{Node, Plan};
 
-pub(crate) async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
-    let explain = format!("explain (analyze, format json) {sql}");
-    let rs = if session.transaction().state == TxState::Open {
-        // Undo only this, not the user's transaction around it.
-        collect(session.query(transaction::SAVEPOINT.into())).await?;
-        let rs = last_result(session.query(explain)).await;
-        collect(session.query(format!("{}; {}", transaction::UNDO, transaction::RELEASE))).await?;
-        rs?
-    } else {
-        // One query string: an error aborts all of it, and the rollback ends
-        // the implicit transaction it runs in, undoing any writes.
-        last_result(session.query(format!("{explain};\nrollback"))).await?
-    };
-    pg_plan(rs.get(0, 0).ok_or("Postgres returned no plan.")?)
+pub(crate) async fn explain(pg: &Pg, sql: &str) -> Result<Plan, String> {
+    let json = pg.rolled_back(format!("explain (analyze, format json) {sql}")).await?;
+    pg_plan(&json.ok_or("Postgres returned no plan.")?)
 }
 
 /// Postgres's `format json` plan.

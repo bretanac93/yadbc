@@ -12,7 +12,7 @@ use crate::check::CheckError;
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::{ClientCert, Tls, Trust, tls};
 use crate::connections::{ServerSettings, SslMode};
-use crate::transaction::{self, Tracker};
+use crate::transaction::{Step, Tracker, Transaction};
 use crate::{auth, ssh};
 
 /// Postgres reports a 1-based character position; turn it into a byte offset.
@@ -52,6 +52,8 @@ pub struct Pg {
     /// The SSH forwarding the connections go through, kept open while any use it.
     tunnel: Option<Arc<ssh::Tunnel>>,
     password_command: Option<String>,
+    /// Held by whatever is using the connection, so nothing runs in between.
+    turn: Arc<tokio::sync::Mutex<()>>,
     pub(crate) tx: Tracker,
 }
 
@@ -62,8 +64,9 @@ impl Pg {
     /// and types. Err is the server's message and where in `sql` it points.
     pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
         use tokio_postgres::error::SqlState;
-        let client = self.client.clone();
+        let (client, turn) = (self.client.clone(), self.turn.clone());
         RT.spawn(async move {
+            let _turn = turn.lock().await;
             // Dropping the statement closes it on the server.
             client.prepare(&sql).await.map(drop).map_err(|e| {
                 let missing = [SqlState::UNDEFINED_TABLE, SqlState::UNDEFINED_COLUMN, SqlState::INVALID_SCHEMA_NAME];
@@ -202,17 +205,20 @@ impl Pg {
             let tx = Tracker::default();
             #[cfg(unix)]
             if let Some(path) = wire::unix_socket(&config) {
+                if config.get_ssl_mode() == tokio_postgres::config::SslMode::Require {
+                    return Err("error performing TLS handshake: server does not support TLS over a Unix socket".into());
+                }
                 let stream = wire::connect_unix(&path, tx.clone()).await.map_err(|e| format!("error connecting to server: {e}"))?;
                 let mut plain = (*config).clone();
                 plain.ssl_mode(tokio_postgres::config::SslMode::Disable);
                 let (client, conn) = plain.connect_raw(stream, tokio_postgres::NoTls).await.map_err(pg_err)?;
                 drive(conn);
-                return Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, tx });
+                return Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, turn: Arc::default(), tx });
             }
             let connector = wire::Connector::new(tls.clone(), &config, tx.clone());
             let (client, conn) = wire::config(&config).connect(connector).await.map_err(pg_err)?;
             drive(conn);
-            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, tx })
+            Ok(Pg { client: Arc::new(client), tls, config, tunnel: None, password_command: None, turn: Arc::default(), tx })
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -225,19 +231,41 @@ impl Pg {
 
     /// Runs `sql`, several statements, all or none. Inside an open transaction
     /// they stay uncommitted with the rest of it. Awaitable from any executor.
-    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
-        let (client, open) = (self.client.clone(), self.tx.get().is_open());
+    pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
+        self.within(sql, before, true).await.map(drop)
+    }
+
+    /// The first column of `sql`'s last row, undoing whatever it did: for EXPLAIN
+    /// ANALYZE, which runs the statement.
+    pub(crate) async fn rolled_back(&self, sql: String) -> Result<Option<String>, String> {
+        let messages = self.within(sql, self.tx.get(), false).await?;
+        Ok(messages.iter().rev().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0)?.to_string()),
+            _ => None,
+        }))
+    }
+
+    /// Runs `sql` in a transaction, or in part of the one open now, keeping what
+    /// it did if it succeeds and `keep` says so. A task of its own: it finishes,
+    /// undo included, even if the caller stops waiting.
+    async fn within(&self, sql: String, before: Transaction, keep: bool) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, String> {
+        let this = self.clone();
         RT.spawn(async move {
-            if !open {
+            let _turn = this.turn.lock().await;
+            let (client, now) = (&this.client, this.tx.get());
+            before.check_same(&now)?;
+            if !now.is_open() {
                 // Several statements in one simple query run as a single transaction,
                 // and roll back together on error, leaving the connection clean.
-                return client.simple_query(&sql).await.map(|_| ()).map_err(pg_err);
+                let sql = if keep { sql } else { format!("{sql};\nrollback") };
+                return client.simple_query(&sql).await.map_err(pg_err);
             }
-            client.batch_execute(transaction::SAVEPOINT).await.map_err(pg_err)?;
-            let result = client.simple_query(&sql).await.map(|_| ()).map_err(pg_err);
-            let end = if result.is_ok() { transaction::RELEASE.into() } else { format!("{}; {}", transaction::UNDO, transaction::RELEASE) };
+            let step = Step::new();
+            client.batch_execute(&step.begin()).await.map_err(pg_err)?;
+            let result = client.simple_query(&sql).await.map_err(pg_err);
+            let end = if keep && result.is_ok() { step.release() } else { format!("{}; {}", step.undo(), step.release()) };
             let ended = client.batch_execute(&end).await.map_err(pg_err);
-            result.and(ended)
+            result.and_then(|messages| ended.map(|()| messages))
         })
         .await
         .map_err(|e| e.to_string())?
@@ -266,21 +294,24 @@ impl Pg {
     }
 
     fn run(&self, sql: String, read_only: bool) -> Query {
-        let (mut sink, events, stop) = Sink::new();
-        let client = self.client.clone();
+        let (mut sink, events, turn) = Sink::new();
+        let (client, connection, this_turn) = (self.client.clone(), self.turn.clone(), turn.clone());
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
             let result = RT.block_on(async {
                 use futures_util::StreamExt;
                 use tokio_postgres::SimpleQueryMessage::*;
-                if read_only {
-                    // Preparing refuses more than one statement. The `select 1` takes the
-                    // snapshot, after which `set transaction read write` is an error.
-                    client.prepare(&sql).await?;
-                    client.batch_execute("begin transaction read only; select 1").await?;
-                }
+                let Some(_held) = this_turn.wait(&connection).await else { return Ok(0) };
+                let mut began = false;
                 let result = async {
+                    if read_only {
+                        // Preparing refuses more than one statement. The `select 1` takes the
+                        // snapshot, after which `set transaction read write` is an error.
+                        client.prepare(&sql).await?;
+                        client.batch_execute("begin transaction read only; select 1").await?;
+                        began = true;
+                    }
                     let stream = client.simple_query_raw(&sql).await?;
                     futures_util::pin_mut!(stream);
                     let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
@@ -313,7 +344,7 @@ impl Pg {
                             _ => {}
                         }
                     }
-                    if sink.stopped() {
+                    if sink.unwanted() {
                         // Read to the end, dropping the rows: only then has the
                         // server said what became of the transaction.
                         while let Some(msg) = stream.next().await {
@@ -326,7 +357,8 @@ impl Pg {
                     Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
                 }
                 .await;
-                if read_only {
+                this_turn.end().await;
+                if began {
                     let _ = client.batch_execute("rollback").await;
                 }
                 result
@@ -334,7 +366,7 @@ impl Pg {
             let at = result.as_ref().err().and_then(|e| pg_position(e, &sql));
             sink.finish(result.map_err(pg_err), at);
         });
-        Query { events, stop, interrupt: Interrupt::Pg(Box::new(self.canceler())) }
+        Query { events, turn, interrupt: Interrupt::Pg(Box::new(self.canceler())) }
     }
 }
 
@@ -346,7 +378,7 @@ pub(crate) struct Canceler {
 }
 
 impl Canceler {
-    pub(crate) fn cancel(&self) {
+    pub(crate) fn cancel(&self) -> tokio::task::JoinHandle<()> {
         let (token, config) = (self.token.clone(), self.config.clone());
         let connector = wire::Connector::new(self.tls.clone(), &config, Tracker::default());
         RT.spawn(async move {
@@ -358,7 +390,7 @@ impl Canceler {
                 return;
             }
             let _ = token.cancel_query(connector).await;
-        });
+        })
     }
 }
 

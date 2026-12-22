@@ -111,8 +111,27 @@ pub fn latest() -> Result<String, String> {
 pub enum Installed {
     /// Start this program, the new version, and quit.
     Restart(PathBuf),
-    /// Quit now: the installer that was started replaces and restarts the app.
-    Quit,
+    /// Downloaded and checked: run it and quit, so it can replace the app.
+    Setup(Setup),
+}
+
+/// The Windows installer, ready to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Setup {
+    path: PathBuf,
+    all_users: bool,
+}
+
+impl Setup {
+    /// Starts it. Quit right after: it replaces the app and starts it again.
+    pub fn start(&self) -> Result<(), String> {
+        // Silent, into the same place; /RELAUNCH=1 starts yadbc afterwards
+        // (packaging/windows/yadbc.iss).
+        let mut setup = Command::new(&self.path);
+        setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"]);
+        setup.arg(if self.all_users { "/ALLUSERS" } else { "/CURRENTUSER" });
+        spawn_detached(&mut setup).map_err(|e| format!("couldn't start the installer: {e}"))
+    }
 }
 
 /// Install `version`. Blocks for the download; run it off the UI thread.
@@ -149,13 +168,7 @@ pub fn install(how: &Install, version: &str) -> Result<Installed, String> {
             let sums = String::from_utf8_lossy(&curl(&["-fsSL", &format!("{base}/SHA256SUMS")])?).into_owned();
             let bytes = std::fs::read(&setup).map_err(|e| e.to_string())?;
             check_sum(&sums, SETUP, &bytes)?;
-            // Silent, into the same place; /RELAUNCH=1 starts yadbc afterwards
-            // (packaging/windows/yadbc.iss).
-            let mut setup = Command::new(&setup);
-            setup.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS", "/RELAUNCH=1"]);
-            setup.arg(if *all_users { "/ALLUSERS" } else { "/CURRENTUSER" });
-            spawn_detached(&mut setup).map_err(|e| format!("couldn't start the installer: {e}"))?;
-            Ok(Installed::Quit)
+            Ok(Installed::Setup(Setup { path: setup, all_users: *all_users }))
         }
         Install::Managed(_) | Install::Manual => Err("this copy isn't updated by the app".into()),
     }

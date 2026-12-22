@@ -49,7 +49,7 @@ impl Node {
 pub async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
     let sql = sql.trim().trim_end_matches(';');
     match session {
-        Session::Pg(_) => pg::explain::explain(session, sql).await,
+        Session::Pg(pg) => pg::explain::explain(pg, sql).await,
         Session::Mysql(my) => mysql::explain::explain(my, sql).await,
         Session::Sqlite(_) => sqlite::explain::explain(session, sql).await,
         Session::Synthetic { .. } => Err("Generated rows have no plan.".into()),

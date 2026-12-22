@@ -4,7 +4,7 @@
 use crate::connections::{Connection, Kind};
 use crate::drivers::mysql::Mysql;
 use crate::drivers::sqlite::Sqlite;
-use crate::transaction::{Transaction, TxCommand, TxState};
+use crate::transaction::{self, Transaction, TxCommand, TxState};
 use crate::{Pg, Query};
 
 /// An open connection that queries can run on.
@@ -114,7 +114,7 @@ impl Session {
 
     /// Where this session's transaction stands. It's current once a query has
     /// ended, whether it finished, failed or was canceled; while one runs, it
-    /// may lag behind the statements already done.
+    /// may lag behind the statements already done, see [`Transaction::unsettled`].
     pub fn transaction(&self) -> Transaction {
         let tx = match self {
             Session::Pg(pg) => pg.tx.get(),
@@ -122,7 +122,7 @@ impl Session {
             Session::Sqlite(lite) => lite.tx.get(),
             Session::Synthetic { .. } => Transaction::default(),
         };
-        if tx.is_open() && self.is_closed() { Transaction { state: TxState::Lost, since: None } } else { tx }
+        if tx.is_open() && self.is_closed() { Transaction { state: TxState::Lost, ..Default::default() } } else { tx }
     }
 
     /// Whether it can hold a transaction open.
@@ -153,22 +153,27 @@ impl Session {
     /// open they become part of it, neither committed nor able to undo the rest
     /// of it; otherwise they commit.
     pub async fn apply(&self, statements: Vec<String>) -> Result<(), String> {
+        self.apply_within(statements, self.transaction()).await
+    }
+
+    /// Like [`Session::apply`], for work prepared since `before` was looked up:
+    /// if a transaction was open then, fails unless it still is.
+    pub(crate) async fn apply_within(&self, statements: Vec<String>, before: Transaction) -> Result<(), String> {
         if self.is_read_only() {
             return Err("This connection is read-only.".into());
         }
-        let before = self.transaction();
         if before.state == TxState::Failed {
             return Err(FAILED.into());
         }
         let sql = statements.join(";\n");
         let result = match self {
-            Session::Pg(pg) => pg.execute_atomically(sql).await,
-            Session::Mysql(my) => my.execute_atomically(sql).await,
-            Session::Sqlite(lite) => lite.execute_atomically(sql).await,
+            Session::Pg(pg) => pg.execute_atomically(sql, before).await,
+            Session::Mysql(my) => my.execute_atomically(sql, before).await,
+            Session::Sqlite(lite) => lite.execute_atomically(sql, before).await,
             Session::Synthetic { .. } => Err("Generated rows can't be edited.".into()),
         };
         // A deadlock, for one, undoes more than the statement that met it.
-        result.map_err(|e| if self.transaction().ended_since(&before) { format!("{e}\n{ENDED}") } else { e })
+        result.map_err(|e| if e != transaction::GONE && self.transaction().ended_since(&before) { format!("{e}\n{ENDED}") } else { e })
     }
 }
 

@@ -460,7 +460,7 @@ impl Shell {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .text_sm()
-                .child(div().flex_1().child("yadbc is still open because a transaction is. Quitting rolls back every open transaction."))
+                .child(div().flex_1().child("yadbc is still open because a transaction is, or may be. Quitting rolls back every open transaction."))
                 .child(Button::new("stay").ghost().small().label("Stay").on_click(cx.listener(|this, _, _, cx| {
                     this.quit_held = false;
                     cx.notify();

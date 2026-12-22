@@ -2,8 +2,9 @@
 //! note it from what the server says, so SQL typed by hand and commits the
 //! database makes on its own count too.
 
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum TxState {
@@ -25,12 +26,26 @@ pub struct Transaction {
     pub state: TxState,
     /// While one is open or failed.
     pub since: Option<Instant>,
+    /// A run under way may have opened one that the server hasn't told of yet:
+    /// MySQL reports the state only as each statement ends.
+    pub unsettled: bool,
 }
 
 impl Transaction {
     /// Holds work that closing the connection would lose.
     pub fn is_open(&self) -> bool {
         matches!(self.state, TxState::Open | TxState::Failed)
+    }
+
+    /// Closing the connection now loses a transaction, or may.
+    pub fn may_be_open(&self) -> bool {
+        self.is_open() || self.unsettled
+    }
+
+    /// Fails if `self` was open and it isn't the one open `now`: what was meant
+    /// for it must not commit on its own.
+    pub(crate) fn check_same(&self, now: &Transaction) -> Result<(), String> {
+        if self.is_open() && now.since != self.since { Err(GONE.into()) } else { Ok(()) }
     }
 
     /// Statements run now stay uncommitted until a commit.
@@ -72,14 +87,42 @@ impl Tracker {
 
     /// A new one began, even if the last look found another still open.
     pub(crate) fn begin(&self) {
-        *self.0.lock().expect("no panic while it's held") = Transaction { state: TxState::Open, since: Some(Instant::now()) };
+        let mut tx = self.0.lock().expect("no panic while it's held");
+        (tx.state, tx.since) = (TxState::Open, Some(Instant::now()));
+    }
+
+    pub(crate) fn set_unsettled(&self, unsettled: bool) {
+        self.0.lock().expect("no panic while it's held").unsettled = unsettled;
     }
 }
 
-/// Marks where a grid save or a measured plan starts inside the user's transaction.
-pub(crate) const SAVEPOINT: &str = "savepoint yadbc_step";
-pub(crate) const RELEASE: &str = "release savepoint yadbc_step";
-pub(crate) const UNDO: &str = "rollback to savepoint yadbc_step";
+/// The transaction that work was meant for is over.
+pub(crate) const GONE: &str = "The transaction this belonged to has ended, so nothing was changed.";
+
+/// A savepoint around a grid save or a measured plan inside the user's
+/// transaction. Its name is new each time: MySQL replaces one of the same name.
+pub(crate) struct Step(String);
+
+impl Step {
+    pub(crate) fn new() -> Self {
+        static RUN: LazyLock<u128> = LazyLock::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(format!("yadbc_{:x}_{}", *RUN, NEXT.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    pub(crate) fn begin(&self) -> String {
+        format!("savepoint {}", self.0)
+    }
+
+    pub(crate) fn release(&self) -> String {
+        format!("release savepoint {}", self.0)
+    }
+
+    /// Undoes what came after it, leaving it in place: release it next.
+    pub(crate) fn undo(&self) -> String {
+        format!("rollback to savepoint {}", self.0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -120,8 +163,9 @@ mod tests {
     }
 
     /// What every driver must do, on two sessions like two tabs. `t` is an empty
-    /// table in `schema` with an integer key `id`; `endless` selects forever.
-    fn transactions(a: &Session, schema: &str, endless: &str) {
+    /// table in `schema` with an integer key `id`; `endless` selects {N} rows,
+    /// `forever` streams more than anyone reads and `slow` returns 0 after a while.
+    fn transactions(a: &Session, schema: &str, endless: &str, forever: &str, slow: &str) {
         let b = RT.block_on(a.fork()).unwrap();
         let t = a.dialect().table(schema, "t");
         let ids = |s: &Session| {
@@ -212,15 +256,72 @@ mod tests {
         let expected = if matches!(a, Session::Pg(_)) { TxState::Failed } else { TxState::Open };
         assert_eq!(stopped(crate::Query::cancel), (canceled, expected));
 
-        // Paused at the row cap: MySQL doesn't say until the run ends.
-        if !matches!(a, Session::Mysql(_)) {
-            let query = a.query(format!("begin; {}", endless.replace("{N}", "300000")));
-            while !matches!(query.events.recv_blocking().unwrap(), Event::Rows(_)) {}
-            assert_eq!(state(a), TxState::Open);
-            query.skip_rest();
-            let _ = RT.block_on(collect(query));
-            transact(TxCommand::Rollback).unwrap();
-        }
+        // Paused at the row cap, with a transaction the same script opened.
+        let query = a.query(format!("begin; {}", endless.replace("{N}", "300000")));
+        while !matches!(query.events.recv_blocking().unwrap(), Event::Rows(_)) {}
+        assert_eq!(state(a), TxState::Open);
+        query.skip_rest();
+        let _ = RT.block_on(collect(query));
+        transact(TxCommand::Rollback).unwrap();
+
+        // Skipping rows that never end can still be canceled, and then rolled back.
+        transact(TxCommand::Begin).unwrap();
+        let query = a.query(forever.into());
+        while !matches!(query.events.recv_blocking().unwrap(), Event::Rows(_)) {}
+        query.skip_rest();
+        std::thread::sleep(Duration::from_millis(100));
+        query.cancel();
+        assert_eq!(RT.block_on(collect(query)).err().as_deref(), Some("canceled"));
+        transact(TxCommand::Rollback).unwrap();
+        assert_eq!(state(a), TxState::AutoCommit);
+
+        // Canceling a query that waits its turn leaves the one running alone.
+        let running = a.query(slow.into());
+        std::thread::sleep(Duration::from_millis(100));
+        let waiting = a.query(format!("insert into {t} (id) values (50)"));
+        waiting.cancel();
+        assert_eq!(RT.block_on(collect(waiting)).err().as_deref(), Some("canceled"));
+        assert!(running.events.sender_count() > 0, "it didn't wait for the one running");
+        assert_eq!(RT.block_on(collect(running)).unwrap().get(0, 0), Some("0"));
+        assert_eq!(ids(a).len(), 2);
+
+        // A save takes its turn too, and finishes though nobody waits for it.
+        transact(TxCommand::Begin).unwrap();
+        let running = a.query(slow.into());
+        std::thread::sleep(Duration::from_millis(100));
+        let changes = [insert("3")];
+        let gave_up = RT.block_on(async { tokio::time::timeout(Duration::from_millis(50), a.save(schema, "t", &changes)).await });
+        assert!(gave_up.is_err(), "it waits for the query");
+        transact(TxCommand::Commit).unwrap();
+        assert_eq!(RT.block_on(collect(running)).unwrap().get(0, 0), Some("0"));
+        assert_eq!((state(a), ids(&b).len()), (TxState::AutoCommit, 3));
+        run(a, &format!("delete from {t} where id = 3")).unwrap();
+
+        // An import whose transaction has ended doesn't commit on its own.
+        let rows = [vec![Some("id".to_string())], vec![Some("4".into())]];
+        transact(TxCommand::Begin).unwrap();
+        let within = a.transaction();
+        transact(TxCommand::Rollback).unwrap();
+        assert_eq!(RT.block_on(a.import(schema, "t", &rows, within)).unwrap_err(), GONE);
+        transact(TxCommand::Begin).unwrap();
+        assert_eq!(RT.block_on(a.import(schema, "t", &rows, within)).unwrap_err(), GONE, "nor joins the next one");
+        RT.block_on(a.import(schema, "t", &rows, a.transaction())).unwrap();
+        transact(TxCommand::Rollback).unwrap();
+        assert_eq!(ids(&b).len(), 2);
+
+        // Savepoints of the user's own survive a save and a plan, good or bad.
+        run(a, &format!("begin; insert into {t} (id) values (3); savepoint yadbc_step")).unwrap();
+        save(&["4"]).unwrap();
+        assert!(save(&["1"]).is_err());
+        RT.block_on(crate::explain::explain(a, &format!("select * from {t}"))).unwrap();
+        run(a, "rollback to savepoint yadbc_step").unwrap();
+        assert_eq!((state(a), ids(a).len()), (TxState::Open, 3));
+        transact(TxCommand::Rollback).unwrap();
+    }
+
+    #[test]
+    fn steps_never_share_a_name() {
+        assert_ne!(Step::new().begin(), Step::new().begin());
     }
 
     #[test]
@@ -231,7 +332,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (id integer primary key)").unwrap();
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
-        transactions(&session, "main", "with recursive g(n) as (select 1 union all select n + 1 from g where n < {N}) select n from g");
+        let rows = "with recursive g(n) as (select 1 union all select n + 1 from g where n < {N}) select n from g";
+        let slow = "with recursive g(n) as (select 1 union all select n + 1 from g where n < 3000000) select count(*) * 0 from g";
+        transactions(&session, "main", rows, &rows.replace("{N}", "1000000000000"), slow);
+        // Only inserts, updates and deletes count rows.
+        let affected = |sql: &str| {
+            let query = session.query(sql.into());
+            loop {
+                if let Event::Done { rows, .. } = query.events.recv_blocking().unwrap() {
+                    return rows;
+                }
+            }
+        };
+        assert_eq!(affected("insert into t values (80), (81)"), 2);
+        assert_eq!((affected("create table u (y)"), affected("drop table u")), (0, 0));
+        assert_eq!((affected("delete from t where id = 99"), affected("delete from t where id >= 80")), (0, 2));
+
         // DDL is part of it, and closing the tab undoes it.
         run(&session, "begin; create table later (x)").unwrap();
         assert_eq!(state(&session), TxState::Open);
@@ -242,12 +358,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Another file renamed over the open one, as a restore or a sync does.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_sqlite_file_is_opened_again() {
+        let dir = std::env::temp_dir().join(format!("yadbc-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let replace = |value: i32| {
+            let new = dir.join("new.db");
+            rusqlite::Connection::open(&new).unwrap().execute_batch(&format!("create table t (x); insert into t values ({value})")).unwrap();
+            std::fs::rename(new, &path).unwrap();
+        };
+        replace(1);
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
+        let x = || run(&session, "select x from t").unwrap().get(0, 0).unwrap().to_string();
+        assert_eq!(x(), "1");
+        replace(2);
+        assert_eq!(x(), "2");
+
+        run(&session, "begin; update t set x = 20").unwrap();
+        replace(3);
+        assert_eq!(x(), "20", "reading goes on");
+        for sql in ["update t set x = 21", "commit", "/* keep */ -- it\n end"] {
+            assert!(run(&session, sql).err().unwrap().contains("replaced"), "{sql}");
+        }
+        assert!(RT.block_on(session.apply(vec!["update t set x = 21".into()])).unwrap_err().contains("replaced"));
+        assert_eq!(state(&session), TxState::Open);
+        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        assert_eq!(x(), "3");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn pg_transactions() {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
         let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
         run(&session, "drop schema if exists yadbc_tx cascade; create schema yadbc_tx; create table yadbc_tx.t (id int primary key)").unwrap();
-        transactions(&session, "yadbc_tx", "select g from generate_series(1, {N}) g");
+        let slow = "select 0 from pg_sleep(0.6)";
+        transactions(&session, "yadbc_tx", "select g from generate_series(1, {N}) g", "select generate_series(1, 1000000000000)", slow);
+
+        // A plan nobody waits for still undoes what it measured, before the next query.
+        run(&session, "begin").unwrap();
+        let measured = "insert into yadbc_tx.t select 70 from pg_sleep(0.3)";
+        let gave_up = RT.block_on(async { tokio::time::timeout(Duration::from_millis(50), crate::explain::explain(&session, measured)).await });
+        assert!(gave_up.is_err());
+        assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
+        RT.block_on(session.transact(TxCommand::Commit)).unwrap();
+        assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
+
+        // A commit can't get in between a save's statements while one waits for a lock.
+        let other = RT.block_on(session.fork()).unwrap();
+        run(&session, "begin").unwrap();
+        run(&other, "begin; insert into yadbc_tx.t values (71)").unwrap();
+        let saving = std::thread::spawn({
+            let session = session.clone();
+            move || RT.block_on(session.save("yadbc_tx", "t", &[insert("71")]))
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        let committing = std::thread::spawn({
+            let session = session.clone();
+            move || RT.block_on(session.transact(TxCommand::Commit))
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        run(&other, "rollback").unwrap();
+        saving.join().unwrap().unwrap();
+        committing.join().unwrap().unwrap();
+        assert_eq!(run(&other, "delete from yadbc_tx.t where id = 71 returning id").unwrap().rows(), 1);
         // Noting the state takes no snapshot: this is refused after any query.
         run(&session, "begin").unwrap();
         run(&session, "set transaction isolation level serializable").unwrap();
@@ -286,7 +463,26 @@ mod tests {
         let session = Session::Mysql(my);
         run(&session, "drop database if exists yadbc_tx; create database yadbc_tx; create table yadbc_tx.t (id int primary key)").unwrap();
         run(&session, "set cte_max_recursion_depth = 1000000").unwrap();
-        transactions(&session, "yadbc_tx", "with recursive g(n) as (select 1 union all select n + 1 from g where n < {N}) select n from g");
+        let rows = "with recursive g(n) as (select 1 union all select n + 1 from g where n < {N}) select n from g";
+        // A hash join would take a while to build before the first row.
+        let forever = "with recursive g(n) as (select 1 union all select n + 1 from g where n < 1000) select /*+ no_bnl() */ 1 from g a, g b, g c, g d";
+        transactions(&session, "yadbc_tx", rows, forever, "select sleep(0.6)");
+
+        // Closing asks while a run may have opened one: known once its statement
+        // ends, only suspected inside a procedure.
+        let during = |sql: &str| {
+            let query = session.query(sql.into());
+            std::thread::sleep(Duration::from_millis(200));
+            let tx = session.transaction();
+            RT.block_on(collect(query)).unwrap();
+            assert!(!session.transaction().unsettled);
+            run(&session, "rollback").unwrap();
+            (tx.state, tx.may_be_open())
+        };
+        assert_eq!(during("start transaction; insert into yadbc_tx.t values (60); select sleep(0.6)"), (TxState::Open, true));
+        run(&session, "create procedure yadbc_tx.p() begin start transaction; select sleep(0.6); end").unwrap();
+        assert_eq!(during("call yadbc_tx.p()"), (TxState::AutoCommit, true));
+        assert_eq!(during("select sleep(0.6)"), (TxState::AutoCommit, false));
         let ids = |s: &Session| run(s, "select id from yadbc_tx.t").unwrap().rows();
         let other = RT.block_on(session.fork()).unwrap();
 

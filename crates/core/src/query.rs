@@ -1,9 +1,13 @@
 //! A running query: its event stream, cancel, and the sink drivers fill it from.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::pin::pin;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use tokio::sync::{Notify, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 
 use crate::result::{Chunk, Event};
 use crate::{Receiver, Sender};
@@ -26,7 +30,7 @@ pub(crate) static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 /// A running query: its events, and the means to stop it.
 pub struct Query {
     pub events: Receiver<Event>,
-    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) turn: Arc<Turn>,
     pub(crate) interrupt: Interrupt,
 }
 
@@ -37,52 +41,129 @@ pub(crate) enum Interrupt {
     Mysql(mysql_async::Opts, u32),
 }
 
-impl Query {
-    /// Stops the query: on the server too, not just the stream we read.
-    pub fn cancel(&self) {
-        // Producer gone: the query already finished. Sending a Postgres cancel
-        // now could hit the next query on the same connection.
-        if self.events.sender_count() == 0 {
-            return;
-        }
-        self.stop.store(true, Ordering::Relaxed);
-        match &self.interrupt {
-            Interrupt::None => {}
-            Interrupt::Pg(canceler) => canceler.cancel(),
+impl Interrupt {
+    /// Stops what the connection is running. The task, if any, ends once the
+    /// server has been told.
+    fn send(&self) -> Option<JoinHandle<()>> {
+        match self {
+            Interrupt::None => None,
+            Interrupt::Pg(canceler) => Some(canceler.cancel()),
             Interrupt::Sqlite(handle) => {
                 if let Some(handle) = handle.get() {
                     handle.interrupt();
                 }
+                None
             }
-            Interrupt::Mysql(opts, id) => crate::drivers::mysql::cancel(opts.clone(), *id),
+            Interrupt::Mysql(opts, id) => Some(crate::drivers::mysql::cancel(opts.clone(), *id)),
         }
+    }
+}
+
+/// A query's turn on its connection, which does one thing at a time. An
+/// interrupt stops whatever the connection is running, so it's only sent
+/// during the turn, and the turn lasts until it has arrived.
+#[derive(Default)]
+pub(crate) struct Turn {
+    stop: AtomicBool,
+    stage: Mutex<Stage>,
+    /// Told when a query gives up its place in the queue.
+    left: Notify,
+}
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Waiting,
+    /// With the interrupt sent, if one was.
+    Running(Option<JoinHandle<()>>),
+    Over,
+}
+
+/// How long a turn waits for its interrupt to arrive, on a network that hangs.
+const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl Turn {
+    /// Waits for `connection`; None if the query was stopped before its turn.
+    pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>) -> Option<OwnedMutexGuard<T>> {
+        use futures_util::future::{Either, select};
+        let held = match select(pin!(self.left.notified()), pin!(connection.clone().lock_owned())).await {
+            Either::Left(_) => return None,
+            Either::Right((held, _)) => held,
+        };
+        let mut stage = self.stage();
+        if self.stopped() {
+            return None;
+        }
+        *stage = Stage::Running(None);
+        Some(held)
+    }
+
+    /// Call before letting go of the connection: from here on a cancel does nothing.
+    pub(crate) async fn end(&self) {
+        let stage = std::mem::replace(&mut *self.stage(), Stage::Over);
+        if let Stage::Running(Some(sent)) = stage {
+            let _ = tokio::time::timeout(INTERRUPT_TIMEOUT, sent).await;
+        }
+    }
+
+    /// Stops reading rows, or waiting for the turn.
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if matches!(*self.stage(), Stage::Waiting) {
+            self.left.notify_one();
+        }
+    }
+
+    fn interrupt(&self, interrupt: &Interrupt) {
+        if let Stage::Running(sent) = &mut *self.stage()
+            && sent.as_ref().is_none_or(|s| s.is_finished())
+        {
+            *sent = interrupt.send();
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn stage(&self) -> MutexGuard<'_, Stage> {
+        self.stage.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Query {
+    /// Stops the query: on the server too, not just the stream we read.
+    pub fn cancel(&self) {
+        self.turn.stop();
+        self.turn.interrupt(&self.interrupt);
     }
 
     /// Drops the rows still to come, letting the database finish: it ends as
     /// canceled. Interrupting a query fails the transaction around it in
-    /// Postgres; this keeps it.
+    /// Postgres; this keeps it. [`Query::cancel`] still works after it, for a
+    /// database that takes too long.
     pub fn skip_rest(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.turn.stop();
     }
 }
 
 /// Batches rows into chunks and ships them to the UI.
 pub(crate) struct Sink {
     tx: Sender<Event>,
-    stop: Arc<AtomicBool>,
+    turn: Arc<Turn>,
     pub(crate) chunk: Chunk,
     last_flush: Instant,
     started: Instant,
 }
 
 impl Sink {
-    pub(crate) fn new() -> (Self, Receiver<Event>, Arc<AtomicBool>) {
+    pub(crate) fn new() -> (Self, Receiver<Event>, Arc<Turn>) {
         // Bounded so a fast producer can't outrun the UI by more than a few chunks.
         let (tx, rx) = async_channel::bounded(8);
-        let stop = Arc::new(AtomicBool::new(false));
+        let turn = Arc::<Turn>::default();
         let now = Instant::now();
-        let sink = Self { tx, stop: stop.clone(), chunk: Chunk::default(), last_flush: now, started: now };
-        (sink, rx, stop)
+        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now };
+        (sink, rx, turn)
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
@@ -102,7 +183,12 @@ impl Sink {
     }
 
     pub(crate) fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.turn.stopped()
+    }
+
+    /// Nobody wants the rows still to come.
+    pub(crate) fn unwanted(&self) -> bool {
+        self.stopped() || self.tx.is_closed()
     }
 
     fn flush(&mut self) -> bool {
@@ -126,7 +212,7 @@ impl Sink {
 
 /// Generated data, for measuring the grid without a database.
 pub fn synthetic(rows: usize, cols: usize) -> Query {
-    let (mut sink, events, stop) = Sink::new();
+    let (mut sink, events, turn) = Sink::new();
     thread::spawn(move || {
         if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect()) {
             return sink.finish(Ok(0), None);
@@ -147,6 +233,6 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
         }
         sink.finish(Ok(rows as u64), None);
     });
-    Query { events, stop, interrupt: Interrupt::None }
+    Query { events, turn, interrupt: Interrupt::None }
 }
 

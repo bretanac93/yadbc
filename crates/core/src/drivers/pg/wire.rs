@@ -204,9 +204,13 @@ impl TlsConnect<Socket> for Negotiate {
     }
 }
 
-/// The socket file when `config` connects through one, which has no TLS.
+/// The socket file when `config` connects through one, which has no TLS. An
+/// address given for the host wins over it.
 #[cfg(unix)]
 pub(super) fn unix_socket(config: &tokio_postgres::Config) -> Option<std::path::PathBuf> {
+    if !config.get_hostaddrs().is_empty() {
+        return None;
+    }
     match config.get_hosts() {
         [tokio_postgres::config::Host::Unix(dir), ..] => Some(dir.join(format!(".s.PGSQL.{}", config.get_ports().first().unwrap_or(&5432)))),
         _ => None,
@@ -224,6 +228,17 @@ mod tests {
 
     fn message(tag: u8, body: &[u8]) -> Vec<u8> {
         [&[tag][..], &(body.len() as u32 + 4).to_be_bytes(), body].concat()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_cant_give_the_tls_asked_for() {
+        let connect = |url: &str| crate::query::RT.block_on(crate::Pg::connect_url(url)).err().unwrap();
+        let socket = "host=/nonexistent user=x";
+        assert!(connect(&format!("{socket} sslmode=require")).contains("does not support TLS"));
+        assert!(!connect(&format!("{socket} sslmode=prefer")).contains("TLS"), "it tries the socket");
+        assert!(unix_socket(&socket.parse().unwrap()).is_some());
+        assert!(unix_socket(&format!("{socket} hostaddr=127.0.0.1").parse().unwrap()).is_none(), "the address wins");
     }
 
     #[test]

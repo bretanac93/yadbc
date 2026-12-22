@@ -16,7 +16,7 @@ use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
 use crate::query::{Interrupt, Query, RT, Sink};
 use crate::tls::Trust;
-use crate::transaction::{self, Tracker, TxState};
+use crate::transaction::{Step, Tracker, Transaction, TxState};
 use crate::{auth, ssh};
 
 /// An open MySQL connection. Cheap to clone; queries run one at a time.
@@ -200,31 +200,37 @@ impl Mysql {
     /// Runs `sql`, several statements, all or none. Inside an open transaction
     /// they stay uncommitted with the rest of it. Statements such as `create
     /// table` commit on their own in MySQL, so only data changes undo.
-    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
-        self.within(|conn| conn.query_drop(sql), true).await
+    pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
+        self.within(|conn| conn.query_drop(sql), before, true).await
     }
 
     /// Runs `work` in a transaction, or in part of the one open now, and keeps
-    /// what it did if it succeeds and `keep` says so.
+    /// what it did if it succeeds and `keep` says so. A task of its own: it
+    /// finishes, undo included, even if the caller stops waiting.
     async fn within<T: Send + 'static>(
         &self,
         work: impl for<'a> FnOnce(&'a mut Conn) -> futures_util::future::BoxFuture<'a, mysql_async::Result<T>> + Send + 'static,
+        before: Transaction,
         keep: bool,
     ) -> Result<T, String> {
         let this = self.clone();
         RT.spawn(async move {
             let mut conn = this.conn.lock().await;
             // `start transaction` would commit the one that's open.
-            let joins = this.tx.get().holds_writes();
-            conn.query_drop(if joins { transaction::SAVEPOINT } else { "start transaction" }).await.map_err(|e| this.note(e))?;
+            let now = this.tx.get();
+            before.check_same(&now)?;
+            let (joins, step) = (now.holds_writes(), Step::new());
+            conn.query_drop(if joins { step.begin() } else { "start transaction".into() }).await.map_err(|e| this.note(e))?;
             let result = work(&mut conn).await;
-            let end = match (joins, keep && result.is_ok()) {
-                (true, true) => transaction::RELEASE,
-                (true, false) => transaction::UNDO,
-                (false, true) => "commit",
-                (false, false) => "rollback",
-            };
-            let ended = conn.query_drop(end).await;
+            let keep = keep && result.is_ok();
+            let mut ended = Ok(());
+            if joins && !keep {
+                ended = conn.query_drop(step.undo()).await;
+            }
+            if ended.is_ok() {
+                let end = if joins { step.release() } else if keep { "commit".into() } else { "rollback".into() };
+                ended = conn.query_drop(end).await;
+            }
             this.ask_state(&mut conn).await;
             let value = result.map_err(|e| this.note(e))?;
             match ended {
@@ -261,7 +267,7 @@ impl Mysql {
     /// The first column of each row of `sql`'s last result, inside a transaction
     /// that is always rolled back: for EXPLAIN ANALYZE, which runs the statement.
     pub(crate) async fn rolled_back(&self, sql: String) -> Result<Vec<String>, String> {
-        let rows = self.within(|conn| conn.query::<Option<String>, _>(sql), false).await?;
+        let rows = self.within(|conn| conn.query::<Option<String>, _>(sql), self.tx.get(), false).await?;
         Ok(rows.into_iter().flatten().collect())
     }
 
@@ -278,22 +284,27 @@ impl Mysql {
     }
 
     fn run(&self, sql: String, read_only: bool) -> Query {
-        let (mut sink, events, stop) = Sink::new();
-        let this = self.clone();
+        let (mut sink, events, turn) = Sink::new();
+        let (this, this_turn) = (self.clone(), turn.clone());
         let text = sql.clone();
         // The stream is driven by RT; this thread only blocks on the bounded
         // channel when the UI falls behind, which a runtime worker must not do.
         thread::spawn(move || {
             let result = RT.block_on(async {
-                let mut conn = this.conn.lock().await;
-                if read_only {
-                    // Preparing refuses more than one statement.
-                    let stmt = conn.prep(&sql).await?;
-                    conn.close(stmt).await?;
-                    conn.query_drop("start transaction read only").await?;
-                }
+                let Some(mut conn) = this_turn.wait(&this.conn).await else { return Ok(0) };
+                this.tx.set_unsettled(this.tx.get().state == TxState::Manual || may_open_transaction(&sql));
+                let mut began = false;
                 let result = async {
-                    let mut result = conn.query_iter(sql).await?;
+                    if read_only {
+                        // Preparing refuses more than one statement.
+                        let stmt = conn.prep(&sql).await?;
+                        conn.close(stmt).await?;
+                        conn.query_drop("start transaction read only").await?;
+                        began = true;
+                    }
+                    drop(conn.query_iter(sql).await?);
+                    track(&this.tx, &conn);
+                    let mut result = mysql_async::QueryResult::<mysql_async::TextProtocol>::new(&mut *conn);
                     // A statement without rows has already reported its count.
                     let (mut rows, mut affected, mut has_columns) = (0u64, result.affected_rows(), false);
                     while !result.is_empty() {
@@ -323,6 +334,11 @@ impl Mysql {
                             }
                         }
                         affected = result.affected_rows();
+                        // Between results, note what the last statement did. The
+                        // driver only shows the state while no result borrows it.
+                        drop(result);
+                        track(&this.tx, &conn);
+                        result = mysql_async::QueryResult::new(&mut *conn);
                     }
                     // A later statement's error is held back for the next query
                     // unless it's asked for.
@@ -330,22 +346,32 @@ impl Mysql {
                     Ok::<_, mysql_async::Error>(if has_columns { rows } else { affected })
                 }
                 .await;
-                if read_only {
+                if began {
                     let _ = conn.query_drop("rollback").await;
                 }
-                if result.is_err() || sink.stopped() {
+                if result.is_err() || sink.unwanted() {
                     this.ask_state(&mut conn).await;
                 } else {
                     track(&this.tx, &conn);
                 }
+                this.tx.set_unsettled(false);
+                this_turn.end().await;
                 result
             });
             let result = result.map_err(|e| this.note(e));
             let at = result.as_ref().err().and_then(|m| position(m, &text));
             sink.finish(result, at);
         });
-        Query { events, stop, interrupt: Interrupt::Mysql(self.opts.clone(), self.id) }
+        Query { events, turn, interrupt: Interrupt::Mysql(self.opts.clone(), self.id) }
     }
+}
+
+/// Whether running `sql` may open a transaction before the server says so.
+/// Only for asking before a close, so it errs towards yes.
+fn may_open_transaction(sql: &str) -> bool {
+    // `call` and `execute` run statements that aren't in the text.
+    const WORDS: [&str; 7] = ["begin", "start", "autocommit", "chain", "completion_type", "call", "execute"];
+    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
 }
 
 /// Notes the transaction state the server gave with its last answer.
@@ -387,11 +413,11 @@ fn cell(c: &mysql_async::Column) -> Cell {
 }
 
 /// Stops connection `id`'s query from a new connection, as MySQL wants.
-pub(crate) fn cancel(opts: Opts, id: u32) {
+pub(crate) fn cancel(opts: Opts, id: u32) -> tokio::task::JoinHandle<()> {
     RT.spawn(async move {
         if let Ok(mut conn) = Conn::new(opts).await {
             let _ = conn.query_drop(format!("kill query {id}")).await;
             let _ = conn.disconnect().await;
         }
-    });
+    })
 }

@@ -18,6 +18,8 @@ pub(super) struct Tracked {
     schema_changed: bool,
     /// A begin, commit, rollback or reconnect under way.
     busy: Option<Task<()>>,
+    /// A save or an import, by name: the session is its own until it's done.
+    pub(super) work: Option<&'static str>,
     /// Redraws the elapsed time while one is open.
     clock: Option<Task<()>>,
 }
@@ -43,6 +45,15 @@ fn clock(elapsed: Duration) -> String {
     }
 }
 
+/// What to say once the connection is gone, with `tx` as the session has it.
+fn lost(tx: &Transaction) -> &'static str {
+    if tx.state == TxState::Lost {
+        "The connection was lost with a transaction open. The database rolls it back, unless a commit had already reached it: check your data after reconnecting."
+    } else {
+        "The connection was lost."
+    }
+}
+
 /// How `command` went, for the status bar. `ended`: it's over, though the
 /// command failed. `stale`: rows from inside it still show.
 fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: bool) -> Option<Result<String, String>> {
@@ -62,19 +73,35 @@ fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: b
 }
 
 impl QueryView {
-    /// Stops a paused query to make way for the next. Canceling it would fail
-    /// the transaction it's in, so there its rows are left unread instead.
-    pub(super) fn stop_paused(&self) {
-        if self.session.transaction().is_open() {
+    /// Stops a paused query to make way for `next`. Canceling it would fail the
+    /// transaction it's in, so there its rows are left unread instead, unless
+    /// the transaction is to go anyway.
+    pub(super) fn stop_paused(&self, next: Run) {
+        let keep = !matches!(next, Run::Transact(TxCommand::Rollback));
+        if keep && self.session.transaction().is_open() {
             self.exec.skip_rest();
         } else {
             self.exec.cancel();
         }
     }
 
+    /// The session is in use, so a transaction command has to wait.
+    pub(super) fn engaged(&self) -> bool {
+        self.running() || self.tx.busy.is_some() || self.tx.work.is_some() || matches!(self.plan, Load::Loading(_))
+    }
+
+    /// True, saying so, while a save or an import has the session.
+    pub(super) fn must_wait(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(work) = self.tx.work {
+            self.notice = Some(Err(format!("Wait for the {work} to finish.")));
+            cx.notify();
+        }
+        self.tx.work.is_some()
+    }
+
     /// Begins, commits or rolls back. Staged edits stay staged.
     pub(super) fn transact(&mut self, command: TxCommand, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running() || self.tx.busy.is_some() {
+        if self.engaged() {
             return;
         }
         self.notice = None;
@@ -131,7 +158,7 @@ impl QueryView {
                 }));
             }
         } else {
-            self.tx.leaving = false;
+            self.tx.leaving &= now.may_be_open();
             if std::mem::take(&mut self.tx.schema_changed) {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
             }
@@ -143,20 +170,18 @@ impl QueryView {
         if self.session.transaction().is_open() { " in the open transaction, not committed yet." } else { "." }
     }
 
+    /// Whether one is open, or may be, as a run hasn't said yet.
     pub fn has_transaction(&self) -> bool {
-        self.session.transaction().is_open()
+        self.session.transaction().may_be_open()
     }
 
     /// True, saying why in the tab, when closing it would roll back a transaction
-    /// or leave a save without an answer.
+    /// or leave a save or an import without an answer.
     pub fn must_stay(&mut self, cx: &mut Context<Self>) -> bool {
-        let saving = self._saving.as_ref().is_some_and(|save| !save.is_ready());
-        if saving {
-            self.notice = Some(Err("Wait for the save to finish.".into()));
-        }
-        self.tx.leaving = self.has_transaction() && !saving;
+        let waits = self.must_wait(cx);
+        self.tx.leaving = self.has_transaction() && !waits;
         cx.notify();
-        self.tx.leaving || saving
+        self.tx.leaving || waits
     }
 
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,7 +222,7 @@ impl QueryView {
             TxState::Open => cx.theme().foreground,
             TxState::Failed | TxState::Lost => cx.theme().danger,
         };
-        let idle = !self.running() && self.tx.busy.is_none();
+        let idle = !self.engaged();
         let button = |id: &'static str, label: &'static str, tooltip: &'static str, command: TxCommand, cx: &mut Context<Self>| {
             Button::new(id)
                 .xsmall()
@@ -246,12 +271,9 @@ impl QueryView {
 
     /// Asks before closing over a transaction, or says the connection is gone.
     pub(super) fn render_transaction_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let tx = self.session.transaction();
         let (text, buttons) = if self.session.is_closed() {
-            let text = if self.tx.seen.is_open() {
-                "The connection was lost with a transaction open. The database rolls it back, unless a commit had already reached it: check your data after reconnecting."
-            } else {
-                "The connection was lost."
-            };
+            let text = lost(&tx);
             let reconnect = Button::new("reconnect")
                 .small()
                 .primary()
@@ -259,7 +281,7 @@ impl QueryView {
                 .disabled(self.tx.busy.is_some())
                 .on_click(cx.listener(|this, _, window, cx| this.reconnect(window, cx)));
             (text, vec![reconnect])
-        } else if self.tx.leaving && self.has_transaction() {
+        } else if self.tx.leaving && tx.may_be_open() {
             let stay = Button::new("keep-tab").small().ghost().label("Keep open").on_click(cx.listener(|this, _, _, cx| {
                 this.tx.leaving = false;
                 cx.notify();
@@ -269,7 +291,12 @@ impl QueryView {
                 .danger()
                 .label("Roll back and close tab")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Abandon)));
-            ("A transaction is open in this tab. Commit it to keep its changes; closing the tab rolls it back.", vec![stay, close])
+            let text = if tx.is_open() {
+                "A transaction is open in this tab. Commit it to keep its changes; closing the tab rolls it back."
+            } else {
+                "What's running in this tab may have a transaction open. Closing the tab now would roll it back."
+            };
+            (text, vec![stay, close])
         } else {
             return None;
         };
@@ -305,16 +332,22 @@ impl QueryView {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
-    use super::{Duration, Instant, Transaction, TxCommand, TxState, label, outcome};
+    use super::{Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
 
     #[test]
     fn the_label_counts_from_begin() {
         let since = Instant::now();
-        let at = |state, secs| label(&Transaction { state, since: Some(since) }, since + Duration::from_secs(secs));
+        let at = |state, secs| label(&Transaction { state, since: Some(since), ..Default::default() }, since + Duration::from_secs(secs));
         assert_eq!(at(TxState::Open, 0), "Transaction open · 0:00");
         assert_eq!(at(TxState::Open, 75), "Transaction open · 1:15");
         assert_eq!(at(TxState::Failed, 3725), "Transaction failed · 1:02:05");
         assert_eq!(label(&Transaction::default(), since), "Auto-commit");
+    }
+
+    #[test]
+    fn a_lost_connection_says_what_became_of_the_transaction() {
+        assert!(lost(&Transaction { state: TxState::Lost, ..Default::default() }).contains("check your data"));
+        assert!(!lost(&Transaction::default()).contains("transaction"));
     }
 
     #[test]

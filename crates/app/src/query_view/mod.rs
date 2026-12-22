@@ -550,7 +550,7 @@ impl QueryView {
         if self.exec.is_paused() {
             // Stop the paused query first: a connection runs one query at a time.
             self.run_after = Some(what);
-            self.stop_paused();
+            self.stop_paused(what);
             self.read(None, window, cx);
             return;
         }
@@ -657,7 +657,8 @@ impl QueryView {
     /// Writes the rows in the grid to a CSV file the user picks.
     fn export_csv(&mut self, cx: &mut Context<Self>) {
         let rs = self.table.read(cx).delegate().rs.clone();
-        if rs.columns.is_empty() {
+        // An import under way is in the same place.
+        if rs.columns.is_empty() || self.must_wait(cx) {
             return;
         }
         let partial = self.exec.is_partial();
@@ -702,6 +703,9 @@ impl QueryView {
     /// Adds the rows of a CSV file the user picks to the browsed table, all or
     /// none, matching the header's names to its columns.
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.must_wait(cx) {
+            return;
+        }
         let Some(Browsing { browse, .. }) = &self.browsing else { return };
         let (session, schema, table) = (self.session.clone(), browse.schema.clone(), browse.table.clone());
         let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
@@ -722,6 +726,21 @@ impl QueryView {
                 }
                 _ => return, // canceled
             };
+            // The session is the import's from here, so the transaction it joins
+            // can't end meanwhile.
+            let Ok(Some(within)) = this.update(cx, |this, cx| {
+                if this.engaged() || this.exec.is_paused() {
+                    this.notice = Some(Err("Nothing imported: wait for what's running, or cancel it, first.".into()));
+                    cx.notify();
+                    return None;
+                }
+                this.tx.work = Some("import");
+                this.notice = Some(Ok("Importing…".into()));
+                cx.notify();
+                Some(this.session.transaction())
+            }) else {
+                return;
+            };
             // Reading and building the inserts can take a while for a big file.
             let result = cx
                 .background_executor()
@@ -729,11 +748,13 @@ impl QueryView {
                     let (path, table) = (path.clone(), table.clone());
                     async move {
                         let text = std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
-                        session.import(&schema, &table, &yadbc_core::csv::read(&text)?).await
+                        session.import(&schema, &table, &yadbc_core::csv::read(&text)?, within).await
                     }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.tx.work = None;
+                this.follow_transaction(false, cx);
                 // Reload first: running clears the notice.
                 if result.is_ok() {
                     this.run(Run::Browse, window, cx);
@@ -904,6 +925,8 @@ impl QueryView {
     }
 
     fn cancel(&mut self) {
+        // What waited for a paused query to stop goes with it.
+        self.run_after = None;
         self.exec.cancel();
     }
 

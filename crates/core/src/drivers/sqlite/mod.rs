@@ -4,13 +4,15 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
+
+use tokio::sync::Mutex;
 
 use crate::Event;
 use crate::check::CheckError;
 use crate::query::{Interrupt, Query, RT, Sink};
-use crate::transaction::{self, Tracker, TxState};
+use crate::transaction::{Step, Tracker, Transaction, TxState};
 
 /// Opens an existing SQLite file; never creates one. Read-only also covers
 /// databases it attaches.
@@ -20,6 +22,30 @@ pub(crate) fn sqlite_open(path: &str, read_only: bool) -> rusqlite::Result<rusql
     rusqlite::Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
 }
 
+/// An open connection, and which file it has open.
+struct Open {
+    conn: rusqlite::Connection,
+    file: Option<FileId>,
+}
+
+/// Device and inode.
+type FileId = (u64, u64);
+
+/// Which file is at `path`; None if there's none, or it's a `file:` URI.
+#[cfg(unix)]
+fn file_id(path: &str) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Windows doesn't let a file be replaced while SQLite has it open.
+#[cfg(not(unix))]
+fn file_id(_path: &str) -> Option<FileId> {
+    None
+}
+
+const REPLACED: &str = "Another file has replaced this database since the transaction began. Roll back to open the new one.";
+
 /// A SQLite database file, and the connection its queries share, so a
 /// transaction lasts from one to the next. Clones share it too, one query at a time.
 #[derive(Clone)]
@@ -28,9 +54,7 @@ pub struct Sqlite {
     /// Opens it read-only.
     pub read_only: bool,
     /// Opened by the first query.
-    conn: Arc<Mutex<Option<rusqlite::Connection>>>,
-    /// Set once `conn` is open: stops its query without waiting for it.
-    interrupt: Arc<OnceLock<rusqlite::InterruptHandle>>,
+    conn: Arc<Mutex<Option<Open>>>,
     pub(crate) tx: Tracker,
 }
 
@@ -41,7 +65,7 @@ impl Sqlite {
     }
 
     fn with_access(path: String, read_only: bool) -> Self {
-        Self { path, read_only, conn: Arc::default(), interrupt: Arc::default(), tx: Tracker::default() }
+        Self { path, read_only, conn: Arc::default(), tx: Tracker::default() }
     }
 
     /// Fails unless the file at `path` exists and is a SQLite database.
@@ -56,14 +80,24 @@ impl Sqlite {
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
-        let (mut sink, events, stop) = Sink::new();
-        let this = self.clone();
+        let (mut sink, events, turn) = Sink::new();
+        let (this, this_turn) = (self.clone(), turn.clone());
+        let interrupt = Arc::new(OnceLock::new());
+        let handle = interrupt.clone();
         thread::spawn(move || {
-            let result = this.with_connection(|conn| {
-                let result = run(conn, &sql, &mut sink, &this.tx);
-                this.track(conn);
-                result
-            });
+            let result = match RT.block_on(this_turn.wait(&this.conn)) {
+                Some(mut slot) => {
+                    let result = this.connection(&mut slot).and_then(|(conn, replaced)| {
+                        let _ = handle.set(conn.get_interrupt_handle());
+                        let result = run(conn, &sql, &mut sink, &this.tx, replaced);
+                        this.track(conn);
+                        result
+                    });
+                    RT.block_on(this_turn.end());
+                    result
+                }
+                None => Ok(0),
+            };
             // Closes the file if this was the last use of it, before saying it's done:
             // Windows won't delete an open one.
             drop(this);
@@ -76,7 +110,7 @@ impl Sqlite {
             };
             sink.finish(result.map_err(|e| e.to_string()), at);
         });
-        Query { events, stop, interrupt: Interrupt::Sqlite(self.interrupt.clone()) }
+        Query { events, turn, interrupt: Interrupt::Sqlite(interrupt) }
     }
 
     /// On a read-only connection of its own.
@@ -84,19 +118,21 @@ impl Sqlite {
         Self::with_access(self.path.clone(), true).query(sql)
     }
 
-    /// Waits for the query before, opening the connection if this is the first.
-    fn with_connection<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
-        // A panic in another query leaves the connection itself usable.
-        let mut slot = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        let conn = match &mut *slot {
-            Some(conn) => conn,
+    /// The connection, opened if this is its first use or another file has taken
+    /// the path. True if one has, but a transaction is still open on the old one.
+    fn connection<'a>(&self, slot: &'a mut Option<Open>) -> rusqlite::Result<(&'a rusqlite::Connection, bool)> {
+        let replaced = slot.as_ref().is_some_and(|open| open.file.is_some() && open.file != file_id(&self.path));
+        if replaced && slot.as_ref().is_some_and(|open| open.conn.is_autocommit()) {
+            *slot = None;
+        }
+        let open = match slot {
+            Some(open) => open,
             empty => {
-                let conn = empty.insert(sqlite_open(&self.path, self.read_only)?);
-                let _ = self.interrupt.set(conn.get_interrupt_handle());
-                conn
+                let conn = sqlite_open(&self.path, self.read_only)?;
+                return Ok((&empty.insert(Open { conn, file: file_id(&self.path) }).conn, false));
             }
         };
-        work(conn)
+        Ok((&open.conn, replaced))
     }
 
     fn track(&self, conn: &rusqlite::Connection) {
@@ -105,23 +141,25 @@ impl Sqlite {
 
     /// Runs `sql`, several statements, all or none. Inside an open transaction
     /// they stay uncommitted with the rest of it.
-    pub(crate) async fn execute_atomically(&self, sql: String) -> Result<(), String> {
+    pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
         let this = self.clone();
         RT.spawn_blocking(move || {
-            this.with_connection(|conn| {
-                let joins = !conn.is_autocommit();
-                conn.execute_batch(if joins { transaction::SAVEPOINT } else { "begin" })?;
-                let end = if joins { transaction::RELEASE } else { "commit" };
-                let result = conn.execute_batch(&sql).and_then(|()| conn.execute_batch(end));
-                // Some errors, such as a full disk, have already undone everything.
-                if result.is_err() && !conn.is_autocommit() {
-                    let undo = if joins { format!("{}; {}", transaction::UNDO, transaction::RELEASE) } else { "rollback".into() };
-                    let _ = conn.execute_batch(&undo);
-                }
-                this.track(conn);
-                result
-            })
-            .map_err(|e| e.to_string())
+            let mut slot = this.conn.clone().blocking_lock_owned();
+            before.check_same(&this.tx.get())?;
+            let (conn, replaced) = this.connection(&mut slot).map_err(|e| e.to_string())?;
+            if replaced {
+                return Err(REPLACED.into());
+            }
+            let (joins, step) = (!conn.is_autocommit(), Step::new());
+            let (begin, end) = if joins { (step.begin(), step.release()) } else { ("begin".into(), "commit".into()) };
+            let result = conn.execute_batch(&begin).and_then(|()| conn.execute_batch(&sql)).and_then(|()| conn.execute_batch(&end));
+            // Some errors, such as a full disk, have already undone everything.
+            if result.is_err() && !conn.is_autocommit() {
+                let undo = if joins { format!("{}; {}", step.undo(), step.release()) } else { "rollback".into() };
+                let _ = conn.execute_batch(&undo);
+            }
+            this.track(conn);
+            result.map_err(|e| e.to_string())
         })
         .await
         .map_err(|e| e.to_string())?
@@ -136,13 +174,25 @@ fn state(conn: &rusqlite::Connection) -> TxState {
     if conn.is_autocommit() { TxState::AutoCommit } else { TxState::Open }
 }
 
+/// Whether the statement `sql` ends a transaction by keeping it. SQLite counts
+/// these as reading only.
+fn commits(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    while let Some(after) = rest.strip_prefix("--").map(|c| c.split_once('\n')).or(rest.strip_prefix("/*").map(|c| c.split_once("*/"))) {
+        rest = after.map_or("", |(_, after)| after.trim_start());
+    }
+    let word = rest.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    ["commit", "end", "release"].iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
 /// Runs `sql` against the SQLite file at `path`, which must already exist.
 pub fn sqlite(path: String, sql: String) -> Query {
     Sqlite::new(path).query(sql)
 }
 
 /// Each statement in turn; like Postgres, each one with columns starts a new result.
-fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker) -> rusqlite::Result<u64> {
+/// `replaced`: the file is no longer the one at its path, so nothing may be written.
+fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker, replaced: bool) -> rusqlite::Result<u64> {
     use rusqlite::fallible_iterator::FallibleIterator as _;
     use rusqlite::types::ValueRef::*;
     let mut batch = rusqlite::Batch::new(conn, sql);
@@ -151,7 +201,11 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker) ->
         if sink.stopped() {
             return Ok(last);
         }
+        if replaced && (!stmt.readonly() || stmt.expanded_sql().is_some_and(|sql| commits(&sql))) {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_READONLY), Some(REPLACED.into())));
+        }
         let n = stmt.column_count();
+        let changes_before = conn.total_changes();
         if n > 0 {
             any_columns = true;
             if !sink.columns(stmt.column_names().map(String::from).collect()) {
@@ -176,7 +230,13 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, tx: &Tracker) ->
             }
         }
         if n > 0 || !any_columns {
-            last = if n == 0 { conn.changes() } else { count };
+            // `changes` keeps the last insert, update or delete's count through
+            // statements that aren't one.
+            last = match n {
+                0 if conn.total_changes() == changes_before => 0,
+                0 => conn.changes(),
+                _ => count,
+            };
         }
         // A later statement may pause at the row cap with this one's transaction open.
         tx.set(state(conn));

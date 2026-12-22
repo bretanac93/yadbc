@@ -15,8 +15,12 @@ impl QueryView {
         !self.table.read(cx).delegate().changes.is_empty()
     }
 
-    /// True, with a note in the status bar, when staged edits would be lost.
+    /// True, with a note in the status bar, when staged edits would be lost, or
+    /// a save or an import is still under way.
     pub fn unsaved(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.must_wait(cx) {
+            return true;
+        }
         let unsaved = self.has_changes(cx);
         if unsaved {
             self.notice = Some(Err("Save or discard your changes first.".into()));
@@ -99,6 +103,9 @@ impl QueryView {
     }
 
     pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.must_wait(cx) {
+            return;
+        }
         let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return };
         let (browse, pk) = (browse.clone(), pk.clone());
         let grid = self.table.read(cx).delegate();
@@ -109,9 +116,10 @@ impl QueryView {
         let count = grid.changes.count();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
+        self.tx.work = Some("save");
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.save(&browse.schema, &browse.table, &changes).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let _ = this.update_in(cx, |this, window, cx| match (this.tx.work.take(), result).1 {
                 Ok(()) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes = Changes::default());
                     this.run(Run::Browse, window, cx);
