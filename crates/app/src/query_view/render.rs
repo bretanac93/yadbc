@@ -97,7 +97,8 @@ impl Render for QueryView {
                 if !self.has_results() {
                     div().flex_1().min_h_0().child(editor).into_any_element()
                 } else {
-                    v_resizable("editor-results")
+                    // Beside the notice above, it takes what's left, not the whole height.
+                    div().flex_1().min_h_0().child(v_resizable("editor-results")
                     .child(resizable_panel().size(px(200.)).size_range(px(90.)..px(2000.)).child(editor))
                     .child(
                         v_flex()
@@ -131,7 +132,7 @@ impl Render for QueryView {
                                     .into_any_element()),
                             })
                             .into_any_element(),
-                    )
+                    ))
                     .into_any_element()
                 }
             })

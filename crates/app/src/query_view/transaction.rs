@@ -184,7 +184,7 @@ impl QueryView {
         let tx = self.session.transaction();
         let color = match tx.state {
             TxState::AutoCommit | TxState::Manual => cx.theme().muted_foreground,
-            TxState::Open => cx.theme().warning,
+            TxState::Open => cx.theme().foreground,
             TxState::Failed | TxState::Lost => cx.theme().danger,
         };
         let idle = !self.running() && self.tx.busy.is_none();
@@ -201,7 +201,20 @@ impl QueryView {
             h_flex()
                 .gap_1()
                 .min_w_0()
-                .child(div().id("transaction").test_support().min_w_0().truncate().text_xs().text_color(color).child(label(&tx, Instant::now())))
+                .child(
+                    div()
+                        .id("transaction")
+                        .test_support()
+                        .min_w_0()
+                        .truncate()
+                        .px_1()
+                        .rounded_sm()
+                        // Yellow text would be too faint on a light theme.
+                        .when(tx.state == TxState::Open, |d| d.bg(cx.theme().warning.opacity(0.25)))
+                        .text_xs()
+                        .text_color(color)
+                        .child(label(&tx, Instant::now())),
+                )
                 .map(|bar| match tx.state {
                     TxState::Lost => bar,
                     TxState::AutoCommit | TxState::Manual => {
