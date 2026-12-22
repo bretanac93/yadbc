@@ -2,6 +2,8 @@
 
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::EditorState;
+use yadbc_core::edit::Change;
+use yadbc_core::mask::PLACEHOLDER;
 
 use super::*;
 
@@ -9,9 +11,34 @@ use super::*;
 /// edited while it's open, so they stay the ones Save runs.
 pub(super) struct Review {
     sql: String,
+    /// Whether `sql` has masked values as the placeholder, unlike what Save runs.
+    hidden: bool,
     /// The database and table they change.
     target: String,
     editor: Entity<EditorState>,
+}
+
+/// `changes` to show, not to save: the values of `rs`'s masked columns, keys
+/// included, as the placeholder. Also whether there were any. NULL still shows.
+fn hide_masked(changes: &[Change], rs: &ResultSet) -> (Vec<Change>, bool) {
+    let mut changes = changes.to_vec();
+    let mut hidden = false;
+    for change in &mut changes {
+        let values = match change {
+            Change::Update { key, set } => key.iter_mut().chain(set.iter_mut()),
+            Change::Delete { key } => key.iter_mut().chain([].iter_mut()),
+            Change::Insert { values } => values.iter_mut().chain([].iter_mut()),
+        };
+        for (column, value) in values {
+            // A name the result doesn't have can't be known to be safe.
+            let masked = (0..rs.columns.len()).filter(|&c| rs.columns[c] == *column).map(|c| rs.is_masked(c)).reduce(|a, b| a || b).unwrap_or(true);
+            if let Some(value) = value.as_mut().filter(|_| masked) {
+                *value = PLACEHOLDER.into();
+                hidden = true;
+            }
+        }
+    }
+    (changes, hidden)
 }
 
 /// Statements as a script to read or paste elsewhere.
@@ -30,7 +57,8 @@ impl QueryView {
     /// Shows the statements Save would run, without running them.
     pub(super) fn open_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(staged) = self.staged(window, cx) else { return };
-        let sql = match self.session.statements(&staged.schema, &staged.table, &staged.changes) {
+        let (shown, hidden) = hide_masked(&staged.changes, &self.table.read(cx).delegate().rs);
+        let sql = match self.session.statements(&staged.schema, &staged.table, &shown) {
             Ok(statements) => script(&statements),
             Err(e) => {
                 self.notice = Some(Err(format!("Nothing saved: {e}")));
@@ -46,7 +74,7 @@ impl QueryView {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true).soft_wrap(true).default_value(sql.clone()));
         editor.update(cx, |e, cx| e.focus(window, cx));
         if let Some(b) = &mut self.browsing {
-            b.review = Some(Review { sql, target, editor });
+            b.review = Some(Review { sql, hidden, target, editor });
         }
         self.notice = None;
         cx.notify();
@@ -94,7 +122,14 @@ impl QueryView {
                         move |window, cx| gpui_kit::component::tooltip::Tooltip::new(target.clone()).build(window, cx)
                     }),
             )
-            .child(Clipboard::new("copy-review").small().value(review.sql.clone()).accessibility_label("Copy SQL").tooltip("Copy SQL"))
+            .when(review.hidden, |bar| {
+                bar.child(div().id("review-hidden").text_color(cx.theme().muted_foreground).child("Masked values are hidden. Save uses the real ones."))
+            })
+            .child(match review.hidden {
+                // It would write the placeholder over real values, or find no row.
+                true => Button::new("copy-review").small().ghost().icon(IconName::Copy).disabled(true).tooltip("Can't copy: masked values are hidden").into_any_element(),
+                false => Clipboard::new("copy-review").small().value(review.sql.clone()).accessibility_label("Copy SQL").tooltip("Copy SQL").into_any_element(),
+            })
             .children(self.save_buttons(cx))
             .into_any_element()
     }
@@ -116,7 +151,69 @@ impl QueryView {
 
 #[cfg(test)]
 mod tests {
-    use super::{script, target};
+    use yadbc_core::{Chunk, Event, Query, ResultSet, Session, Sqlite};
+
+    use super::{Changes, PLACEHOLDER, hide_masked, script, target};
+
+    fn last(query: Query) -> ResultSet {
+        let mut rs = ResultSet::default();
+        while let Ok(event) = query.events.recv_blocking() {
+            match event {
+                Event::Columns(empty) => rs = empty,
+                Event::Rows(chunk) => rs.append(chunk),
+                Event::Error { message, .. } => panic!("{message}"),
+                _ => {}
+            }
+        }
+        rs
+    }
+
+    #[test]
+    fn masked_values_are_hidden_in_the_script_and_saved_as_they_are() {
+        let path = std::env::temp_dir().join(format!("yadbc-review-{}.db", std::process::id()));
+        // An empty file is an empty SQLite database.
+        std::fs::write(&path, "").unwrap();
+        let session = Session::Sqlite(Sqlite::new(path.to_string_lossy()));
+        last(session.query("create table t (email text primary key, name text, phone text); insert into t values ('ana@old.com', 'Ana', '555-1'), ('bo@old.com', 'Bo', '555-2')".into()));
+        let mut rs = ResultSet::new(vec!["email".into(), "name".into(), "phone".into()], vec![true, false, true]);
+        let mut chunk = Chunk::new(3);
+        for v in ["ana@old.com", "Ana", "555-1", "bo@old.com", "Bo", "555-2"] {
+            chunk.push(Some(v));
+        }
+        rs.append(chunk);
+        let some = |v: &str| Some(v.to_string());
+        let mut staged = Changes::default();
+        staged.set(&rs, 0, 1, some("Anna"));
+        staged.set(&rs, 0, 2, some("555-9"));
+        staged.toggle_delete(&rs, 1);
+        staged.add_row(3);
+        staged.set(&rs, 2, 0, some("cy@new.com"));
+        staged.set(&rs, 2, 1, some("Cy"));
+        staged.set(&rs, 2, 2, None);
+        let changes = staged.to_changes(&rs, &["email".into()]).unwrap();
+
+        let (shown, hidden) = hide_masked(&changes, &rs);
+        let sql = script(&session.statements("main", "t", &shown).unwrap());
+        assert!(hidden);
+        for secret in ["ana@old.com", "bo@old.com", "cy@new.com", "555"] {
+            assert!(!sql.contains(secret), "{secret} in {sql}");
+        }
+        for part in ["'Anna'", "'Cy'", "NULL", PLACEHOLDER] {
+            assert!(sql.contains(part), "no {part} in {sql}");
+        }
+
+        // The statements Save runs are untouched.
+        last(session.query(script(&session.statements("main", "t", &changes).unwrap())));
+        let saved = last(session.query("select email, name, phone from t order by email".into()));
+        let rows: Vec<Vec<_>> = (0..saved.rows()).map(|r| (0..3).map(|c| saved.get(r, c)).collect()).collect();
+        assert_eq!(rows, [[Some("ana@old.com"), Some("Anna"), Some("555-9")], [Some("cy@new.com"), Some("Cy"), None]]);
+        std::fs::remove_file(&path).unwrap();
+
+        // Nothing masked: shown as it runs, and can be copied.
+        let plain = ResultSet::new(rs.columns.clone(), vec![]);
+        assert_eq!(hide_masked(&changes, &plain), (changes, false));
+    }
+
 
     #[test]
     fn statements_become_a_script() {

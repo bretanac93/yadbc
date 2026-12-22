@@ -200,7 +200,7 @@ MySQL has no picker: the server's databases are the sidebar's schemas, the conne
 
 List a connection's sensitive columns under **Masking**, separated by commas: `public.users.email`, `users.phone` (any schema) or `ssn` (any table). On MySQL the schema is the database; on SQLite, `main`. Quote names holding a dot, comma or space. Changes apply the next time you connect.
 
-Their values show as `••••••` in the grid, cell preview, copies, CSV exports and `run_query` over MCP, which also lists them as `masked`. NULL still shows as NULL. Masked cells can't be edited, foreign keys on them can't be followed, and SQL holding `••••••` is refused, whether typed, bound as a parameter, imported, saved or sent by an agent. Rows are still saved by their real primary key, masked or not.
+Their values show as `••••••` in the grid, cell preview, copies, CSV exports and `run_query` over MCP, which also lists them as `masked`. NULL still shows as NULL. Masked cells can't be edited, foreign keys on them can't be followed, and SQL holding `••••••` is refused, whether typed, bound as a parameter, imported, saved or sent by an agent. Rows are still saved by their real primary key, masked or not. **Preview SQL** hides masked values too, and can't be copied when it does; Save runs the real statements.
 
 In a query's results the database says which table column each one shows, so an alias doesn't unmask it. Where it can't say, too much is masked rather than too little:
 
