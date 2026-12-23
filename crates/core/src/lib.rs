@@ -41,7 +41,7 @@ pub use drivers::pg::Pg;
 pub use dialect::Dialect;
 pub use session::Session;
 pub use query::{Query, Stopper, synthetic};
-pub use result::{Chunk, Event, ResultSet};
+pub use result::{Chunk, Event, ResultSet, fmt_count, row_count};
 pub use drivers::sqlite::{Sqlite, sqlite};
 pub use tls::{ClientCert, Trust};
 pub use transaction::{Transaction, TxCommand, TxState};

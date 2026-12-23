@@ -336,7 +336,7 @@ mod tests {
         let mut b = Browse::new("main", "we\"ird");
         RT.block_on(collect(session.query(b.query(&session)))).unwrap();
         b = Browse { filter: "id > 0 -- comment".into(), order: Some(("id".into(), true)), page: 2, ..Browse::new("main", "users") };
-        assert_eq!(b.query(&session), "select * from \"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
+        assert_eq!(b.query(&session), "select * from \"main\".\"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
         RT.block_on(collect(session.query(b.query(&session)))).unwrap();
     }
 

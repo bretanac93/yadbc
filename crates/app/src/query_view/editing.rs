@@ -32,7 +32,7 @@ impl QueryView {
         }
         let unsaved = self.has_changes(cx);
         if unsaved {
-            self.notice = Some(Err("Save or discard your changes first.".into()));
+            self.notice = Some(Err("Save or discard your edits first.".into()));
             cx.notify();
         }
         unsaved
@@ -164,7 +164,7 @@ impl QueryView {
     /// edits make any other now, it asks again.
     pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
-        if self.must_wait(cx) {
+        if self.tx.busy.is_some() || self.must_wait(cx) {
             return;
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
@@ -197,7 +197,7 @@ impl QueryView {
         let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
-        self.tx.work = Some("save");
+        self.tx.work = Some(Work::Save);
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.save(&schema, &table, &changes).await;
             let _ = this.update_in(cx, |this, window, cx| match (this.tx.work.take(), result).1 {
@@ -208,13 +208,13 @@ impl QueryView {
                         this.close_review(window, cx);
                     }
                     this.run(Run::Browse, window, cx);
-                    this.notice = Some(Ok(format!("Saved {} {}{}", count, if count == 1 { "row" } else { "rows" }, this.saved_where())));
+                    this.notice = Some(Ok(format!("Saved {}{}", row_count(count as u64), this.saved_where())));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
                     this.follow_transaction(false, cx);
-                    this.notice = Some(Err(transaction::work_failed("save", &e, &this.session.transaction(), this.session.is_closed())));
+                    this.notice = Some(Err(transaction::work_failed(Work::Save, &e, &this.session.transaction(), this.session.is_closed())));
                     cx.notify();
                 }
             });
@@ -245,5 +245,5 @@ impl QueryView {
 }
 
 fn locked(column: &str) -> String {
-    format!("{column} is masked, so its values can't be edited.")
+    format!("Can't edit masked column {column}.")
 }

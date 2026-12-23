@@ -257,6 +257,8 @@ pub(crate) struct Sink {
     pub(crate) interrupted: bool,
     /// The time limit passed before the person's SQL was sent.
     unsent: bool,
+    /// The run stopped short of its end, without an error from the database.
+    cut: bool,
 }
 
 impl Sink {
@@ -265,37 +267,42 @@ impl Sink {
         let (tx, rx) = async_channel::bounded(8);
         let turn = Arc::<Turn>::default();
         let now = Instant::now();
-        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false, unsent: false };
+        let sink = Self { tx, turn: turn.clone(), chunk: Chunk::default(), last_flush: now, started: now, interrupted: false, unsent: false, cut: false };
         (sink, rx, turn)
     }
 
     /// Waits for the query's turn on `connection`. None if by then it was
     /// stopped, or nobody is left to read it: it must not be sent.
-    pub(crate) async fn wait<T>(&self, connection: &Arc<tokio::sync::Mutex<T>>, gone: &AtomicBool) -> Option<OwnedMutexGuard<T>> {
-        let held = self.turn.wait(connection).await?;
+    pub(crate) async fn wait<T>(&mut self, connection: &Arc<tokio::sync::Mutex<T>>, gone: &AtomicBool) -> Option<OwnedMutexGuard<T>> {
+        let held = self.turn.wait(connection).await;
         let wanted = !self.tx.is_closed() && !gone.load(Ordering::SeqCst);
-        (wanted && self.turn.start()).then_some(held)
+        let held = held.filter(|_| wanted && self.turn.start());
+        self.cut = held.is_none();
+        held
     }
 
     /// Whether not to send the person's SQL after all, once a driver has done
     /// what comes before it: then finish the run without it.
     pub(crate) fn too_late(&mut self, gone: &AtomicBool) -> bool {
         self.unsent = self.turn.clock.late(true).is_some();
-        self.unsent || self.unwanted() || gone.load(Ordering::SeqCst)
+        self.cut = self.unsent || self.unwanted() || gone.load(Ordering::SeqCst);
+        self.cut
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
     pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
         self.flush();
         self.chunk = Chunk::new(names.len());
-        self.send(Event::Columns(ResultSet::new(names, masked))) && !self.stopped()
+        self.cut = !self.send(Event::Columns(ResultSet::new(names, masked))) || self.stopped();
+        !self.cut
     }
 
     /// Call after each full row.
     pub(crate) fn row_done(&mut self) -> bool {
         let n = self.chunk.rows();
         if n >= CHUNK_ROWS || self.last_flush.elapsed() >= FLUSH_EVERY {
-            return self.flush() && !self.stopped();
+            self.cut = !self.flush() || self.stopped();
+            return !self.cut;
         }
         true
     }
@@ -304,6 +311,12 @@ impl Sink {
     /// a cancel that comes before it.
     pub(crate) fn stopped(&self) -> bool {
         self.turn.stopped()
+    }
+
+    /// Whether to leave out the statements still to come.
+    pub(crate) fn skips_rest(&mut self) -> bool {
+        self.cut = self.unwanted();
+        self.cut
     }
 
     /// Nobody wants the rows still to come.
@@ -339,6 +352,8 @@ impl Sink {
         let ev = match result {
             // Whether or not it was canceled, nobody knows what it did.
             Err(_) if let Some(late @ Late::GivenUp(_)) = self.turn.clock.late(false) => Event::Error { message: late.to_string(), at: None, code: None },
+            // A cancel that came too late: what it did stays done, so say so.
+            Ok(rows) if self.stopped() && !self.cut => Event::Done { rows, elapsed: self.started.elapsed() },
             _ if self.stopped() => Event::Canceled,
             Ok(_) if self.unsent && let Some(Late::Stopped(after)) = self.turn.clock.late(true) => Event::TimedOut { after },
             Ok(rows) => Event::Done { rows, elapsed: self.started.elapsed() },
@@ -378,6 +393,24 @@ pub fn synthetic(rows: usize, cols: usize) -> Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_run_cut_short_is_canceled() {
+        let ends = |run: fn(&mut Sink) -> Result<u64, String>| {
+            let (mut sink, events, turn) = Sink::new();
+            let stopper = Stopper { turn, interrupt: Arc::new(Interrupt::None) };
+            stopper.cancel();
+            let result = run(&mut sink);
+            sink.finish(result, None, None);
+            std::iter::from_fn(|| events.recv_blocking().ok()).last()
+        };
+        // It would be run again, and write twice.
+        assert!(matches!(ends(|_| Ok(3)), Some(Event::Done { rows: 3, .. })), "it had finished");
+        assert!(matches!(ends(|_| Err("interrupted".into())), Some(Event::Canceled)));
+        assert!(matches!(ends(|sink| Ok(sink.too_late(&AtomicBool::new(false)).into())), Some(Event::Canceled)), "never sent");
+        assert!(matches!(ends(|sink| Ok(sink.skips_rest().into())), Some(Event::Canceled)), "statements left out");
+        assert!(matches!(ends(|sink| Ok(sink.columns(vec!["a".into()], vec![]).into())), Some(Event::Canceled)), "rows left out");
+    }
 
     #[test]
     fn a_late_interrupt_is_never_sent() {

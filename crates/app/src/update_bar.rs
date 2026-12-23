@@ -41,8 +41,8 @@ impl Update {
             }
             Update::Available { version, .. } => format!("yadbc {version} is available."),
             Update::Installing { version } => format!("Updating to yadbc {version}…"),
-            Update::Downloaded { version, .. } => format!("yadbc {version} is downloaded. Finish what's open, then install it."),
-            Update::Installed { version, .. } => format!("yadbc {version} is installed. Restart to use it."),
+            Update::Downloaded { version, .. } => format!("yadbc {version} is ready. Finish pending work before restarting."),
+            Update::Installed { version, .. } => format!("yadbc {version} installed. Restart to apply."),
             Update::Failed { version, error } => format!("Couldn't update to yadbc {version}: {error}"),
         }
     }

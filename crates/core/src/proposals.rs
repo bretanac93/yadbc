@@ -84,14 +84,14 @@ impl State {
 
     pub fn label(self) -> &'static str {
         match self {
-            State::Pending => "Waiting for review",
-            State::Approved => "Approved, no result yet",
-            State::Succeeded => "Approved and ran",
-            State::Failed => "Approved, but failed",
-            State::Canceled => "Approved, then canceled",
-            State::Interrupted => "Approved, result unknown",
+            State::Pending => "Pending",
+            State::Approved => "Approved · awaiting result",
+            State::Succeeded => "Approved · succeeded",
+            State::Failed => "Approved · failed",
+            State::Canceled => "Approved · canceled",
+            State::Interrupted => "Approved · result unknown",
             State::Declined => "Declined",
-            State::Opened => "Opened in the editor",
+            State::Opened => "Opened in editor",
         }
     }
 

@@ -242,10 +242,10 @@ impl Mysql {
             self.masks.set(changes, load(conn, &self.masks.rules).await.map_err(err));
             Ok::<_, String>(())
         };
-        match tokio::time::timeout(within(self.limit), refresh).await {
+        match tokio::time::timeout(mask::refresh_within(self.limit), refresh).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
-            Err(_) => eprintln!("couldn't read the tables to mask in time"),
+            Ok(Err(e)) => eprintln!("Couldn't load masking information: {e}"),
+            Err(_) => eprintln!("Timed out loading masking information."),
         }
     }
 
@@ -461,6 +461,7 @@ impl Mysql {
                 // With one open, auto-commit may be off: after a commit in the
                 // script, any statement could begin the next.
                 this.tx.set_unsettled(this.tx.get().state != TxState::AutoCommit || may_open_transaction(&sql));
+                let before = this.tx.get();
                 let (mut began, mut masking) = (false, None);
                 let work = async {
                     if this.has_masks() {
@@ -567,6 +568,10 @@ impl Mysql {
                 if !answered {
                     this.close(&mut slot);
                 }
+                // The server says one is open, not that it's another one.
+                if before.is_open() && this.tx.get().is_open() && replaces_transaction(&text) {
+                    this.tx.begin();
+                }
                 this.tx.set_unsettled(false);
                 this_turn.end().await;
                 if answered { result } else { Err(gone()) }
@@ -590,6 +595,17 @@ fn may_open_transaction(sql: &str) -> bool {
     // `call` and `execute` run statements that aren't in the text.
     const WORDS: [&str; 7] = ["begin", "start", "autocommit", "chain", "completion_type", "call", "execute"];
     sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
+}
+
+/// Whether `sql`, after which a transaction is still open, may have ended the one
+/// before: `begin` commits it, and a commit or a rollback can begin the next, also
+/// without saying so (`completion_type`). It errs towards yes, which only refuses
+/// work meant for the old one.
+fn replaces_transaction(sql: &str) -> bool {
+    let words: Vec<String> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).map(str::to_ascii_lowercase).collect();
+    let has = |word: &str| words.iter().any(|w| w == word);
+    // `rollback to` a savepoint stays in the same one.
+    has("begin") || has("commit") || (has("start") && has("transaction")) || (has("rollback") && !has("to"))
 }
 
 /// Notes the transaction state the server gave with its last answer.
@@ -676,14 +692,6 @@ fn tell(opts: Opts, sql: String, tunnel: Option<Arc<ssh::Tunnel>>) -> tokio::tas
             let _ = conn.disconnect().await;
         }
     })
-}
-
-/// Longest a query waits for the tables to be read again.
-const REFRESH_WITHIN: Duration = Duration::from_secs(10);
-
-/// The same under the session's time `limit`: just past it, so the run then knows it's late.
-fn within(limit: Option<Duration>) -> Duration {
-    limit.map_or(REFRESH_WITHIN, |l| REFRESH_WITHIN.min(l.saturating_add(Duration::from_millis(50))))
 }
 
 /// The table columns `sql`'s result columns show; `None` for computed ones, and

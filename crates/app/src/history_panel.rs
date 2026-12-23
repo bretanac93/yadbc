@@ -68,7 +68,7 @@ impl Render for HistoryPanel {
         let now = history::now();
         let body = match &self.entries {
             Err(e) => div().p_3().text_color(danger).child(format!("Couldn't read the history: {e}")).into_any_element(),
-            Ok(entries) if entries.is_empty() => div().p_3().text_color(muted).child("Nothing yet.").into_any_element(),
+            Ok(entries) if entries.is_empty() => div().p_3().text_color(muted).child("No queries yet.").into_any_element(),
             Ok(entries) => v_flex()
                 .id("history-entries")
                 .role(Role::List)
@@ -77,7 +77,7 @@ impl Render for HistoryPanel {
                     let first: String = first.chars().take(120).collect();
                     let outcome = match (&e.error, e.rows) {
                         (Some(err), _) => err.lines().next().unwrap_or("").to_string(),
-                        (None, Some(rows)) => format!("{rows} {}", if rows == 1 { "row" } else { "rows" }),
+                        (None, Some(rows)) => yadbc_core::row_count(rows),
                         (None, None) => "Canceled".into(),
                     };
                     let meta = format!("{} · {} ms · {outcome}", ago(now.saturating_sub(e.ran_at)), e.elapsed.as_millis());

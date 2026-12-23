@@ -42,7 +42,7 @@ pub fn read(text: &str) -> Result<Vec<Vec<Option<String>>>, String> {
         }
     }
     if in_quotes {
-        return Err(format!("Line {line}: a quoted field never ends."));
+        return Err(format!("Line {line}: missing closing quote."));
     }
     if !field.is_empty() || quoted || !row.is_empty() {
         end_field(&mut row, &mut field, &mut quoted);
@@ -86,7 +86,7 @@ fn inserts(dialect: Dialect, schema: &str, table: &str, rows: &[Vec<Option<Strin
     let (header, rows) = rows.split_first().ok_or("The file is empty.")?;
     let names: Vec<String> = header.iter().map(|h| h.as_deref().unwrap_or("").trim().to_string()).collect();
     if let Some(i) = names.iter().position(String::is_empty) {
-        return Err(format!("Column {} of the header has no name.", i + 1));
+        return Err(format!("Missing name for header column {}.", i + 1));
     }
     if let Some((i, row)) = rows.iter().enumerate().find(|(_, r)| r.len() != names.len()) {
         return Err(format!("Row {} has {} fields; the header has {}.", i + 2, row.len(), names.len()));

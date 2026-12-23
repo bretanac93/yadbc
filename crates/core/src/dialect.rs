@@ -16,6 +16,10 @@ pub struct Dialect {
     pub backslash_escapes: bool,
     /// Whether `#` starts a comment, as in MySQL.
     pub hash_comments: bool,
+    /// Whether `--` starts a comment only before a space, as in MySQL: `1--1` is 2.
+    pub spaced_dash_comments: bool,
+    /// Whether `[name]` is a quoted name, as in SQLite.
+    pub bracket_names: bool,
     /// Whether `$tag$ … $tag$` quotes text, as in Postgres. Elsewhere `$` can be in names.
     pub dollar_quotes: bool,
     /// Whether `/* /* */ */` is one comment, as in Postgres. Elsewhere the first `*/` ends it.
@@ -25,10 +29,10 @@ pub struct Dialect {
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, dollar_quotes: true, nested_comments: true, default_row: "default values" };
-    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, dollar_quotes: false, nested_comments: false, default_row: "default values" };
+    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: false, dollar_quotes: true, nested_comments: true, default_row: "default values" };
+    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: true, dollar_quotes: false, nested_comments: false, default_row: "default values" };
     /// A MySQL "database" is what the others call a schema.
-    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, dollar_quotes: false, nested_comments: false, default_row: "() values ()" };
+    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, spaced_dash_comments: true, bracket_names: false, dollar_quotes: false, nested_comments: false, default_row: "() values ()" };
 
     /// `text` as a string literal.
     pub fn literal(&self, text: &str) -> String {
@@ -45,11 +49,12 @@ impl Dialect {
         format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
     }
 
-    /// The table's name as SQL: `"schema"."table"`, or just `"table"`.
+    /// The table's name as SQL: `"schema"."table"`; without schemas, `"main"."table"`.
     pub fn table(&self, schema: &str, table: &str) -> String {
         match self.schemas {
             true => format!("{}.{}", self.ident(schema), self.ident(table)),
-            false => self.ident(table),
+            // A temporary table of the same name would win over a bare one.
+            false => format!("{}.{}", self.ident("main"), self.ident(table)),
         }
     }
 }
@@ -62,7 +67,7 @@ mod tests {
     fn quoting() {
         assert_eq!(Dialect::POSTGRES.ident(r#"we"ird"#), r#""we""ird""#);
         assert_eq!(Dialect::POSTGRES.table("s", "t"), r#""s"."t""#);
-        assert_eq!(Dialect::SQLITE.table("main", "t"), r#""t""#);
+        assert_eq!(Dialect::SQLITE.table("main", "t"), r#""main"."t""#);
         assert_eq!(Dialect::MYSQL.table("db", "a`b"), "`db`.`a``b`");
         assert_eq!(Dialect::POSTGRES.literal(r"it's C:\"), r"'it''s C:\'");
         assert_eq!(Dialect::MYSQL.literal(r"it's C:\"), r"'it''s C:\\'");

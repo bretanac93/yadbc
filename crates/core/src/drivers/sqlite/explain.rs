@@ -1,10 +1,11 @@
 //! [`crate::explain`]: `explain query plan`, which plans without running.
 
 use crate::Session;
-use crate::explain::{Node, Plan, last_result};
+use crate::explain::{Node, Plan};
+use crate::schema::collect;
 
 pub(crate) async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
-    let rs = last_result(session.query(format!("explain query plan {sql}"))).await?;
+    let rs = collect(session.query(format!("explain query plan {sql}"))).await?;
     let rows = (0..rs.rows()).map(|r| {
         let int = |c| rs.get(r, c).and_then(|v| v.parse().ok()).unwrap_or(0);
         (int(0), int(1), rs.get(r, 3).unwrap_or("").to_string())

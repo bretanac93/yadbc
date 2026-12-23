@@ -10,3 +10,6 @@ sqlformat = "0.5.1"
 tree-sitter = "0.27"
 tree-sitter-sequel = "0.3"
 yadbc-core = { path = "../core" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }

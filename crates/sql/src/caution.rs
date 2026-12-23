@@ -67,8 +67,6 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             end
         }
         Part::Code(i) => {
-            // SQLite quotes names in brackets too; `scan` doesn't know.
-            clear &= postgres || mysql || b[i] != b'[';
             if b[i] == b'(' {
                 out.push(Token::Open { glued: last_end == i });
             } else if !b[i].is_ascii_whitespace() {
@@ -81,11 +79,8 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             clear &= match b[r.start] {
                 // MySQL runs what's in `/*! … */`. Postgres comments nest.
                 b'/' => !(mysql && (text.starts_with("/*!") || text.starts_with("/*M!"))) && !(postgres && text[2..].contains("/*")),
-                // MySQL wants a space after `--`. Postgres ends the line at a lone `\r` too.
-                b'-' | b'#' => {
-                    let bare = mysql && text.starts_with("--") && text[2..].starts_with(|c: char| !c.is_ascii_whitespace() && !c.is_ascii_control());
-                    !bare && !text.trim_end_matches(['\r', '\n']).contains('\r')
-                }
+                // Postgres ends the line at a lone `\r` too.
+                b'-' | b'#' => !text.trim_end_matches(['\r', '\n']).contains('\r'),
                 b'\'' => !escapes(text, '\''),
                 // Postgres's names have no escapes.
                 b'"' => postgres || !escapes(text, '"'),
@@ -444,22 +439,8 @@ mod tests {
         assert!(!asks("select 1 -- a comment\r\nfrom t", PG));
     }
 
-    /// Waits for `future`, which something else drives.
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        struct Unpark(std::thread::Thread);
-        impl std::task::Wake for Unpark {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        let waker = std::sync::Arc::new(Unpark(std::thread::current())).into();
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
-                std::task::Poll::Ready(value) => return value,
-                std::task::Poll::Pending => std::thread::park(),
-            }
-        }
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
 
     /// The names trusted for Postgres are its own, as it lists them.

@@ -1,7 +1,7 @@
 //! Query plans: how the database runs a statement, as a tree with timings.
 
 use crate::drivers::{mysql, pg, sqlite};
-use crate::{Event, Query, ResultSet, Session, Stopper};
+use crate::{Session, Stopper};
 
 /// A statement's plan.
 #[derive(Debug, Default, PartialEq)]
@@ -60,22 +60,6 @@ pub async fn explain_with(session: &Session, sql: &str, stopper: &Stopper) -> Re
         Session::Sqlite(_) => sqlite::explain::explain(session, sql).await,
         Session::Synthetic { .. } => Err("Generated rows have no plan.".into()),
     }
-}
-
-/// The last result set a script returned.
-pub(crate) async fn last_result(query: Query) -> Result<ResultSet, String> {
-    let mut last = None;
-    while let Ok(ev) = query.events.recv().await {
-        match ev {
-            Event::Columns(rs) => last = Some(rs),
-            Event::Rows(chunk) => last.get_or_insert_default().append(chunk),
-            Event::Done { .. } => {}
-            Event::Error { message, .. } => return Err(message),
-            Event::TimedOut { after } => return Err(crate::timeout::Late::Stopped(after).to_string()),
-            Event::Canceled => return Err("Canceled.".into()),
-        }
-    }
-    last.ok_or_else(|| "No plan came back.".into())
 }
 
 #[cfg(test)]

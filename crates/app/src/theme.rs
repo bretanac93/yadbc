@@ -134,7 +134,7 @@ pub fn picker(id: &'static str) -> impl IntoElement {
     Button::new(id).ghost().small().icon(IconName::Palette).accessibility_label("Theme").tooltip("Theme").dropdown_menu(|menu, _, cx| {
         let current = chosen(cx);
         let mut menu = menu.scrollable(true).max_h(px(420.)).item(
-            PopupMenuItem::new("System light or dark").checked(current.is_none()).on_click(|_, _, cx| choose(None, cx)),
+            PopupMenuItem::new("System").checked(current.is_none()).on_click(|_, _, cx| choose(None, cx)),
         );
         menu = menu.separator();
         for name in names(cx) {

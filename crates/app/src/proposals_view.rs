@@ -59,7 +59,7 @@ impl ProposalsView {
             Some((_, true)) => {}
             Some((id, false)) => {
                 self.select(Some(id), window, cx);
-                self.error = Some("Its SQL just changed. This is what it says now.".into());
+                self.error = Some("SQL changed. Review it again before approving.".into());
             }
             None => self.select(self.items.first().map(|p| p.id), window, cx),
         }
@@ -155,8 +155,8 @@ impl ProposalsView {
                     .gap_1()
                     .p_3()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(heading(p)))
-                    .child(row("From", format!("{} (the name the client gave, not verified)", p.client)))
-                    .child(row("Runs on", place(p)))
+                    .child(row("From", format!("{} (self-reported, unverified)", p.client)))
+                    .child(row("Target", place(p)))
                     .child(row("Proposed", crate::settings_view::stamp(p.proposed_at)))
                     .child(row("Status", state)),
             )
@@ -181,8 +181,8 @@ impl ProposalsView {
                     .child(
                         Button::new("open-in-editor")
                             .small()
-                            .label("Open in editor")
-                            .tooltip(if pending { "Edit it and run it yourself; it can't be approved here after that" } else { "Open a copy, not run" })
+                            .label(if pending { "Edit instead" } else { "Open in editor" })
+                            .tooltip(if pending { "Opens it in the editor to run yourself, and ends this review" } else { "Open a copy without running it" })
                             .disabled(self.busy)
                             .on_click(action(|p, _| ProposalEvent::Open(p))),
                     )
@@ -211,7 +211,7 @@ impl Render for ProposalsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let body = match self.current().cloned() {
-            None => div().p_6().text_color(cx.theme().muted_foreground).child("Nothing proposed yet. SQL that agents add to the scratchpad waits here for you.").into_any_element(),
+            None => div().p_6().text_color(cx.theme().muted_foreground).child("No agent proposals yet.").into_any_element(),
             Some(p) => h_flex()
                 .size_full()
                 .items_start()

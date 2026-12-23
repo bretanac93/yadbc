@@ -35,6 +35,8 @@ fn statement(sql: &str, dialect: Dialect) -> String {
             // A lone `$`, as in `$1`.
             '$' if end == i + 1 => out.push(c),
             '`' => out.push_str(&sql[i..end]),
+            // Without its end it could hold anything.
+            '[' if sql[i..end].ends_with(']') => out.push_str(&sql[i..end]),
             // Only Postgres never reads these as text.
             '"' if dialect == Dialect::POSTGRES => out.push_str(&sql[i..end]),
             '\'' | '"' | '$' => out.push_str(HIDDEN),
@@ -66,6 +68,12 @@ mod tests {
     const PG: Dialect = Dialect::POSTGRES;
     const MY: Dialect = Dialect::MYSQL;
     const LITE: Dialect = Dialect::SQLITE;
+
+    #[test]
+    fn a_bracketed_name_never_uncovers_a_value() {
+        assert_eq!(sql("select 1 as [it's], 'private'", LITE), "select 1 as [it's], '…'");
+        assert_eq!(sql("select [it, 'private'", LITE), "select");
+    }
 
     #[test]
     fn passwords_never_stay() {

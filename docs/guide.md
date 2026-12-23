@@ -1,0 +1,86 @@
+# Using yadbc
+
+See also [connections and safety](connections.md) and [AI agents](agents.md).
+
+## Starting it
+
+Started with no arguments, yadbc opens the saved connections screen. It can also open straight onto a query:
+
+```sh
+yadbc pg 'postgres://user:pw@host/db' 'select ...'
+yadbc sqlite ./file.db 'select ...'
+yadbc synth 1000000 30          # generated rows, for benchmarking the grid
+```
+
+Set `YADBC_FPS=1` to show a frame-time overlay.
+
+## The editor
+
+| Keys | Does |
+|---|---|
+| Ctrl+P | Go to a connection, database, schema, table, view, function, script or past statement |
+| Ctrl+Shift+P | Run a command by name |
+| Ctrl+Enter | Run the selection, or the statement under the cursor |
+| Ctrl+Shift+Enter | Run everything; each statement that returns rows gets its own "Result N" tab |
+| Esc | Cancel the running query |
+| Ctrl+Shift+E | Explain the selection or the statement under the cursor |
+| Ctrl+Shift+F | Format the selection, or all the SQL |
+| Ctrl+Space | Autocomplete (it also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move) |
+| Ctrl+C in the grid | Copy the selected cell, row or column |
+
+On macOS, use Cmd for these, except Ctrl+Space.
+
+**Going to things.** Ctrl+P searches every open connection at once, and the saved ones by name; each match shows its connection and database. Letters in order are enough (`oi` finds `order_items`), `audit.events` names a schema, and a second word narrows by place (`orders production`). Functions and the 200 newest statements of each connection's history open in a new tab to review; nothing runs. Ctrl+Shift+P lists the commands that work where you are, with their shortcuts. Esc goes back to where you were typing.
+
+**Running.** A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. When the database reports where an error is, the spot is underlined and "Go to error" jumps to it.
+
+**Checked as you type.** Once typing pauses, the statement under the cursor is prepared by the database itself (never run, on a connection of its own), and what it finds wrong is underlined: unknown tables and columns, type errors, syntax. DDL, statements with `:name` parameters, and objects the script creates before that statement are left for the run.
+
+**Autocomplete** offers keywords and the loaded tables and columns, the statement's own tables first. It reads the statement with a tree-sitter SQL parser, so after `alias.` it lists that table's columns with their types (and primary key / not null), including for CTEs and `from (select …) s` subqueries. A table without a schema is looked up along the connection's search path. Resting the mouse on a table shows its columns and foreign keys; on a column, its type, nullability, table and what it references.
+
+**Explain** shows the plan as a tree: each step with its own time, a bar for its share of the run, and its rows against the planner's estimate (flagged when 10× off).
+- Postgres measures it with `EXPLAIN ANALYZE` and rolls back, so a write leaves nothing behind.
+- MySQL measures queries the same way, in a transaction that's rolled back. For an update or delete, which its `EXPLAIN ANALYZE` can't measure, it shows the estimates.
+- SQLite shows the plan's steps, without timings.
+
+**Format** lays out the SQL one clause per line; Undo takes it back. Functions and other dollar-quoted bodies are left as written.
+
+**Parameters.** Write `:name` in SQL (`where category = :category`) and an input for each appears above the results when it runs. Values are kept per connection and shared by its tabs; Enter in one reruns. A value goes in as quoted text unless it's a number, `true`/`false`/`null`, already quoted, or an expression in parentheses (`(now() - interval '1 day')`). `::casts`, strings and comments are left alone. History records the SQL with the values filled in.
+
+**Transactions.** Each tab has its own. It starts in auto-commit; Begin, beside the editor's buttons and in the command palette, keeps changes uncommitted until Commit or Roll back, and so does `begin` typed by hand. The tab shows the database's own state (open, failed or lost) and the time since it began. Closing the tab, disconnecting, switching database or closing the window asks first while one is open. If the connection drops, the tab says what became of the transaction and offers Reconnect.
+
+**Vim keys.** The Vim button above the editor turns them on (and is remembered). Normal, insert, visual and visual line modes; counts; `h j k l w b e 0 ^ $ gg G f t`; `d c y` with motions and the `iw aw i" i' i(` text objects; `dd cc yy x D C s S p P J r o O u Ctrl+R`; `.` to repeat; `/ ? n N` search (case-insensitive unless the pattern has a capital). Ctrl shortcuts work in every mode, and Ctrl+Enter in visual mode runs the selection. Not there: named registers, marks, macros, `:` commands.
+
+## Browsing and editing tables
+
+Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort and the column widths you set are remembered per table for saved connections.
+
+**Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
+
+**Structure** lists the table's columns (type, null, default, comment), constraints, indexes and triggers. **SQL** shows the statements that create them, to copy or open in a new tab.
+
+**Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
+
+**Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
+
+**CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
+
+**The sidebar** also lists each table's indexes, foreign keys and triggers, and each schema's functions and procedures (not those of extensions). Double-click one to open its definition in a new tab.
+
+## Tabs, scripts and history
+
+Each query or table opens in its own tab, **with its own connection**, so a slow query in one tab doesn't hold up the others. Ctrl+T opens a tab, Ctrl+W or a middle click closes it, Ctrl+Tab / Ctrl+Shift+Tab switch. Opening a table that's already open switches to its tab.
+
+Each query tab is a scratch file, `~/.local/share/yadbc/scripts/<connection>/Script-N.sql`, saved half a second after you stop typing; there's nothing to save by hand. Reconnecting reopens the scripts that had tabs, and the sidebar's Scripts view lists them to open, rename or delete. Closing a tab keeps its script unless it's empty.
+
+Every statement run from the editor goes into a per-connection **history** (`~/.local/share/yadbc/history.db`, the newest 10,000 per connection). The sidebar's History view lists it with timing and outcome, searches it, and opens an entry in a new tab. Browsing tables isn't recorded.
+
+## Themes
+
+In **Settings → Fonts**, choose a family and size for the interface, SQL editor and results table separately. Preview changes before saving. Choose **Default** to reset an individual setting.
+
+**Text rendering** applies to the whole app. Choose **System default**, **Grayscale** or **Subpixel**. If subpixel rendering is unavailable, GPUI uses grayscale.
+
+The palette button (on the connections screen and in the sidebar) lists System, which follows the desktop's light or dark setting, and the bundled themes: Nord, Nord Light, Catppuccin, Tokyo Night, Gruvbox, Solarized and more. Change theme, in the commands (Ctrl+Shift+P), shows each theme as you move through the list: Enter keeps it, Esc goes back to the one before. The choice is kept in `~/.config/yadbc/settings.toml`.
+
+Theme files in GPUI Kit's JSON format, put in `~/.config/yadbc/themes/`, are added to the list and reload when they change.

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use yadbc_core::{Chunk, Event, Query, Receiver, ResultSet};
 
-use super::{fmt_count, rss_mb};
+use super::{row_count, rss_mb};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) enum Phase {
@@ -65,9 +65,9 @@ impl Execution {
         Self { query: Some(query), phase: Phase::Running, started: Some(Instant::now()), ..Self::default() }
     }
 
-    /// Nothing has run yet.
-    pub(super) fn is_idle(&self) -> bool {
-        self.phase == Phase::Idle
+    /// Before the first run, inputs can stay beside the confirmation.
+    pub(super) fn needs_results(&self, parameters: bool, confirming: bool) -> bool {
+        self.phase != Phase::Idle || (parameters && !confirming)
     }
 
     pub(super) fn is_running(&self) -> bool {
@@ -82,9 +82,13 @@ impl Execution {
         matches!(self.phase, Phase::Done { .. })
     }
 
-    /// Stopped before the end: what's loaded isn't all there is.
-    pub(super) fn is_partial(&self) -> bool {
-        matches!(self.phase, Phase::Paused | Phase::Canceled | Phase::TimedOut { .. })
+    /// Only a paused query still has rows waiting on the server.
+    pub(super) fn export_hint(&self) -> &'static str {
+        match self.phase {
+            Phase::Paused => " Use Load all to export the rest.",
+            Phase::Canceled | Phase::TimedOut { .. } => " Only loaded rows were exported.",
+            _ => "",
+        }
     }
 
     pub(super) fn error(&self) -> Option<&str> {
@@ -223,18 +227,21 @@ impl Execution {
     }
 
     /// The status bar line; `grid` is the result the grid shows.
-    pub(super) fn status(&self, grid: &ResultSet) -> String {
+    pub(super) fn status(&self, grid: &ResultSet, paged: bool) -> String {
         match &self.phase {
             Phase::Idle => "Ready".into(),
             Phase::Failed { elapsed, .. } => format!("Failed after {} ms", elapsed.as_millis()),
             Phase::TimedOut { after, .. } => format!("Timed out after {} s", after.as_secs()),
-            Phase::Canceled => format!("Canceled · {} rows kept", fmt_count(grid.rows())),
-            Phase::Paused => format!("{} rows loaded · more available", fmt_count(grid.rows())),
+            Phase::Canceled if paged => "Canceled".into(),
+            Phase::Canceled => format!("Canceled · {} kept", row_count(grid.rows() as u64)),
+            Phase::Paused => format!("{} loaded · more available", row_count(grid.rows() as u64)),
             Phase::Done { elapsed, rows } if grid.columns.is_empty() => {
-                format!("Done in {} ms · {} rows affected", elapsed.as_millis(), fmt_count(*rows as usize))
+                format!("{} affected · {} ms", row_count(*rows), elapsed.as_millis())
             }
-            Phase::Running => format!("Running · {} rows", fmt_count(grid.rows())),
-            Phase::Done { elapsed, .. } => format!("{} rows · {} ms", fmt_count(grid.rows()), elapsed.as_millis()),
+            Phase::Running if paged => "Running".into(),
+            Phase::Running => format!("Running · {}", row_count(grid.rows() as u64)),
+            Phase::Done { elapsed, .. } if paged => format!("{} ms", elapsed.as_millis()),
+            Phase::Done { elapsed, .. } => format!("{} · {} ms", row_count(grid.rows() as u64), elapsed.as_millis()),
         }
     }
 
@@ -318,9 +325,36 @@ mod tests {
         feed(&mut exec, &mut grid, vec![cols(), rows(3)]);
         assert!(!exec.pause_at(Some(4)));
         assert!(exec.pause_at(Some(3)));
-        assert!(exec.is_partial() && !exec.is_running());
+        assert!(!exec.is_running());
+        assert!(exec.export_hint().contains("Load all"));
         exec.resume();
         assert!(exec.is_running() && !exec.pause_at(None));
+    }
+
+    #[test]
+    fn a_confirmation_alone_needs_no_results_pane() {
+        let mut exec = Execution::default();
+        assert!(!exec.needs_results(false, true));
+        assert!(!exec.needs_results(true, true));
+        assert!(exec.needs_results(true, false));
+        exec.apply(Event::Done { elapsed: Duration::ZERO, rows: 1 });
+        assert!(exec.needs_results(false, true));
+    }
+
+    #[test]
+    fn one_row_in_each_phase() {
+        let (mut exec, mut grid) = (running(), Arc::default());
+        feed(&mut exec, &mut grid, vec![cols(), rows(1)]);
+        assert_eq!(exec.status(&grid, false), "Running · 1 row");
+        assert!(exec.pause_at(Some(1)));
+        assert_eq!(exec.status(&grid, false), "1 row loaded · more available");
+        exec.resume();
+        exec.apply(Event::Canceled);
+        assert_eq!(exec.status(&grid, false), "Canceled · 1 row kept");
+        assert_eq!(exec.status(&grid, true), "Canceled");
+        let mut exec = running();
+        exec.apply(Event::Done { elapsed: Duration::ZERO, rows: 1 });
+        assert_eq!(exec.status(&ResultSet::default(), false), "1 row affected · 0 ms");
     }
 
     #[test]
@@ -331,14 +365,15 @@ mod tests {
         let Step::Ended { rows, error: None } = exec.apply(Event::Done { elapsed: Duration::from_millis(5), rows: 99 }) else { panic!() };
         assert_eq!(rows, Some(2));
         assert!(exec.is_done());
-        assert_eq!(exec.status(&grid), "2 rows · 5 ms");
+        assert_eq!(exec.status(&grid, true), "5 ms");
+        assert_eq!(exec.status(&grid, false), "2 rows · 5 ms");
         assert!(exec.metrics(&grid).contains("First rows"));
 
         // No result set: the rows affected.
         let mut exec = running();
         let Step::Ended { rows, .. } = exec.apply(Event::Done { elapsed: Duration::ZERO, rows: 7 }) else { panic!() };
         assert_eq!(rows, Some(7));
-        assert_eq!(exec.status(&ResultSet::default()), "Done in 0 ms · 7 rows affected");
+        assert_eq!(exec.status(&ResultSet::default(), false), "7 rows affected · 0 ms");
 
         let mut exec = running();
         let Step::Ended { error: Some(Failure { message, at, code }), .. } = exec.apply(Event::Error { message: "bad".into(), at: Some(3), code: Some("42601".into()) }) else { panic!() };
@@ -348,14 +383,14 @@ mod tests {
         let mut exec = running();
         let after = Duration::from_secs(30);
         let Step::Ended { rows: None, error: Some(Failure { message, at: None, code: None }) } = exec.apply(Event::TimedOut { after }) else { panic!() };
-        assert_eq!((message.as_str(), exec.status(&grid).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
-        assert!(exec.is_partial(), "an export says so");
+        assert_eq!((message.as_str(), exec.status(&grid, false).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
+        assert!(exec.export_hint().contains("Only loaded rows"));
         exec.explain_timeout("Roll back.".into());
         assert_eq!((exec.error(), exec.elapsed(), exec.is_running()), (Some("Roll back."), after, false));
 
         let mut exec = running();
         exec.apply(Event::Canceled);
-        assert!(exec.is_partial() && exec.error().is_none());
-        assert_eq!(Execution::default().status(&ResultSet::default()), "Ready");
+        assert!(exec.export_hint().contains("Only loaded rows") && exec.error().is_none());
+        assert_eq!(Execution::default().status(&ResultSet::default(), false), "Ready");
     }
 }

@@ -240,9 +240,9 @@ impl Session {
     }
 }
 
-const FAILED: &str = "The transaction failed: roll it back first.";
+const FAILED: &str = "Transaction failed. Roll back to continue.";
 /// Added to an error that took the open transaction with it.
-pub const ENDED: &str = "The database rolled back the open transaction too.";
+pub const ENDED: &str = "The entire transaction was rolled back.";
 
 #[cfg(test)]
 mod tests {

@@ -61,8 +61,8 @@ impl QueryView {
             let share = node.self_ms.filter(|_| total > 0.).map_or(0., |t| (t / total).clamp(0., 1.));
             let off = node.misestimate().filter(|m| *m >= Node::MISESTIMATE);
             let rows = node.rows.map(|r| match node.estimated_rows {
-                Some(est) => format!("{} rows (est. {})", fmt_count(r as usize), fmt_count(est as usize)),
-                None => format!("{} rows", fmt_count(r as usize)),
+                Some(est) => format!("{} (est. {})", row_count(r as u64), fmt_count(est as u64)),
+                None => row_count(r as u64),
             });
             div()
                 .id(("plan-step", i))

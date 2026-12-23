@@ -7,6 +7,13 @@ use yadbc_core::{Transaction, TxCommand, TxState};
 
 use super::*;
 
+/// What writes to the browsed table.
+#[derive(Clone, Copy)]
+pub(super) enum Work {
+    Save,
+    Import,
+}
+
 /// What the view keeps about it; the state itself is the session's.
 #[derive(Default)]
 pub(super) struct Tracked {
@@ -17,9 +24,9 @@ pub(super) struct Tracked {
     /// It changed the schema, which other sessions see once it commits.
     schema_changed: bool,
     /// A begin, commit, rollback or reconnect under way.
-    busy: Option<Task<()>>,
-    /// A save or an import, by name: the session is its own until it's done.
-    pub(super) work: Option<&'static str>,
+    pub(super) busy: Option<Task<()>>,
+    /// The session is its own until it's done.
+    pub(super) work: Option<Work>,
     /// Redraws the elapsed time while one is open.
     clock: Option<Task<()>>,
 }
@@ -48,7 +55,7 @@ fn clock(elapsed: Duration) -> String {
 /// What to say once the connection is gone, with `tx` as the session has it.
 fn lost(tx: &Transaction) -> &'static str {
     if tx.state == TxState::Lost {
-        "The connection was lost with a transaction open. The database rolls it back, unless a commit had already reached it: check your data after reconnecting."
+        "Connection lost. Uncommitted changes roll back, but a commit may have succeeded. Reconnect and verify your data."
     } else {
         "The connection was lost."
     }
@@ -63,11 +70,11 @@ fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: b
         TxCommand::Rollback => "roll back",
     };
     match (result, command) {
-        (Err(e), _) if ended => Some(Err(format!("Couldn't {verb}, and the database rolled the transaction back: {e}"))),
+        (Err(e), _) if ended => Some(Err(format!("Couldn't {verb}. The database rolled back the transaction. {e}"))),
         (Err(e), _) => Some(Err(format!("Couldn't {verb}: {e}"))),
         (Ok(()), TxCommand::Begin) => None,
         (Ok(()), TxCommand::Commit) => Some(Ok("Committed.".into())),
-        (Ok(()), TxCommand::Rollback) if stale => Some(Ok("Rolled back. The rows shown are from before that.".into())),
+        (Ok(()), TxCommand::Rollback) if stale => Some(Ok("Rolled back. Displayed rows may be outdated.".into())),
         (Ok(()), TxCommand::Rollback) => Some(Ok("Rolled back.".into())),
     }
 }
@@ -75,18 +82,19 @@ fn outcome(command: TxCommand, result: Result<(), String>, ended: bool, stale: b
 /// What became of a run that timed out, and how to go on. `ended`: the open
 /// transaction is over.
 pub(super) fn after_timeout(tx: &Transaction, ended: bool, ran: Ran, engine: Engine) -> String {
+    let limit = "The limit is under Safety in the connection's settings.";
     let now = match tx.state {
-        TxState::Failed => "The transaction failed with it. Roll it back to go on.",
-        TxState::Open => "The transaction is still open, with everything that finished before. Commit it, or roll it back.",
+        TxState::Failed => "Transaction failed. Roll back to continue.",
+        TxState::Open => "Earlier changes remain uncommitted. Commit or roll back.",
         // SQLite undoes the whole transaction when a write is stopped.
-        _ if ended && ran == Ran::One && engine == Engine::Sqlite => "The database rolled the open transaction back too.",
-        _ if ended => "The open transaction ended during this run, committed or rolled back: check your data.",
-        _ if ran == Ran::Transacting => "This run had a transaction of its own, so some of it may be kept and some not: check your data.",
-        _ if ran == Ran::Several && engine == Engine::Postgres => "Nothing from this run was kept.",
-        _ if ran == Ran::Several => "Statements that finished before that are kept.",
-        _ => "You can run it again.",
+        _ if ended && ran == Ran::One && engine == Engine::Sqlite => "The entire transaction was rolled back.",
+        _ if ended => "Transaction ended. Commit status unknown. Verify your data.",
+        _ if ran == Ran::Transacting => "Some changes may have committed. Verify your data.",
+        _ if ran == Ran::Several && engine == Engine::Postgres => "No changes from this run were committed.",
+        _ if ran == Ran::Several => "Earlier statements took effect.",
+        _ => return limit.into(),
     };
-    format!("{now}\nThe limit is under Safety in the connection's settings.")
+    format!("{now}\n{limit}")
 }
 
 /// What a run consisted of.
@@ -125,10 +133,13 @@ pub(super) enum Engine {
 /// What to say when a `save` or an `import` failed. `closed`: the connection
 /// was lost, so the commit may have arrived; not if it was part of a
 /// transaction, which is lost whole.
-pub(super) fn work_failed(work: &str, error: &str, tx: &Transaction, closed: bool) -> String {
-    let done = if work == "import" { "imported" } else { "saved" };
+pub(super) fn work_failed(work: Work, error: &str, tx: &Transaction, closed: bool) -> String {
+    let done = match work {
+        Work::Save => "saved",
+        Work::Import => "imported",
+    };
     if closed && tx.state != TxState::Lost {
-        format!("The rows may or may not have been {done}: check after reconnecting. {error}")
+        format!("Rows may have been {done}. Reconnect and verify before retrying. {error}")
     } else {
         format!("Nothing {done}: {error}")
     }
@@ -153,9 +164,13 @@ impl QueryView {
     }
 
     /// True, saying so, while a save or an import has the session.
-    pub(super) fn must_wait(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn must_wait(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(work) = self.tx.work {
-            self.notice = Some(Err(format!("Wait for the {work} to finish.")));
+            let name = match work {
+                Work::Save => "save",
+                Work::Import => "import",
+            };
+            self.notice = Some(Err(format!("Wait for the {name} to finish.")));
             cx.notify();
         }
         self.tx.work.is_some()
@@ -175,7 +190,8 @@ impl QueryView {
                 let ended = this.session.transaction().ended_since(&this.tx.seen);
                 this.follow_transaction(false, cx);
                 // A browsed table goes back to what's in the database.
-                let reload = command == TxCommand::Rollback && result.is_ok() && this.browsing.is_some() && !this.has_changes(cx);
+                let rolled_back = command == TxCommand::Rollback && result.is_ok();
+                let reload = (this.run_after.take().is_some() || rolled_back) && this.browsing.is_some() && !this.has_changes(cx);
                 if reload {
                     this.run(Run::Browse, window, cx);
                 }
@@ -239,12 +255,25 @@ impl QueryView {
 
     /// Ends the note about saved rows: whether they're committed yet.
     pub(super) fn saved_where(&self) -> &'static str {
-        if self.session.transaction().is_open() { " in the open transaction, not committed yet." } else { "." }
+        if self.session.transaction().is_open() { " · uncommitted" } else { "." }
     }
 
     /// Whether one is open, or may be, as a run hasn't said yet.
     pub fn has_transaction(&self) -> bool {
         self.session.transaction().may_be_open()
+    }
+
+    pub fn writing(&self) -> bool {
+        self.tx.work.is_some()
+    }
+
+    pub fn closing(&self) -> bool {
+        self.tx.leaving
+    }
+
+    pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.tx.leaving = false;
+        cx.notify();
     }
 
     /// True, saying why in the tab, when closing it would roll back a transaction
@@ -264,7 +293,7 @@ impl QueryView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tx.busy = None;
                 // The rows may be from the transaction that was lost.
-                let reload = result.is_ok() && this.browsing.is_some() && !this.has_changes(cx);
+                let reload = (this.run_after.take().is_some() || result.is_ok()) && this.browsing.is_some() && !this.has_changes(cx);
                 let notice = Some(match result {
                     Ok(session) => {
                         (this.session, this.checker) = (session, None);
@@ -327,15 +356,15 @@ impl QueryView {
                 .map(|bar| match tx.state {
                     TxState::Lost => bar,
                     TxState::AutoCommit | TxState::Manual => {
-                        bar.child(button("begin", "Begin", "Keep the next changes uncommitted until you commit them", TxCommand::Begin, cx))
+                        bar.child(button("begin", "Begin", "Start a transaction", TxCommand::Begin, cx))
                     }
                     TxState::Open => bar
-                        .child(button("commit", "Commit", "Keep the transaction's changes", TxCommand::Commit, cx))
-                        .child(button("rollback", "Roll back", "Undo the transaction's changes", TxCommand::Rollback, cx)),
+                        .child(button("commit", "Commit", "Commit all changes in this transaction", TxCommand::Commit, cx))
+                        .child(button("rollback", "Roll back", "Undo all changes in this transaction", TxCommand::Rollback, cx)),
                     TxState::Failed => bar.child(button(
                         "rollback",
                         "Roll back",
-                        "A statement failed, so the database accepts nothing else in this transaction",
+                        "Roll back the failed transaction to continue",
                         TxCommand::Rollback,
                         cx,
                     )),
@@ -357,8 +386,7 @@ impl QueryView {
             (text, vec![reconnect])
         } else if self.tx.leaving && tx.may_be_open() {
             let stay = Button::new("keep-tab").small().ghost().label("Keep open").on_click(cx.listener(|this, _, _, cx| {
-                this.tx.leaving = false;
-                cx.notify();
+                this.cancel_close(cx);
             }));
             let close = Button::new("abandon-tab")
                 .small()
@@ -366,9 +394,9 @@ impl QueryView {
                 .label("Roll back and close tab")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(TabEvent::Abandon)));
             let text = if tx.is_open() {
-                "A transaction is open in this tab. Commit it to keep its changes; closing the tab rolls it back."
+                "Closing this tab rolls back the transaction. Commit first to keep changes."
             } else {
-                "What's running in this tab may have a transaction open. Closing the tab now would roll it back."
+                "Closing this tab rolls back any open transaction."
             };
             (text, vec![stay, close])
         } else {
@@ -406,24 +434,24 @@ impl QueryView {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
-    use super::{Engine, Ran, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+    use super::{Engine, Ran, Work, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
 
     #[test]
     fn a_timeout_says_how_to_go_on() {
         let tx = |state| Transaction { state, ..Default::default() };
         let auto = tx(TxState::AutoCommit);
-        assert!(after_timeout(&tx(TxState::Failed), false, Ran::Several, Engine::Postgres).contains("Roll it back"));
-        assert!(after_timeout(&tx(TxState::Open), false, Ran::One, Engine::Other).contains("still open"));
-        assert!(after_timeout(&auto, true, Ran::One, Engine::Sqlite).contains("rolled the open transaction back"));
+        assert!(after_timeout(&tx(TxState::Failed), false, Ran::Several, Engine::Postgres).contains("Roll back to continue"));
+        assert!(after_timeout(&tx(TxState::Open), false, Ran::One, Engine::Other).contains("remain uncommitted"));
+        assert!(after_timeout(&auto, true, Ran::One, Engine::Sqlite).contains("entire transaction was rolled back"));
         // `commit; select slow()`: it wasn't rolled back.
         for engine in [Engine::Postgres, Engine::Sqlite, Engine::Other] {
-            assert!(after_timeout(&auto, true, Ran::Transacting, engine).contains("committed or rolled back: check your data"));
+            assert!(after_timeout(&auto, true, Ran::Transacting, engine).contains("Commit status unknown"));
             // `begin; insert …; insert … select slow()`: SQLite undoes both.
-            assert!(after_timeout(&auto, false, Ran::Transacting, engine).contains("check your data"));
+            assert!(after_timeout(&auto, false, Ran::Transacting, engine).contains("Verify your data"));
         }
-        assert!(after_timeout(&auto, false, Ran::Several, Engine::Postgres).starts_with("Nothing from this run was kept"));
-        assert!(after_timeout(&auto, false, Ran::Several, Engine::Other).contains("are kept"));
-        assert!(after_timeout(&auto, false, Ran::One, Engine::Postgres).starts_with("You can run it again."));
+        assert!(after_timeout(&auto, false, Ran::Several, Engine::Postgres).starts_with("No changes from this run were committed"));
+        assert!(after_timeout(&auto, false, Ran::Several, Engine::Other).contains("took effect"));
+        assert!(after_timeout(&auto, false, Ran::One, Engine::Postgres).starts_with("The limit is under Safety"));
         let of = |sql| Ran::of(sql, yadbc_core::Dialect::SQLITE);
         assert_eq!(of("select 1;"), Ran::One);
         assert_eq!(of("insert into t values (1); select 2"), Ran::Several);
@@ -435,9 +463,9 @@ mod tests {
     fn a_save_without_an_answer_isnt_called_unsaved() {
         let auto = Transaction::default();
         let lost = Transaction { state: TxState::Lost, ..Default::default() };
-        assert_eq!(work_failed("save", "bad", &auto, false), "Nothing saved: bad");
-        assert_eq!(work_failed("import", "bad", &auto, true), "The rows may or may not have been imported: check after reconnecting. bad");
-        assert_eq!(work_failed("import", "bad", &lost, true), "Nothing imported: bad", "it went with the transaction");
+        assert_eq!(work_failed(Work::Save, "bad", &auto, false), "Nothing saved: bad");
+        assert_eq!(work_failed(Work::Import, "bad", &auto, true), "Rows may have been imported. Reconnect and verify before retrying. bad");
+        assert_eq!(work_failed(Work::Import, "bad", &lost, true), "Nothing imported: bad", "it went with the transaction");
     }
 
     #[test]
@@ -452,7 +480,7 @@ mod tests {
 
     #[test]
     fn a_lost_connection_says_what_became_of_the_transaction() {
-        assert!(lost(&Transaction { state: TxState::Lost, ..Default::default() }).contains("check your data"));
+        assert!(lost(&Transaction { state: TxState::Lost, ..Default::default() }).contains("verify your data"));
         assert!(!lost(&Transaction::default()).contains("transaction"));
     }
 
@@ -460,9 +488,9 @@ mod tests {
     fn a_failed_commit_says_whether_theres_anything_left() {
         let failed = |ended| outcome(TxCommand::Commit, Err("busy".into()), ended, false).unwrap().unwrap_err();
         assert_eq!(failed(false), "Couldn't commit: busy");
-        assert!(failed(true).contains("rolled the transaction back"));
+        assert!(failed(true).contains("rolled back the transaction"));
         let rolled_back = |stale| outcome(TxCommand::Rollback, Ok(()), true, stale).unwrap().unwrap();
         assert_eq!(rolled_back(false), "Rolled back.");
-        assert!(rolled_back(true).contains("before"));
+        assert!(rolled_back(true).contains("outdated"));
     }
 }

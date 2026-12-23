@@ -28,7 +28,7 @@ pub(crate) fn literal(dialect: Dialect, v: &Value) -> String {
 /// others too: SQLite allows NULL in a key, and any number of rows may share one.
 fn condition(dialect: Dialect, key: &[(String, Value)]) -> Result<String, String> {
     let parts = key.iter().map(|(c, v)| match v {
-        None => Err(format!("A row whose key column “{c}” is NULL can't be updated or deleted here: other rows may have the same key.")),
+        None => Err(format!("Can't update or delete this row. NULL in key column “{c}” may match multiple rows.")),
         Some(v) => Ok(format!("{} = {}", dialect.ident(c), dialect.literal(v))),
     });
     Ok(parts.collect::<Result<Vec<_>, _>>()?.join(" and "))
@@ -181,13 +181,34 @@ mod tests {
         for change in [Change::Delete { key: key.clone() }, Change::Update { key: key.clone(), set: kv(&[("v", Some("new"))]) }] {
             let changes = [insert.clone(), change];
             let error = session.statements("main", "t", &changes).unwrap_err();
-            assert!(error.contains("“b” is NULL"), "{error}");
+            assert!(error.contains("NULL in key column “b”"), "{error}");
             assert_eq!(RT.block_on(session.save("main", "t", &changes)).unwrap_err(), error);
         }
         let s = |v: &str| Some(v.to_string());
         assert_eq!(rows(&session, "select v from t order by v"), [[s("one")], [s("two")]], "nothing was sent");
         RT.block_on(session.save("main", "t", &[insert])).unwrap();
         assert_eq!(rows(&session, "select count(*) from t where b is null"), [[s("3")]]);
+    }
+
+    #[test]
+    fn sqlite_edits_never_go_to_a_temporary_table_of_the_same_name() {
+        let path = std::env::temp_dir().join(format!("yadbc-edit-temp-{}.db", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
+        let made = "(id integer primary key, v text)";
+        rows(&session, &format!("create table t {made}; insert into t values (1, 'saved'); create temp table t {made}; insert into temp.t values (1, 'temporary'); select 1"));
+        RT.block_on(session.save("main", "t", &[Change::Update { key: kv(&[("id", Some("1"))]), set: kv(&[("v", Some("new"))]) }])).unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(rows(&session, "select v from main.t"), [[s("new")]]);
+        assert_eq!(rows(&session, "select v from temp.t"), [[s("temporary")]]);
+        let shown = crate::schema::Browse::new("main", "t").query(&session);
+        assert_eq!(rows(&session, &shown), [[s("1"), s("new")]], "nor are its rows shown");
+        rows(&session, "drop table temp.t; create temp table t (other text); select 1");
+        let columns = RT.block_on(crate::structure::structure(&session, "main", "t")).unwrap().columns;
+        assert_eq!(columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "v"], "nor its columns");
+        assert_eq!(RT.block_on(session.schema()).unwrap()[0].tables[0].columns.len(), 2);
+        drop(session);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -204,7 +225,7 @@ mod tests {
             "create table t (id text primary key, n integer default 7, v text default 'dflt');
              insert into t (id, n, v) values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
-        quoted_names_and_composite_key(&session, "main", "`odd 't`");
+        quoted_names_and_composite_key(&session, "main", "`main`.`odd 't`");
         all_default_row(&session, "main", "integer primary key");
     }
 

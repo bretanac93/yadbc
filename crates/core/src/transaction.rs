@@ -99,7 +99,7 @@ impl Tracker {
 /// What an operation that was canceled returns.
 pub(crate) const CANCELED: &str = "Canceled.";
 /// The transaction that work was meant for is over.
-pub(crate) const GONE: &str = "The transaction this belonged to has ended, so nothing was changed.";
+pub(crate) const GONE: &str = "Transaction ended. No changes were made.";
 
 /// A savepoint around a grid save or a measured plan inside the user's
 /// transaction. Its name is new each time: MySQL replaces one of the same name.
@@ -226,8 +226,8 @@ mod tests {
         assert!(run(a, "select * from nope").is_err());
         if matches!(a, Session::Pg(_)) {
             assert_eq!(state(a), TxState::Failed);
-            assert!(transact(TxCommand::Commit).unwrap_err().contains("roll it back"));
-            assert!(save(&["4"]).unwrap_err().contains("roll it back"));
+            assert!(transact(TxCommand::Commit).unwrap_err().contains("Roll back to continue"));
+            assert!(save(&["4"]).unwrap_err().contains("Roll back to continue"));
             transact(TxCommand::Rollback).unwrap();
         } else {
             assert_eq!(state(a), TxState::Open);
@@ -524,6 +524,33 @@ mod tests {
         // A hash join would take a while to build before the first row.
         let forever = "with recursive g(n) as (select 1 union all select n + 1 from g where n < 1000) select /*+ no_bnl() */ 1 from g a, g b, g c, g d";
         transactions(&session, "yadbc_tx", rows, forever, "select sleep(0.6)");
+
+        // The server only ever says that one is open, not that it's the next one.
+        for next in ["commit and chain", "rollback and chain", "start transaction"] {
+            RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+            let before = session.transaction();
+            run(&session, "select 1").unwrap();
+            assert_eq!(session.transaction(), before);
+            run(&session, next).unwrap();
+            assert_eq!(state(&session), TxState::Open);
+            let late = session.apply_within(vec!["insert into yadbc_tx.t values (900)".into()], before);
+            assert_eq!(RT.block_on(late).unwrap_err(), GONE, "{next}");
+            RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        }
+        // Set beforehand, a plain commit begins the next one too.
+        run(&session, "set completion_type = 'CHAIN'").unwrap();
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        let before = session.transaction();
+        for same in ["savepoint s", "rollback to savepoint s", "select 1 as start"] {
+            run(&session, same).unwrap();
+            assert_eq!(session.transaction(), before, "{same}");
+        }
+        run(&session, "commit").unwrap();
+        assert_eq!(state(&session), TxState::Open);
+        let late = session.apply_within(vec!["insert into yadbc_tx.t values (900)".into()], before);
+        assert_eq!(RT.block_on(late).unwrap_err(), GONE);
+        run(&session, "set completion_type = 'NO_CHAIN'").unwrap();
+        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
 
         // Closing asks while a run may have opened one: known once its statement
         // ends, only suspected inside a procedure.

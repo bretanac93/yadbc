@@ -96,14 +96,6 @@ struct Masking {
 /// A table's column: the table's oid and the column's number.
 type Attribute = (u32, i16);
 
-/// Longest a query waits for the tables to be read again.
-const REFRESH_WITHIN: Duration = Duration::from_secs(10);
-
-/// The same under the session's time `limit`: just past it, so the run then knows it's late.
-fn within(limit: Option<Duration>) -> Duration {
-    limit.map_or(REFRESH_WITHIN, |l| REFRESH_WITHIN.min(l.saturating_add(Duration::from_millis(50))))
-}
-
 const READ_ONLY: &str = "-c default_transaction_read_only=on";
 
 impl Pg {
@@ -252,10 +244,10 @@ impl Pg {
         if !self.masks.is_stale() {
             return;
         }
-        match tokio::time::timeout(within(self.limit), self.refresh_masks()).await {
+        match tokio::time::timeout(mask::refresh_within(self.limit), self.refresh_masks()).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
-            Err(_) => eprintln!("couldn't read the tables to mask in time"),
+            Ok(Err(e)) => eprintln!("Couldn't load masking information: {e}"),
+            Err(_) => eprintln!("Timed out loading masking information."),
         }
     }
 

@@ -264,11 +264,11 @@ impl Render for Palette {
             CommandItem::new().label(label).child(move |_, cx| render_item(&found[i], keys.clone(), cx))
         });
         let (placeholder, label) = match self.mode {
-            Mode::Open => ("Go to a connection, table, script…", "Quick open"),
+            Mode::Open => ("Search connections, tables and scripts…", "Quick open"),
             Mode::Commands => ("Run a command…", "Commands"),
             Mode::Themes => ("Choose a theme…", "Themes"),
         };
-        let empty = if self.loading && self.mode == Mode::Open { "Loading the schema…" } else { "Nothing matches." };
+        let empty = if self.loading && self.mode == Mode::Open { "Loading schema…" } else { "No matches." };
         div()
             .w_full()
             // One Escape closes it, whatever is typed.
@@ -466,10 +466,7 @@ impl Shell {
 
     /// Shows what was picked, over whichever screen is showing.
     fn go_to(&mut self, target: Target, workspace: Option<Entity<Workspace>>, window: &mut Window, cx: &mut Context<Self>) {
-        // As closing Settings does: a theme being tried out goes back.
-        if let Some((settings, _)) = self.settings.take() {
-            settings.update(cx, |s, cx| s.discard(cx));
-        }
+        self.leave_settings(cx);
         if let Target::Saved(id) = target {
             if !matches!(self.screen, Screen::Connections(_)) {
                 self.show_connections(window, cx);

@@ -111,7 +111,7 @@ impl QueryView {
                     .ghost()
                     .icon(IconName::ArrowLeft)
                     .label("Back to grid")
-                    .tooltip("Your edits stay staged (Esc)")
+                    .tooltip("Back to grid without discarding edits (Esc)")
                     .on_click(cx.listener(|this, _, window, cx| this.close_review(window, cx))),
             )
             .child(
@@ -127,11 +127,11 @@ impl QueryView {
                     }),
             )
             .when(review.hidden, |bar| {
-                bar.child(div().id("review-hidden").text_color(cx.theme().muted_foreground).child("Masked values are hidden. Save uses the real ones."))
+                bar.child(div().id("review-hidden").text_color(cx.theme().muted_foreground).child("Masked here. Save uses the real values."))
             })
             .child(match review.hidden {
                 // It would write the placeholder over real values, or find no row.
-                true => Button::new("copy-review").small().ghost().icon(IconName::Copy).disabled(true).tooltip("Can't copy: masked values are hidden").into_any_element(),
+                true => Button::new("copy-review").small().ghost().icon(IconName::Copy).disabled(true).tooltip("Can't copy SQL containing masked values").into_any_element(),
                 false => Clipboard::new("copy-review").small().value(review.sql.clone()).accessibility_label("Copy SQL").tooltip("Copy SQL").into_any_element(),
             })
             .children(self.save_buttons(cx))

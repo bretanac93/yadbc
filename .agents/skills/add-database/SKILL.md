@@ -98,10 +98,10 @@ comment style, a string form, a quote char), teach `scan` and
 ## 5. MCP, docs, bench
 
 - `crates/mcp`: tool descriptions and docs that list databases.
-- `README.md`: title line, features that mention databases (Explain, SSH,
-  sign-in, read-only, certificates, MCP), Layout, Tests (the env var with a
-  docker example). `flake.nix` descriptions.
-- `crates/core/examples/bench.rs`: a run for the new engine, numbers in the README.
+- `README.md`: the title line. `docs/`: features that mention databases (Explain,
+  SSH, sign-in, read-only, certificates, MCP). `CONTRIBUTING.md`: Layout, Tests
+  (the env var with a docker example). `flake.nix` descriptions.
+- `crates/core/examples/bench.rs`: a run for the new engine, numbers in CONTRIBUTING.md.
 
 ## 6. Tests (against the real database)
 

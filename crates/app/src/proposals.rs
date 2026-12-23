@@ -36,12 +36,12 @@ type Saved = Result<Option<(Connection, Access)>, String>;
 /// Why SQL can't be taken from `p`, to run or to edit; None if it can.
 fn closed(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String> {
     match saved {
-        Err(_) => Some("The saved connections couldn't be read, so nothing was done. Try again.".into()),
+        Err(_) => Some("Couldn't read saved connections. Try again.".into()),
         Ok(None) => Some(format!("{} was deleted.", p.name())),
         Ok(Some((_, Access::Disabled))) => Some(format!("Agents are disabled on {}.", p.name())),
         // The id is the same, but the workspace is still on what it was opened from.
         Ok(Some((now, _))) if place.is_some_and(|at| !at.connection.same_target(now)) => {
-            Some(format!("{} is open with its earlier settings. Close it and connect again first.", p.name()))
+            Some(format!("{} is using old settings. Close and reconnect.", p.name()))
         }
         Ok(Some(_)) => None,
     }
@@ -56,7 +56,7 @@ fn refusal(p: &Proposal, saved: &Saved, place: Option<&Place>) -> Option<String>
     // The person runs it, so what agents may do only has to be something.
     let target = p.target.as_ref().filter(|t| access::recheck(t, Access::ReadWrite, saved).is_some());
     let Some(target) = target else {
-        return Some(format!("{} has changed since this was proposed. Open the SQL in the editor to check it.", p.name()));
+        return Some(format!("{} changed after this proposal. Review the SQL in the editor.", p.name()));
     };
     if place.is_none() {
         return Some(format!("Connect to {} first.", p.name()));
@@ -75,15 +75,15 @@ fn wrong_database(p: &Proposal, place: Option<&Place>) -> Option<String> {
         return None;
     }
     Some(match &p.database {
-        Some(d) => format!("This is for the database {d}. Switch {} to it first.", p.name()),
-        None => format!("This is for the database {} connects to. Switch back to it first.", p.name()),
+        Some(d) => format!("Switch {} to database {d} first.", p.name()),
+        None => format!("Switch {} back to its default database.", p.name()),
     })
 }
 
 /// Why what's shown might not be what runs.
 fn unclear(sql: &str, dialect: Dialect) -> Option<String> {
     if !yadbc_sql::parameters(sql, dialect).is_empty() {
-        return Some("This has :name parameters. Open it in the editor to give them values.".into());
+        return Some("Set the :name parameters in the editor first.".into());
     }
     // Some reorder what's shown, some don't show at all, and some look like a
     // line break that ends a comment, but aren't one to the database.
@@ -91,7 +91,7 @@ fn unclear(sql: &str, dialect: Dialect) -> Option<String> {
         use GeneralCategory::{Control, Format, LineSeparator, ParagraphSeparator};
         !matches!(c, '\n' | '\t') && matches!(c.general_category(), Control | Format | LineSeparator | ParagraphSeparator)
     };
-    sql.contains(hides).then(|| "This has invisible characters that can hide what it does. Ask for it again without them.".into())
+    sql.contains(hides).then(|| "Invisible characters may conceal SQL. Request a clean copy.".into())
 }
 
 /// How long to wait before writing an outcome again.
@@ -165,7 +165,7 @@ impl Desk {
             database: None,
             outcome: Outcome::Refused,
             sql: None,
-            error: Some("Agents can't use the connection any more; the SQL was discarded.".into()),
+            error: Some("Agent access revoked. SQL discarded.".into()),
         };
         write(&self.log, &entry);
     }
@@ -177,7 +177,7 @@ impl Desk {
                 Ok(())
             }
             Ok(false) => Err(CHANGED.into()),
-            Err(e) => Err(format!("That couldn't be saved: {e}")),
+            Err(e) => Err(format!("Couldn't save the decision: {e}")),
         }
     }
 
@@ -189,11 +189,11 @@ impl Desk {
     /// Notes that `p` is in the editor, if `put`ting it there worked: else it
     /// still waits. One decided before was a copy, which changes nothing.
     pub fn opened(&self, p: &Proposal, put: Result<(), String>) -> Result<(), String> {
-        put.map_err(|e| format!("It wasn't opened: {e}"))?;
+        put.map_err(|e| format!("Couldn't open the SQL: {e}"))?;
         match self.store.advance(p, State::Opened, None) {
             Ok(true) => note(&self.log, p, Outcome::Opened, None),
             Ok(false) => {}
-            Err(e) => return Err(format!("The SQL is in the editor, but that couldn't be noted, so it still waits here too: {e}")),
+            Err(e) => return Err(format!("SQL opened in the editor. Couldn't update the proposal, so it remains pending. {e}")),
         }
         Ok(())
     }
@@ -206,7 +206,7 @@ impl Desk {
     }
 }
 
-const CHANGED: &str = "This was already decided, or its SQL changed since it was shown.";
+const CHANGED: &str = "Proposal already reviewed or SQL changed.";
 
 /// Writes down what became of approvals, until the desk is gone. One that
 /// can't be written, as when the file is locked, is tried again after a pause
@@ -269,7 +269,7 @@ fn note(log: &Path, p: &Proposal, outcome: Outcome, error: Option<&str>) {
 fn note_refusal(log: &Path, p: &Proposal, refused: &Refused) {
     match refused.named {
         true => note(log, p, Outcome::Refused, Some(&refused.why)),
-        false => note(log, &unnamed(p), Outcome::Refused, Some("Agents can't use the connection any more.")),
+        false => note(log, &unnamed(p), Outcome::Refused, Some("Agents no longer have access to this connection.")),
     }
 }
 
@@ -294,7 +294,7 @@ pub fn approve(desk: &Arc<Desk>, p: &Proposal, place: Option<&Place>, session: R
     }
     let session = session.map_err(|e| {
         note(&desk.log, p, Outcome::Refused, Some("Couldn't connect."));
-        format!("Couldn't connect, so nothing ran: {e}")
+        format!("Couldn't connect. Nothing ran. {e}")
     })?;
     match desk.store.advance(p, State::Approved, None) {
         Ok(true) => {
@@ -302,7 +302,7 @@ pub fn approve(desk: &Arc<Desk>, p: &Proposal, place: Option<&Place>, session: R
             Ok((session, Approved { desk: desk.clone(), proposal: p.clone(), place: place.cloned(), ending: Ending::Unsent }))
         }
         Ok(false) => Err(format!("{CHANGED} Nothing ran.")),
-        Err(e) => Err(format!("The approval couldn't be saved, so nothing ran: {e}")),
+        Err(e) => Err(format!("Couldn't save approval. Nothing ran. {e}")),
     }
 }
 
@@ -396,7 +396,9 @@ impl Approved {
             return Err("Canceled before it ran.".into());
         }
         self.ending = Ending::Sent;
-        let query = session.query(self.proposal.sql.clone());
+        // A script can turn a Postgres or MySQL session's own read-only setting off.
+        let run = if session.is_read_only() { Session::query_read_only } else { Session::query };
+        let query = run(session, self.proposal.sql.clone());
         Ok((self, query))
     }
 
@@ -434,9 +436,9 @@ impl Drop for Approved {
 }
 
 const UNSENT: &str = "It didn't run.";
-const UNCOMMITTED: &str = "Its transaction was still open then: it only counts if you commit it in its tab.";
-const STOPPED: &str = "It was already running, so some of it may have taken effect.";
-const LOST: &str = "Its tab closed before the result came. It may have run.";
+const UNCOMMITTED: &str = "Uncommitted when execution finished. Commit in the query tab to keep changes.";
+const STOPPED: &str = "Canceled during execution. Some changes may have taken effect.";
+const LOST: &str = "Tab closed before the result arrived. SQL may have run.";
 
 #[cfg(test)]
 mod tests {
@@ -485,26 +487,26 @@ mod tests {
         };
         refused(ok(Access::Disabled), Some(&here), "disabled");
         refused(Ok(None), Some(&here), "deleted");
-        refused(Err("line 3: password = …".into()), Some(&here), "couldn't be read");
-        refused(Ok(Some((moved.clone(), writable))), None, "has changed");
-        refused(ok(writable), Some(&place(Connection { read_only: true, ..shop() }, None)), "earlier settings");
+        refused(Err("line 3: password = …".into()), Some(&here), "Couldn't read saved connections");
+        refused(Ok(Some((moved.clone(), writable))), None, "changed after this proposal");
+        refused(ok(writable), Some(&place(Connection { read_only: true, ..shop() }, None)), "old settings");
         // Edited to point elsewhere, with the same id: this workspace is still on the old server.
-        refused(Ok(Some((moved.clone(), writable))), Some(&here), "earlier settings");
-        refused(ok(writable), Some(&place(moved.clone(), None)), "earlier settings");
+        refused(Ok(Some((moved.clone(), writable))), Some(&here), "old settings");
+        refused(ok(writable), Some(&place(moved.clone(), None)), "old settings");
         // Edited, and open again on the new settings: still not where it was proposed for.
-        refused(Ok(Some((moved.clone(), writable))), Some(&place(moved, None)), "has changed");
+        refused(Ok(Some((moved.clone(), writable))), Some(&place(moved, None)), "changed after this proposal");
         refused(ok(writable), None, "Connect to “shop”");
-        refused(ok(writable), Some(&place(shop(), Some("archive"))), "Switch back");
+        refused(ok(writable), Some(&place(shop(), Some("archive"))), "back to its default database");
         let archive = Proposal { database: Some("archive".into()), ..p.clone() };
-        assert!(refusal(&archive, &ok(writable), Some(&here)).unwrap().contains("the database archive"));
+        assert!(refusal(&archive, &ok(writable), Some(&here)).unwrap().contains("to database archive"));
         assert_eq!(refusal(&archive, &ok(writable), Some(&place(shop(), Some("archive")))), None);
         // Renamed, regrouped or given other access: the same place.
         let filed = Connection { name: "Shop".into(), group: Some("g".into()), agents: Some(Access::Scratchpad), ..shop() };
         assert_eq!(refusal(&p, &Ok(Some((filed, writable))), Some(&here)), None);
         // A column masked since counts as an edit: it changes what a run shows.
         let masked = Connection { masks: yadbc_core::mask::parse("email").unwrap(), ..shop() };
-        refused(Ok(Some((masked.clone(), writable))), Some(&here), "earlier settings");
-        refused(Ok(Some((masked.clone(), writable))), Some(&place(masked, None)), "has changed");
+        refused(Ok(Some((masked.clone(), writable))), Some(&here), "old settings");
+        refused(Ok(Some((masked.clone(), writable))), Some(&place(masked, None)), "changed after this proposal");
         // An older server's note doesn't say what it was for.
         assert!(refusal(&Proposal { target: None, ..p }, &ok(writable), Some(&here)).is_some());
     }
@@ -516,7 +518,7 @@ mod tests {
         assert!(run("delete from t where id = :id").unwrap().contains(":name"));
         let hidden = [0..=8, 0x0b..=0x1f, 0x7f..=0x9f, 0xad..=0xad, 0x61c..=0x61c, 0x200b..=0x200f, 0x2028..=0x202e, 0x2060..=0x2064, 0x2066..=0x2069, 0xfeff..=0xfeff];
         for c in hidden.into_iter().flatten().filter_map(char::from_u32) {
-            assert!(run(&format!("select 1 -- x{c} y")).unwrap().contains("invisible"), "{c:?}");
+            assert!(run(&format!("select 1 -- x{c} y")).unwrap().contains("Invisible"), "{c:?}");
         }
     }
 
@@ -527,7 +529,7 @@ mod tests {
         let saved = Ok(Some((moved.clone(), Access::Scratchpad)));
         assert_eq!(open_refusal(&p, &saved, None), None, "closed: its script");
         assert_eq!(open_refusal(&p, &saved, Some(&place(moved.clone(), None))), None);
-        assert!(open_refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("earlier settings"));
+        assert!(open_refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("old settings"));
         assert!(open_refusal(&p, &saved, Some(&place(moved, Some("archive")))).is_some());
         assert!(open_refusal(&Proposal { database: Some("archive".into()), ..p.clone() }, &saved, None).is_some());
         assert!(open_refusal(&p, &Ok(Some((shop(), Access::Disabled))), None).is_some());
@@ -637,7 +639,7 @@ mod tests {
         let files = Files::new("once");
         let p = files.propose("1", "delete from t where a = 1");
         let approved = files.approve(&p, Ok(files.session())).unwrap();
-        assert!(files.approve(&p, Ok(files.session())).err().unwrap().contains("already decided"), "a second click");
+        assert!(files.approve(&p, Ok(files.session())).err().unwrap().contains("already reviewed"), "a second click");
         // Nothing the tab holds by now gets a say: `send` takes no SQL.
         finish(approved.send(&files.session(), &Dispatch::default()).unwrap());
         assert_eq!((files.state(&p).0, files.rows()), (State::Succeeded, 2));
@@ -647,11 +649,29 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_never_writes_through_a_read_only_connection() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let connect = |url: &str| Session::Pg(gpui_kit::block_on(yadbc_core::Pg::connect_url(url)).unwrap());
+        let (writer, reader) = (connect(&url), connect(&format!("{url}?options=-c%20default_transaction_read_only%3Don")));
+        let rows = || {
+            let rs = gpui_kit::block_on(yadbc_core::schema::collect(writer.query("select count(*) from yadbc_approved".into()))).unwrap();
+            rs.get(0, 0).unwrap().to_string()
+        };
+        gpui_kit::block_on(yadbc_core::schema::collect(writer.query("drop table if exists yadbc_approved; create table yadbc_approved (a int)".into()))).unwrap();
+        assert!(reader.is_read_only());
+        let files = Files::new("read-only");
+        let p = files.propose("1", "begin read write; insert into yadbc_approved values (1); commit");
+        let approved = files.approve(&p, Ok(reader.clone())).unwrap();
+        finish(approved.send(&reader, &Dispatch::default()).unwrap());
+        assert_eq!((files.state(&p).0, rows().as_str()), (State::Failed, "0"));
+    }
+
+    #[test]
     fn only_the_sql_on_screen_is_approved() {
         let files = Files::new("shown");
         let p = files.propose("1", "delete from t");
         let shown = Proposal { sql: "select 1".into(), ..p.clone() };
-        assert!(files.approve(&shown, Ok(files.session())).err().unwrap().contains("changed since it was shown"));
+        assert!(files.approve(&shown, Ok(files.session())).err().unwrap().contains("SQL changed"));
         assert_eq!((files.state(&p).0, files.rows()), (State::Pending, 3));
     }
 
@@ -664,7 +684,7 @@ mod tests {
         type Change<'a> = (&'a str, &'a dyn Fn(&Files), &'a str);
         let changes: [Change; 3] = [
             ("disabled", &|f| f.access("disabled"), "disabled"),
-            ("moved", &moved, "earlier settings"),
+            ("moved", &moved, "old settings"),
             ("deleted", &|f| std::fs::write(&f.connections, "").unwrap(), "deleted"),
         ];
         for (name, change, why) in changes {
@@ -778,8 +798,9 @@ mod tests {
     #[test]
     fn a_run_canceled_too_late_is_not_said_to_have_done_nothing() {
         let files = Files::new("cancel-half");
-        // Each statement is saved by itself, so the first one stays.
-        let p = files.propose("1", "delete from t where a = 1; insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select x from c");
+        // Each statement is saved by itself, so the first one stays. The second adds a
+        // single row, late: with many, SQLite's cache fills and locks out `rows`.
+        let p = files.propose("1", "delete from t where a = 1; insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select max(x) from c");
         let (approved, query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
         for _ in 0..500 {
             if files.rows() == 2 {
@@ -801,8 +822,8 @@ mod tests {
         let p = proposal("select 1");
         for stricter in [Connection { confirm: Confirm::Writes, ..shop() }, Connection { timeout: NonZeroU32::new(5), ..shop() }] {
             let saved = Ok(Some((stricter.clone(), Access::Scratchpad)));
-            assert!(refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("earlier settings"));
-            assert!(refusal(&p, &saved, Some(&place(stricter.clone(), None))).unwrap().contains("has changed"));
+            assert!(refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("old settings"));
+            assert!(refusal(&p, &saved, Some(&place(stricter.clone(), None))).unwrap().contains("changed after this proposal"));
             let again = Proposal { target: Some(stricter.clone()), ..p.clone() };
             assert_eq!(refusal(&again, &saved, Some(&place(stricter, None))), None);
         }
@@ -812,7 +833,7 @@ mod tests {
     fn an_end_says_whether_it_may_count() {
         let files = Files::new("ends");
         let ends = [
-            (Ended::Done { open: true }, State::Succeeded, "only counts if you commit", "commit"),
+            (Ended::Done { open: true }, State::Succeeded, "Uncommitted when execution finished", "Commit in the query tab"),
             (Ended::TimedOut("Timed out after 2 s: hunter2"), State::Failed, "after 2 s", "Timed out."),
             (Ended::failed("closed: hunter2", None, true), State::Interrupted, "closed", "It may have run."),
             // The server closed it, but said why first.

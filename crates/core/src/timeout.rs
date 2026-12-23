@@ -124,7 +124,7 @@ impl std::fmt::Display for Late {
                 if let Some(limit) = limit {
                     write!(f, "{} ", Late::Stopped(*limit))?;
                 }
-                f.write_str("The database didn't answer, so its connection was closed: the run may or may not have taken effect.")
+                f.write_str("Database unresponsive. Connection closed. Changes may have taken effect.")
             }
         }
     }
@@ -354,6 +354,9 @@ mod tests {
         // As a subquery, for `insert into t select`.
         let slow = format!("select count(*) from ({})", ENDLESS.replace("{N}", "1000000000000"));
         timeouts(&session, "t", &slow, &count("3000000"), &ENDLESS.replace("{N}", "1000000000000"));
+        // Approved SQL runs read-only, in a session of its own.
+        let approved = session.clone().with_timeout(Some(LIMIT)).query_read_only(slow);
+        assert_eq!(RT.block_on(collect(approved)).err().as_deref(), Some(LATE));
         drop(session);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -570,7 +573,7 @@ mod tests {
             };
             *proxy.freeze_at.lock().unwrap() = None;
             let error = error.unwrap();
-            assert!(error.contains("may or may not have taken effect"), "{during:?}: {error}");
+            assert!(error.contains("Changes may have taken effect"), "{during:?}: {error}");
             assert_eq!((session.is_closed(), session.transaction().state), (true, TxState::Lost), "{during:?}");
             assert!(run(&session, "select 1").is_err(), "it doesn't wait for an answer");
             proxy.frozen.store(false, Ordering::Relaxed);

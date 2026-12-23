@@ -1,7 +1,7 @@
 # Working on yadbc
 
 A native SQL client in Rust on GPUI. Query and grid speed come first. Crates are
-described in the [README](README.md#layout), releases in
+described in the [CONTRIBUTING.md](CONTRIBUTING.md#layout), releases in
 [CONTRIBUTING.md](CONTRIBUTING.md#releasing).
 
 ## Commands

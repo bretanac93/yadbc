@@ -16,6 +16,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use yadbc_core::access::Access;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
 use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs, TextRendering};
@@ -101,7 +102,7 @@ impl Focusable for SettingsView {
 
 impl SettingsView {
     pub fn new(history: Option<Arc<History>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search the SQL"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search history"));
         let _subscription = cx.subscribe(&search, |this, _, ev, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.reload(cx);
@@ -277,7 +278,7 @@ impl SettingsView {
     /// `themes`: the names to choose from, besides following the system.
     fn general(view: Entity<Self>, themes: Vec<SharedString>) -> SettingPage {
         let theme = SettingField::scrollable_dropdown(
-            std::iter::once(("".into(), "System light or dark".into()))
+            std::iter::once(("".into(), "System".into()))
                 .chain(themes.into_iter().map(|n| (n.clone(), n)))
                 .collect(),
             {
@@ -330,14 +331,14 @@ impl SettingsView {
             .group(
                 SettingGroup::new()
                     .title("Appearance")
-                    .item(SettingItem::new("Theme", theme).description("System follows the desktop's light or dark mode."))
+                    .item(SettingItem::new("Theme", theme))
                     .item(preview),
             )
-            .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, insert and visual modes in the SQL editor.")))
+            .group(SettingGroup::new().title("Editor").item(SettingItem::new("Vim keys", vim).description("Normal, Insert and Visual modes")))
             .group(
                 SettingGroup::new().title("Updates").item(
                     SettingItem::new("Check for updates", updates)
-                        .description("Asks GitHub for the latest release at start and once a day, and offers it."),
+                        .description("Checks GitHub at startup and daily."),
                 ),
             )
     }
@@ -478,9 +479,9 @@ impl SettingsView {
                 let view = permissions.clone();
                 let selected = view.read(cx).draft.agents;
                 let modes = [
-                    (Guard::Strict, "Scratchpad only", "Review and run all SQL yourself"),
-                    (Guard::Reads, "Read only", "Agents can run reads. Review writes in the scratchpad"),
-                    (Guard::Off, "Read and write", "Allow writes and schema changes on writable connections"),
+                    (Guard::Strict, Access::Scratchpad.label(), "Only you can run SQL"),
+                    (Guard::Reads, Access::ReadOnly.label(), "Agents can read. Writes need your approval."),
+                    (Guard::Off, Access::ReadWrite.label(), "Agents can write and change schemas on writable connections"),
                 ];
                 v_flex()
                     .gap_2()
@@ -495,7 +496,7 @@ impl SettingsView {
                     )
                     .when(selected == Guard::Off, |d| {
                         d.child(div().text_sm().text_color(cx.theme().danger)
-                            .child("Writes take effect immediately. Use only with disposable databases."))
+                            .child(crate::connection_form::WRITE_WARNING))
                     })
             })))
             .group(SettingGroup::new().title("Clients").item(SettingItem::render(move |_, _, cx| render_clients(&clients, cx))))
@@ -507,7 +508,7 @@ impl SettingsView {
                     .child(v.render_filters(&view, cx))
                     .child(v.render_activity(cx))
                     .child(div().text_xs().text_color(cx.theme().foreground.opacity(0.75)).child(
-                        "Clients name themselves; yadbc doesn't verify it. Text values, comments, passwords and anything a database error quotes are left out.",
+                        "Client names are unverified. Logs omit text values, comments, passwords and quoted database error details.",
                     ))
                     .into_any_element()
             })))
@@ -593,7 +594,7 @@ impl SettingsView {
             .text_xs()
             .line_height(px(18.))
             .when(shown.is_empty(), |d| {
-                d.text_color(dim).child(if self.mcp_log.is_empty() { "No activity yet." } else { "Nothing matches these filters." })
+                d.text_color(dim).child(if self.mcp_log.is_empty() { "No activity yet." } else { "No matching activity." })
             })
             .children(shown.into_iter().map(|(time, line)| {
                 let (line, client) = activity_line(*time, line);
@@ -608,14 +609,14 @@ impl SettingsView {
 
     fn history_page(view: Entity<Self>) -> SettingPage {
         SettingPage::new("Query history")
-            .description("Statements run from the editor, on every connection. Click one to copy it.")
+            .description("All connections. Click a statement to copy it.")
             .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| view.read(cx).render_history(cx))))
     }
 
     fn app_log_page(view: Entity<Self>) -> SettingPage {
         SettingPage::new("App log")
             .title_suffix(|_, _| log_folder("app"))
-            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| render_log(&view.read(cx).app_log, "Nothing logged.", cx))))
+            .group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| render_log(&view.read(cx).app_log, "No log entries.", cx))))
     }
 
     fn render_history(&self, cx: &App) -> AnyElement {
@@ -625,13 +626,13 @@ impl SettingsView {
         let now = history::now();
         let list = match &self.entries {
             Err(e) => div().text_color(danger).child(format!("Couldn't read the history: {e}")).into_any_element(),
-            Ok(entries) if entries.is_empty() => div().text_color(muted).child("Nothing yet.").into_any_element(),
+            Ok(entries) if entries.is_empty() => div().text_color(muted).child("No queries yet.").into_any_element(),
             Ok(entries) => v_flex()
                 .children(entries.iter().enumerate().map(|(i, (conn, e))| {
                     let first: String = e.sql.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(160).collect();
                     let outcome = match (&e.error, e.rows) {
                         (Some(err), _) => err.lines().next().unwrap_or("").to_string(),
-                        (None, Some(rows)) => format!("{rows} {}", if rows == 1 { "row" } else { "rows" }),
+                        (None, Some(rows)) => yadbc_core::row_count(rows),
                         (None, None) => "Canceled".into(),
                     };
                     let name = self.names.get(conn).map_or(conn.as_str(), String::as_str);
@@ -733,7 +734,7 @@ fn render_clients(view: &Entity<SettingsView>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (muted, danger) = (theme.foreground.opacity(0.75), theme.danger);
     let Some(program) = v.program.clone() else {
-        return div().text_color(danger).child("Cannot locate the yadbc executable.").into_any_element();
+        return div().text_color(danger).child("Couldn't find the yadbc executable.").into_any_element();
     };
     let now = history::now();
     v_flex()
@@ -744,7 +745,7 @@ fn render_clients(view: &Entity<SettingsView>, cx: &App) -> AnyElement {
                 Status::Absent => ("Not detected".to_string(), None),
                 Status::NotInstalled => ("Not configured".to_string(), Some(("Install", true))),
                 Status::Installed => ("Configured".to_string(), Some(("Remove", false))),
-                Status::Elsewhere(other) => (format!("Points at {other}"), Some(("Update", true))),
+                Status::Elsewhere(other) => (format!("Uses {other}"), Some(("Update", true))),
             };
             let used = last_used(client, &v.mcp_log).map(|t| format!(" · last used {}", ago(now.saturating_sub(t)))).unwrap_or_default();
             let error = v.client_error.as_ref().filter(|(c, _)| *c == client).map(|(_, e)| e.clone());
@@ -840,7 +841,7 @@ impl Render for SettingsView {
                     // Only while there's something to save.
                     .when(self.draft != self.saved, |bar| {
                         let (color, message) = if self.save_failed {
-                            (cx.theme().danger, "Save failed. See app log.")
+                            (cx.theme().danger, "Couldn't save settings. See App log.")
                         } else {
                             (cx.theme().foreground.opacity(0.75), "Unsaved changes")
                         };

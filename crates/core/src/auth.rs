@@ -30,7 +30,7 @@ pub fn run_password_command(command: &str) -> Result<String, String> {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Password command failed ({}): {}", out.status, err.trim()));
     }
-    let password = String::from_utf8(out.stdout).map_err(|_| "Password command printed something that isn't text.".to_string())?;
+    let password = String::from_utf8(out.stdout).map_err(|_| "Password command returned invalid text.".to_string())?;
     let password = password.strip_suffix('\n').map(|p| p.strip_suffix('\r').unwrap_or(p)).unwrap_or(&password);
     if password.is_empty() {
         return Err("Password command printed nothing.".into());
