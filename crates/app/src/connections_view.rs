@@ -848,7 +848,7 @@ impl Render for ConnectionsView {
                         _ if agents == Access::Scratchpad.label() => "Agents see its tables. You review and run all SQL.",
                         _ if writes && read_only => "This connection is read-only, so agents can only read.",
                         _ if writes => "Writes take effect immediately. Use only with disposable databases.",
-                        _ => "Agents can run reads. You review writes in the scratchpad.",
+                        _ => "Agents can run reads. You review the writes they propose.",
                     };
                     Form::new()
                         .child(

@@ -45,6 +45,7 @@ mod structure;
 mod transaction;
 
 use browsing::Browsing;
+use transaction::Work;
 use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
 use execution::{Failure, Execution, Step};
@@ -582,7 +583,7 @@ impl QueryView {
     /// Like [`Self::explain`]. `confirmed` is the statement the user agreed to.
     fn explain_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
-        if self.running() || self.exec.is_paused() || self.unsaved(cx) {
+        if self.running() || self.tx.busy.is_some() || self.exec.is_paused() || self.unsaved(cx) {
             return;
         }
         let Some((sql, _)) = self.editor_sql(true, cx) else { return };
@@ -615,7 +616,7 @@ impl QueryView {
     }
 
     /// Like [`Self::run`]. `confirmed` is the SQL the user agreed to, as it's
-    /// sent; if what would run now is anything else, it asks again.
+    /// sent; if what would run now is anything else, nothing runs.
     fn run_confirmed(&mut self, what: Run, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
         if self.exec.is_paused() {
@@ -628,7 +629,7 @@ impl QueryView {
         if let Run::Transact(command) = what {
             return self.transact(command, window, cx);
         }
-        if self.running() || self.unsaved(cx) {
+        if self.running() || self.tx.busy.is_some() || self.unsaved(cx) {
             return;
         }
         self.notice = None;
@@ -639,6 +640,10 @@ impl QueryView {
         let sql = match (what, &browse) {
             (Run::Browse, Some(b)) => {
                 let sql = b.query(&self.session);
+                if let Some(refusal) = Browsing::refusal(&sql, self.session.dialect()) {
+                    self.notice = Some(Err(refusal.into()));
+                    return cx.notify();
+                }
                 // Show what runs, so it can be tweaked and rerun by hand.
                 self.editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
                 self.sql_start = 0;
@@ -657,6 +662,10 @@ impl QueryView {
             Some(sql) => sql,
             None => return,
         };
+        if confirmed.is_some_and(|agreed| agreed != sql) {
+            self.notice = Some(Err("The SQL changed since you were asked, so nothing ran. Run it again.".into()));
+            return cx.notify();
+        }
         // A browsed table's filter is typed by hand, so it's checked too.
         if confirmed != Some(sql.as_str())
             && let Some(caution) = self.caution(&sql)
@@ -807,7 +816,7 @@ impl QueryView {
                     cx.notify();
                     return None;
                 }
-                this.tx.work = Some("import");
+                this.tx.work = Some(Work::Import);
                 this.notice = Some(Ok("Importing…".into()));
                 cx.notify();
                 Some(this.session.transaction())
@@ -851,7 +860,7 @@ impl QueryView {
 
     fn import(&mut self, import: Import, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        self.tx.work = Some("import");
+        self.tx.work = Some(Work::Import);
         self.notice = Some(Ok("Importing…".into()));
         self._export = Some(cx.spawn_in(window, async move |this, cx| {
             let Import { table, path, rows, statements, within, .. } = import;
@@ -865,7 +874,7 @@ impl QueryView {
                 }
                 this.notice = Some(match result {
                     Ok(()) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
-                    Err(e) => Err(transaction::work_failed("import", &e, &this.session.transaction(), this.session.is_closed())),
+                    Err(e) => Err(transaction::work_failed(Work::Import, &e, &this.session.transaction(), this.session.is_closed())),
                 });
                 cx.notify();
             });

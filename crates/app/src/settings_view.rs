@@ -16,6 +16,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use yadbc_core::access::Access;
 use yadbc_core::clients::{Client, Places, Status};
 use yadbc_core::history::{self, Entry, History};
 use yadbc_core::settings::{self, FontChoice, Fonts, Guard, Settings as Prefs, TextRendering};
@@ -478,9 +479,9 @@ impl SettingsView {
                 let view = permissions.clone();
                 let selected = view.read(cx).draft.agents;
                 let modes = [
-                    (Guard::Strict, "Scratchpad only", "Review and run all SQL yourself"),
-                    (Guard::Reads, "Read only", "Agents can run reads. Review writes in the scratchpad"),
-                    (Guard::Off, "Read and write", "Allow writes and schema changes on writable connections"),
+                    (Guard::Strict, Access::Scratchpad.label(), "Review and run all SQL yourself"),
+                    (Guard::Reads, Access::ReadOnly.label(), "Agents can run reads. You review the writes they propose"),
+                    (Guard::Off, Access::ReadWrite.label(), "Allow writes and schema changes on writable connections"),
                 ];
                 v_flex()
                     .gap_2()

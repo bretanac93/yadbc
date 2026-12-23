@@ -524,10 +524,17 @@ impl Shell {
         let held = self.open.iter().position(|o| o.workspace.update(cx, |w, cx| w.show_unfinished(window, cx)));
         self.quit_held = held.is_some();
         if let Some(ix) = held {
-            self.settings = None;
+            self.leave_settings(cx);
             self.activate(ix, window, cx);
         }
         held.is_none()
+    }
+
+    /// Closes Settings to show something else: a theme being tried out goes back.
+    fn leave_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some((settings, _)) = self.settings.take() {
+            settings.update(cx, |s, cx| s.discard(cx));
+        }
     }
 
     fn index_of(&self, workspace: &Entity<Workspace>) -> Option<usize> {

@@ -7,6 +7,13 @@ use yadbc_core::{Transaction, TxCommand, TxState};
 
 use super::*;
 
+/// What writes to the browsed table.
+#[derive(Clone, Copy)]
+pub(super) enum Work {
+    Save,
+    Import,
+}
+
 /// What the view keeps about it; the state itself is the session's.
 #[derive(Default)]
 pub(super) struct Tracked {
@@ -17,9 +24,9 @@ pub(super) struct Tracked {
     /// It changed the schema, which other sessions see once it commits.
     schema_changed: bool,
     /// A begin, commit, rollback or reconnect under way.
-    busy: Option<Task<()>>,
-    /// A save or an import, by name: the session is its own until it's done.
-    pub(super) work: Option<&'static str>,
+    pub(super) busy: Option<Task<()>>,
+    /// The session is its own until it's done.
+    pub(super) work: Option<Work>,
     /// Redraws the elapsed time while one is open.
     clock: Option<Task<()>>,
 }
@@ -125,8 +132,11 @@ pub(super) enum Engine {
 /// What to say when a `save` or an `import` failed. `closed`: the connection
 /// was lost, so the commit may have arrived; not if it was part of a
 /// transaction, which is lost whole.
-pub(super) fn work_failed(work: &str, error: &str, tx: &Transaction, closed: bool) -> String {
-    let done = if work == "import" { "imported" } else { "saved" };
+pub(super) fn work_failed(work: Work, error: &str, tx: &Transaction, closed: bool) -> String {
+    let done = match work {
+        Work::Save => "saved",
+        Work::Import => "imported",
+    };
     if closed && tx.state != TxState::Lost {
         format!("The rows may or may not have been {done}: check after reconnecting. {error}")
     } else {
@@ -155,7 +165,11 @@ impl QueryView {
     /// True, saying so, while a save or an import has the session.
     pub(super) fn must_wait(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(work) = self.tx.work {
-            self.notice = Some(Err(format!("Wait for the {work} to finish.")));
+            let name = match work {
+                Work::Save => "save",
+                Work::Import => "import",
+            };
+            self.notice = Some(Err(format!("Wait for the {name} to finish.")));
             cx.notify();
         }
         self.tx.work.is_some()
@@ -406,7 +420,7 @@ impl QueryView {
 #[cfg(test)]
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
-    use super::{Engine, Ran, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+    use super::{Engine, Ran, Work, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
 
     #[test]
     fn a_timeout_says_how_to_go_on() {
@@ -435,9 +449,9 @@ mod tests {
     fn a_save_without_an_answer_isnt_called_unsaved() {
         let auto = Transaction::default();
         let lost = Transaction { state: TxState::Lost, ..Default::default() };
-        assert_eq!(work_failed("save", "bad", &auto, false), "Nothing saved: bad");
-        assert_eq!(work_failed("import", "bad", &auto, true), "The rows may or may not have been imported: check after reconnecting. bad");
-        assert_eq!(work_failed("import", "bad", &lost, true), "Nothing imported: bad", "it went with the transaction");
+        assert_eq!(work_failed(Work::Save, "bad", &auto, false), "Nothing saved: bad");
+        assert_eq!(work_failed(Work::Import, "bad", &auto, true), "The rows may or may not have been imported: check after reconnecting. bad");
+        assert_eq!(work_failed(Work::Import, "bad", &lost, true), "Nothing imported: bad", "it went with the transaction");
     }
 
     #[test]

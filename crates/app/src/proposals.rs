@@ -396,7 +396,9 @@ impl Approved {
             return Err("Canceled before it ran.".into());
         }
         self.ending = Ending::Sent;
-        let query = session.query(self.proposal.sql.clone());
+        // A script can turn a Postgres or MySQL session's own read-only setting off.
+        let run = if session.is_read_only() { Session::query_read_only } else { Session::query };
+        let query = run(session, self.proposal.sql.clone());
         Ok((self, query))
     }
 
@@ -644,6 +646,24 @@ mod tests {
         assert!(files.approve(&p, Ok(files.session())).is_err());
         assert!(files.desk.decline(&p).is_err());
         assert_eq!(files.outcomes(2), [Outcome::Approved, Outcome::Succeeded]);
+    }
+
+    #[test]
+    fn an_approval_never_writes_through_a_read_only_connection() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let connect = |url: &str| Session::Pg(gpui_kit::block_on(yadbc_core::Pg::connect_url(url)).unwrap());
+        let (writer, reader) = (connect(&url), connect(&format!("{url}?options=-c%20default_transaction_read_only%3Don")));
+        let rows = || {
+            let rs = gpui_kit::block_on(yadbc_core::schema::collect(writer.query("select count(*) from yadbc_approved".into()))).unwrap();
+            rs.get(0, 0).unwrap().to_string()
+        };
+        gpui_kit::block_on(yadbc_core::schema::collect(writer.query("drop table if exists yadbc_approved; create table yadbc_approved (a int)".into()))).unwrap();
+        assert!(reader.is_read_only());
+        let files = Files::new("read-only");
+        let p = files.propose("1", "begin read write; insert into yadbc_approved values (1); commit");
+        let approved = files.approve(&p, Ok(reader.clone())).unwrap();
+        finish(approved.send(&reader, &Dispatch::default()).unwrap());
+        assert_eq!((files.state(&p).0, rows().as_str()), (State::Failed, "0"));
     }
 
     #[test]

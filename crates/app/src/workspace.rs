@@ -267,7 +267,10 @@ impl Workspace {
             TabEvent::Saved => this.reload_scripts(cx),
             TabEvent::OpenSql(sql) => this.open(vec![Opening::Query { sql: sql.clone(), run: false }], window, cx),
             TabEvent::Abandon => {
-                if let Some(ix) = this.tabs.iter().position(|t| t == tab) {
+                // Rolling back was agreed to, not losing edits still to be saved.
+                if let Some(ix) = this.tabs.iter().position(|t| t == tab)
+                    && !tab.update(cx, |t, cx| t.unsaved(cx))
+                {
                     this.drop_tab(ix, window, cx);
                 }
             }

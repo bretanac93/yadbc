@@ -466,10 +466,7 @@ impl Shell {
 
     /// Shows what was picked, over whichever screen is showing.
     fn go_to(&mut self, target: Target, workspace: Option<Entity<Workspace>>, window: &mut Window, cx: &mut Context<Self>) {
-        // As closing Settings does: a theme being tried out goes back.
-        if let Some((settings, _)) = self.settings.take() {
-            settings.update(cx, |s, cx| s.discard(cx));
-        }
+        self.leave_settings(cx);
         if let Target::Saved(id) = target {
             if !matches!(self.screen, Screen::Connections(_)) {
                 self.show_connections(window, cx);

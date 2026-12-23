@@ -164,7 +164,7 @@ impl QueryView {
     /// edits make any other now, it asks again.
     pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
-        if self.must_wait(cx) {
+        if self.tx.busy.is_some() || self.must_wait(cx) {
             return;
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
@@ -197,7 +197,7 @@ impl QueryView {
         let count = changes.len();
         let session = self.session.clone();
         self.notice = Some(Ok("Saving…".into()));
-        self.tx.work = Some("save");
+        self.tx.work = Some(Work::Save);
         self._saving = Some(cx.spawn_in(window, async move |this, cx| {
             let result = session.save(&schema, &table, &changes).await;
             let _ = this.update_in(cx, |this, window, cx| match (this.tx.work.take(), result).1 {
@@ -214,7 +214,7 @@ impl QueryView {
                 Err(e) => {
                     this.table.update(cx, |t, _| t.delegate_mut().changes.save_failed());
                     this.follow_transaction(false, cx);
-                    this.notice = Some(Err(transaction::work_failed("save", &e, &this.session.transaction(), this.session.is_closed())));
+                    this.notice = Some(Err(transaction::work_failed(Work::Save, &e, &this.session.transaction(), this.session.is_closed())));
                     cx.notify();
                 }
             });

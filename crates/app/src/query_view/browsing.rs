@@ -45,6 +45,13 @@ impl Browsing {
         self.browse.order.clone()
     }
 
+    /// Why `sql`, this page's query, can't run: the rows shown would be another
+    /// query's, while edits and imports still go to this table.
+    pub fn refusal(sql: &str, dialect: yadbc_core::Dialect) -> Option<&'static str> {
+        (!yadbc_sql::is_one_select(sql, dialect))
+            .then_some("The filter has to be one condition, without a second query. Run anything else from the editor.")
+    }
+
     /// Whether the filter box's new `value` runs: on Enter, or right away
     /// when it's cleared of a filter in use.
     pub fn filter_applies(&self, enter: bool, value: &str) -> bool {
@@ -70,6 +77,17 @@ pub(super) fn changed_widths(old: &[Pixels], new: &[Pixels], columns: &[String])
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_filter_never_shows_another_querys_rows() {
+        let refused = |filter: &str| Browsing::refusal(&format!("select * from \"t\"\nwhere {filter}\n limit 1000"), yadbc_core::Dialect::POSTGRES).is_some();
+        assert!(refused("id = 1; select * from other"));
+        assert!(refused("1 = 1; insert into audit values ('again'); select 1"));
+        assert!(refused("1 = 0 union all select * from other"));
+        for fine in ["id = 1", "name = 'a; b union c'", "id in (select 1 union select 2)", "id > 1 order by name", "id = 1 -- ; select 2"] {
+            assert!(!refused(fine), "{fine}");
+        }
+    }
+
     use gpui_kit::px;
 
     use super::*;
