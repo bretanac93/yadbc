@@ -245,6 +245,15 @@ impl Grid {
         }
     }
 
+    /// Before another run: keeps the arrangements of `exec`'s results, also of
+    /// those not shown in it, and forgets those of the runs before.
+    pub(super) fn end_run(&mut self, exec: &Execution) {
+        self.keep_arrangement();
+        self.rerun = (!self.rs.columns.is_empty()).then_some(self.shown);
+        let rs = &self.rs;
+        self.arranged.retain(|&i, (names, _)| exec.columns(i, rs) == Some(&names[..]));
+    }
+
     /// Arranges the columns of the result just shown, and gives what stays
     /// selected of `selection`. A browsed table has its `saved` layout; another
     /// result has the arrangement it had, in this run or the one before, if it
@@ -523,24 +532,60 @@ mod tests {
         assert_eq!(row.again(&Columns::all(2), &names(&["id", "name"])), TableSelection::Row(4));
     }
 
-    /// Runs statements giving `results`, by column names, and shows the first.
-    fn run(grid: &mut Grid, results: &[&[&str]]) -> Execution {
-        let mut exec = Execution::default();
+    /// Runs statements giving `results`, by column names, after `exec`, and shows the first.
+    fn run(grid: &mut Grid, exec: &mut Execution, results: &[&[&str]]) {
+        grid.end_run(exec);
+        *exec = Execution::default();
         for result in results {
             exec.apply(Event::Columns(ResultSet::new(names(result), vec![])));
         }
-        grid.keep_arrangement();
-        grid.rerun = Some(grid.shown);
         (grid.rs, grid.columns) = (Arc::default(), Columns::default());
-        assert!(grid.show(&mut exec, 0));
-        exec
+        assert!(grid.show(exec, 0));
+    }
+
+    /// Shows result `i` of the run, laid out.
+    fn open(grid: &mut Grid, exec: &mut Execution, i: usize) {
+        assert!(grid.show(exec, i));
+        grid.lay_out(None, TableSelection::None);
+    }
+
+    #[test]
+    fn an_arrangement_lasts_until_a_run_without_its_result() {
+        let (mut grid, mut exec) = (Grid::default(), Execution::default());
+        let hide_y = |grid: &mut Grid, exec: &mut Execution| {
+            run(grid, exec, &[&["a"], &["x", "y"]]);
+            grid.lay_out(None, TableSelection::None);
+            open(grid, exec, 1);
+            grid.columns = arrange(Columns::all(2), &[Arrange::Hide(1)]);
+            open(grid, exec, 0);
+        };
+        hide_y(&mut grid, &mut exec);
+        // Run again twice without opening Result 2: it's still arranged.
+        for _ in 0..2 {
+            run(&mut grid, &mut exec, &[&["a"], &["x", "y"]]);
+            grid.lay_out(None, TableSelection::None);
+        }
+        open(&mut grid, &mut exec, 1);
+        assert_eq!(grid.columns, arrange(Columns::all(2), &[Arrange::Hide(1)]));
+        // A run without that result, or with another in its place, forgets it.
+        let between: [&[&[&str]]; 2] = [&[&["b"]], &[&["b"], &["z"]]];
+        for results in between {
+            hide_y(&mut grid, &mut exec);
+            run(&mut grid, &mut exec, results);
+            grid.lay_out(None, TableSelection::None);
+            run(&mut grid, &mut exec, &[&["c"], &["x", "y"]]);
+            grid.lay_out(None, TableSelection::None);
+            open(&mut grid, &mut exec, 1);
+            assert_eq!(grid.columns, Columns::all(2));
+        }
     }
 
     #[test]
     fn each_result_keeps_its_arrangement_not_the_others_selection() {
         let mut grid = Grid::default();
         let both: [&[&str]; 2] = [&["a", "b", "c"], &["x", "y"]];
-        let mut exec = run(&mut grid, &both);
+        let mut exec = Execution::default();
+        run(&mut grid, &mut exec, &both);
         assert_eq!(grid.lay_out(None, TableSelection::None), TableSelection::None);
         let first = arrange(grid.columns.clone(), &[Arrange::Pin(2), Arrange::Hide(0)]);
         grid.columns = first.clone();
@@ -553,7 +598,7 @@ mod tests {
         assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 0)), TableSelection::None);
         assert_eq!(grid.columns, first);
         // Run again: both are still arranged, and the first keeps its selection.
-        let mut exec = run(&mut grid, &both);
+        run(&mut grid, &mut exec, &both);
         assert_eq!(grid.lay_out(None, TableSelection::Cell(3, 1)), TableSelection::Cell(3, 1));
         assert_eq!(grid.columns, first);
         assert!(grid.show(&mut exec, 1));
@@ -563,16 +608,16 @@ mod tests {
 
     #[test]
     fn a_rerun_keeps_the_selection_on_its_column() {
-        let mut grid = Grid::default();
-        run(&mut grid, &[&["id", "name", "id"]]);
+        let (mut grid, mut exec) = (Grid::default(), Execution::default());
+        run(&mut grid, &mut exec, &[&["id", "name", "id"]]);
         grid.lay_out(None, TableSelection::None);
         // The second id, though other columns came before it.
-        run(&mut grid, &[&["name", "id", "note", "id"]]);
+        run(&mut grid, &mut exec, &[&["name", "id", "note", "id"]]);
         assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 2)), TableSelection::Cell(0, 3));
-        run(&mut grid, &[&["name", "id"]]);
+        run(&mut grid, &mut exec, &[&["name", "id"]]);
         assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 3)), TableSelection::None);
         // A browsed table's layout changed in another tab.
-        run(&mut grid, &[&["name", "id"]]);
+        run(&mut grid, &mut exec, &[&["name", "id"]]);
         assert_eq!(grid.lay_out(Some(&layout(&["id"], &[])), TableSelection::Column(0)), TableSelection::Column(1));
     }
 }

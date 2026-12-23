@@ -707,7 +707,7 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
-        self.exec = Execution::start(query);
+        let last = std::mem::replace(&mut self.exec, Execution::start(query));
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
@@ -719,10 +719,7 @@ impl QueryView {
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
-            if !grid.rs.columns.is_empty() {
-                grid.keep_arrangement();
-                grid.rerun = Some(grid.shown);
-            }
+            grid.end_run(&last);
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
             grid.columns = Columns::default();
