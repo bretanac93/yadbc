@@ -32,7 +32,8 @@ pub(super) struct Search {
     /// Where each of the result's columns is shown; `None` for one that isn't, or
     /// that is masked: a match would tell what's in it.
     places: Arc<[Option<usize>]>,
-    /// The first block read, which tells this result from another.
+    /// The result's first block, which tells it from another; set once a slice
+    /// is handed out, not when it comes back.
     first: Option<Arc<Chunk>>,
     /// Blocks read, and the rows in them.
     chunks: usize,
@@ -56,7 +57,8 @@ struct Slice {
 }
 
 struct Scanned {
-    first: Option<Arc<Chunk>>,
+    /// The first of the blocks read.
+    from: Option<Arc<Chunk>>,
     chunks: usize,
     rows: usize,
     hits: Vec<Cell>,
@@ -66,7 +68,7 @@ impl Slice {
     /// Reads blocks until `budget` is spent; at least one.
     fn scan(self, budget: Duration) -> Scanned {
         let started = Instant::now();
-        let mut out = Scanned { first: self.chunks.first().cloned(), chunks: 0, rows: 0, hits: vec![] };
+        let mut out = Scanned { from: self.chunks.first().cloned(), chunks: 0, rows: 0, hits: vec![] };
         for chunk in &self.chunks {
             let (row, found) = (self.row + out.rows, out.hits.len());
             chunk.find(&self.needle, |r, col| {
@@ -119,20 +121,31 @@ impl Search {
         self.hits.len() >= MAX_HITS
     }
 
-    /// The next blocks to read; `None` when there's nothing more to look at.
-    fn slice(&self, rs: &ResultSet) -> Option<Slice> {
-        let needle = self.needle.clone().filter(|_| !self.is_full())?;
-        let chunks: Vec<_> = rs.chunks().iter().skip(self.chunks).take(SLICE_CHUNKS).cloned().collect();
-        (!chunks.is_empty()).then(|| Slice { needle, places: self.places.clone(), chunks, row: self.rows, room: MAX_HITS - self.hits.len() })
+    /// Whether there are blocks left to read.
+    fn has_more(&self, rs: &ResultSet) -> bool {
+        self.needle.is_some() && !self.is_full() && self.chunks < rs.chunks().len()
     }
 
-    fn add(&mut self, scanned: Scanned) {
-        if self.chunks == 0 {
-            self.first = scanned.first;
+    /// The next blocks to read; `None` when there's nothing more to look at.
+    fn slice(&mut self, rs: &ResultSet) -> Option<Slice> {
+        let needle = self.needle.clone().filter(|_| self.has_more(rs))?;
+        // The grid may have another result by the time the slice is read.
+        self.first = rs.chunks().first().cloned();
+        let chunks = rs.chunks().iter().skip(self.chunks).take(SLICE_CHUNKS).cloned().collect();
+        Some(Slice { needle, places: self.places.clone(), chunks, row: self.rows, room: MAX_HITS - self.hits.len() })
+    }
+
+    /// Takes in what a slice found; false if `grid` has another result or other
+    /// columns since it was handed out, or it isn't the next one.
+    fn add(&mut self, scanned: Scanned, grid: &Grid) -> bool {
+        let next = grid.rs.chunks().get(self.chunks);
+        if !self.holds(grid) || !scanned.from.as_ref().zip(next).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+            return false;
         }
         self.chunks += scanned.chunks;
         self.rows += scanned.rows;
         self.hits.extend(scanned.hits);
+        true
     }
 
     fn matches(&self, grid: &Grid) -> Matches<'_> {
@@ -229,9 +242,9 @@ enum Scope {
     Page,
 }
 
-/// What the bar says about the matches. `rows`: those searched.
-fn summary(count: usize, position: Option<usize>, searching: bool, scope: Scope, rows: usize) -> String {
-    let full = count >= MAX_HITS;
+/// What the bar says about the matches. `full`: it stopped at [`MAX_HITS`], which
+/// `count` doesn't tell, as staged edits change it. `rows`: those searched.
+fn summary(count: usize, position: Option<usize>, searching: bool, full: bool, scope: Scope, rows: usize) -> String {
     let total = format!("{}{}", fmt_count(count as u64), if full { "+" } else { "" });
     let mut out = match (count, position) {
         (0, _) if searching => return "Searching…".into(),
@@ -334,21 +347,36 @@ impl QueryView {
         if bar.scan.is_some() {
             return; // it takes in what arrives meanwhile
         }
-        if self.next_slice(cx).is_none() {
+        let grid = self.table.read(cx).delegate();
+        if !grid.search.as_ref().is_some_and(|s| s.has_more(&grid.rs)) {
             return self.seek(true, cx);
         }
         let scan = cx.spawn(async move |this, cx| {
             while let Ok(Some(slice)) = this.update(cx, |this, cx| this.next_slice(cx)) {
                 let scanned = cx.background_executor().spawn(async move { slice.scan(SLICE) }).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.table.update(cx, |t, _| {
-                        if let Some(search) = &mut t.delegate_mut().search {
-                            search.add(scanned);
-                        }
+                let added = this.update(cx, |this, cx| {
+                    let added = this.table.update(cx, |t, _| {
+                        let grid = t.delegate_mut();
+                        let Some(mut search) = grid.search.take() else { return false };
+                        let added = search.add(scanned, grid);
+                        grid.search = Some(search);
+                        added
                     });
-                    this.seek(false, cx);
+                    if added {
+                        this.seek(false, cx);
+                    } else {
+                        // Starts over, in a task that replaces this one.
+                        if let Some(bar) = &mut this.search {
+                            bar.scan = None;
+                        }
+                        this.follow_search(cx);
+                    }
                     cx.notify();
+                    added
                 });
+                if !matches!(added, Ok(true)) {
+                    return;
+                }
             }
             let _ = this.update(cx, |this, cx| {
                 this.seek(true, cx);
@@ -364,9 +392,11 @@ impl QueryView {
         cx.notify();
     }
 
-    fn next_slice(&self, cx: &App) -> Option<Slice> {
-        let grid = self.table.read(cx).delegate();
-        grid.search.as_ref()?.slice(&grid.rs)
+    fn next_slice(&self, cx: &mut App) -> Option<Slice> {
+        self.table.update(cx, |t, _| {
+            let grid = t.delegate_mut();
+            grid.search.as_mut()?.slice(&grid.rs)
+        })
     }
 
     /// Goes to the match typing asked for, if it's known by now. `all`: every
@@ -435,7 +465,7 @@ impl QueryView {
         let none = matches.as_ref().is_none_or(|m| m.count() == 0);
         let text = search.zip(matches).map(|(search, matches)| {
             let position = table.selected_cell().and_then(|c| matches.position(c));
-            summary(matches.count(), position, bar.scan.is_some(), self.search_scope(grid.rs.rows()), search.rows)
+            summary(matches.count(), position, bar.scan.is_some(), search.is_full(), self.search_scope(grid.rs.rows()), search.rows)
         });
         let step = |id: &'static str, icon, label: &'static str, keys: &str, back| {
             Button::new(id)
@@ -514,7 +544,7 @@ mod tests {
     fn read(grid: &mut Grid) -> Vec<Cell> {
         let mut search = grid.search.take().unwrap();
         while let Some(slice) = search.slice(&grid.rs) {
-            search.add(slice.scan(Duration::ZERO));
+            assert!(search.add(slice.scan(Duration::ZERO), grid));
         }
         let hits = search.hits.clone();
         grid.search = Some(search);
@@ -551,6 +581,25 @@ mod tests {
         shown.columns = Columns::all(1);
         assert!(!shown.search.as_ref().unwrap().holds(&shown));
         assert_eq!(search(&mut shown, "7"), [(0, 0)], "a column that isn't shown isn't searched");
+    }
+
+    /// The first slice comes back after a result tab was switched, or a new run began.
+    #[test]
+    fn a_slice_of_another_result_is_never_added() {
+        let first = || grid(&[&[("7", Some("7"))], &[("8", None)]], vec![]);
+        for next in [grid(&[&[("1", Some("a"))], &[("7", None)]], vec![]), grid(&[], vec![])] {
+            let mut shown = first();
+            let mut search = Search::new(Needle::new("7"), &shown, None);
+            let late = search.slice(&shown.rs).unwrap().scan(Duration::ZERO);
+            shown.rs = next.rs;
+            assert!(!search.holds(&shown), "known before the slice is back");
+            assert!(!search.add(late, &shown));
+            assert_eq!((search.hits.len(), search.chunks), (0, 0));
+        }
+        // Restarted for the new result, the old slice still isn't its own.
+        let (old, new) = (first(), first());
+        let late = Search::new(Needle::new("7"), &old, None).slice(&old.rs).unwrap().scan(Duration::ZERO);
+        assert!(!Search::new(Needle::new("7"), &new, None).add(late, &new));
     }
 
     #[test]
@@ -602,12 +651,14 @@ mod tests {
 
     #[test]
     fn says_what_was_searched() {
-        assert_eq!(summary(0, None, true, Scope::Whole, 0), "Searching…");
-        assert_eq!(summary(0, None, false, Scope::Whole, 9), "No matches");
-        assert_eq!(summary(1, None, false, Scope::Whole, 9), "1 match");
-        assert_eq!(summary(1200, Some(3), true, Scope::Loaded, 9), "3 of 1,200 · searching…");
-        assert_eq!(summary(0, None, false, Scope::Loaded, 50_000), "No matches · only the 50,000 loaded rows searched");
-        assert_eq!(summary(2, Some(1), false, Scope::Page, 1000), "1 of 2 · only this page searched");
-        assert_eq!(summary(MAX_HITS, None, false, Scope::Loaded, 40_960), "1,000,000+ matches in the first 40,960 rows");
+        assert_eq!(summary(0, None, true, false, Scope::Whole, 0), "Searching…");
+        assert_eq!(summary(0, None, false, false, Scope::Whole, 9), "No matches");
+        assert_eq!(summary(1, None, false, false, Scope::Whole, 9), "1 match");
+        assert_eq!(summary(1200, Some(3), true, false, Scope::Loaded, 9), "3 of 1,200 · searching…");
+        assert_eq!(summary(0, None, false, false, Scope::Loaded, 50_000), "No matches · only the 50,000 loaded rows searched");
+        assert_eq!(summary(2, Some(1), false, false, Scope::Page, 1000), "1 of 2 · only this page searched");
+        assert_eq!(summary(MAX_HITS, None, false, true, Scope::Loaded, 40_960), "1,000,000+ matches in the first 40,960 rows");
+        // An edit took one away; the rest still wasn't searched.
+        assert_eq!(summary(MAX_HITS - 1, Some(5), false, true, Scope::Whole, 40_960), "5 of 999,999+ in the first 40,960 rows");
     }
 }

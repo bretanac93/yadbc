@@ -64,7 +64,7 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
-**Searching a result.** Ctrl+F in the grid (Cmd+F on macOS) finds text in the rows already loaded, whatever its case, without running the query again. Matching cells are highlighted and counted; Enter goes to the next one, Shift+Enter to the one before, Esc closes the bar. It reads in the background, so you can keep working, and typing something else starts over at once.
+**Searching a result.** Ctrl+F in the grid (Cmd+F on macOS) finds text in the rows already loaded, whatever its case, without running the query again. (Letters whose lower case takes another length, such as the Kelvin sign and the capital sharp s, match only themselves.) Matching cells are highlighted and counted; Enter goes to the next one, Shift+Enter to the one before, Esc closes the bar. It reads in the background, so you can keep working, and typing something else starts over at once.
 - Only loaded rows are searched, and the bar says so when there may be more: a paused or cancelled result, or one page of a table. Rows that load later are added to the matches; a new result starts the search again.
 - A cell matches on its whole value, also the part too long to show. Staged edits and new rows match as they're shown, not by the value they replace; rows marked for deletion still match.
 - NULL and a new row's DEFAULT are not text and never match: `null` finds only cells holding that word. Hidden columns are left out, and so are masked ones, whose values a match would give away.
