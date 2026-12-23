@@ -128,9 +128,12 @@ impl ResultSet {
     /// The cells of `rows` (row, column) that hold a binary value's size, not
     /// the value itself. Masked ones aren't told apart.
     pub(crate) fn sizes(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
-        self.chunks
+        // Only the chunks that `rows` reaches: a result can have millions of these.
+        let end = self.starts.partition_point(|&start| start < rows.end);
+        let first = self.starts.partition_point(|&start| start <= rows.start).saturating_sub(1).min(end);
+        self.chunks[first..end]
             .iter()
-            .zip(&self.starts)
+            .zip(&self.starts[first..end])
             .flat_map(|(chunk, start)| chunk.sizes.iter().map(move |&cell| (start + cell as usize / chunk.cols, cell as usize % chunk.cols)))
             .filter(move |(row, col)| rows.contains(row) && !self.is_masked(*col))
     }

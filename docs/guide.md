@@ -67,7 +67,7 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 - **CSV**: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. Values starting like a formula (`=`, `+`, `-`, `@`) are kept as they are, and the status bar counts them, since a spreadsheet may run them.
 - **JSON**: an array with one object per row. A repeated column name gets a number (`id`, `id_2`).
-- **SQL inserts**: asks for the table, as `table` or `schema.table`, and quotes names and values the way the connection's database does. Names are taken exactly as typed; quote one that holds a dot. It refuses a result with a repeated column name.
+- **SQL inserts**: asks for the table, as `table` or `schema.table`, and quotes names and values the way the connection's database does. Names are taken exactly as typed; quote one that holds a dot. It refuses a result with a repeated column name, and stops at a text holding a NUL character. The script assumes the database's default string settings: no `NO_BACKSLASH_ESCAPES` in MySQL, `standard_conforming_strings` on in Postgres.
 - **Markdown**: a table to paste in an issue. NULL is in italics.
 - **Excel**: text is never a formula, and NULL is an empty cell. Rows past Excel's 1,048,576 continue on another sheet. A value longer than the 32,767 characters a cell holds stops the export and says where it is; use CSV or JSON for those.
 

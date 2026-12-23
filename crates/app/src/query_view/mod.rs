@@ -1112,15 +1112,20 @@ impl QueryView {
         }
         let saved = self.saved_layout().widths;
         let exec = &mut self.exec;
-        self.table.update(cx, |t, cx| {
+        let swapped = self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             if !grid.show(exec, i) {
-                return;
+                return false;
             }
             (grid.anchor, grid.range) = (None, None);
             grid.fit_widths(&saved, crate::fonts::table_size(cx));
             t.refresh(cx);
+            true
         });
+        if swapped {
+            // It asked about the rows of the result before.
+            self.export.inserts = None;
+        }
         cx.notify();
     }
 

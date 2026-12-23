@@ -112,9 +112,9 @@ pub fn spell_table(schema: &str, table: &str, dialect: Dialect) -> String {
 /// every cell.
 pub fn refusal(rs: &ResultSet, rows: Range<usize>, format: &Format) -> Option<String> {
     match format {
-        Format::Sql { .. } => {
+        Format::Sql { dialect, .. } => {
             let mut seen = HashSet::new();
-            if let Some(name) = rs.columns.iter().find(|c| !seen.insert(*c)) {
+            if let Some(name) = rs.columns.iter().find(|c| !seen.insert(dialect.column_key(c))) {
                 return Some(format!("Two columns are named “{name}”, and an insert can name each only once. Rename one with AS and run again."));
             }
             rs.sizes(rows).next().map(|(_, col)| {
@@ -128,20 +128,21 @@ pub fn refusal(rs: &ResultSet, rows: Range<usize>, format: &Format) -> Option<St
     }
 }
 
-/// Writes `rows` of `rs` as `format`. Returns what the user should know about
-/// the file, a sentence each.
+/// Writes `rows` of `rs` as `format`, until `stop` is set. Returns what the user
+/// should know about the file, a sentence each.
 ///
 /// # Errors
 /// When `out` fails, or the format can't hold the rows: see [`refusal`]; Excel
-/// also refuses a cell that's too long for it.
+/// also refuses a cell that's too long for it, and SQL one with a NUL character.
+/// Being stopped is an error too.
 ///
 /// # Panics
 /// If `rows` goes past the result's.
-pub fn write(rs: &ResultSet, rows: Range<usize>, format: &Format, out: impl Write) -> io::Result<Vec<String>> {
+pub fn write(rs: &ResultSet, rows: Range<usize>, format: &Format, out: impl Write, stop: &AtomicBool) -> io::Result<Vec<String>> {
     if let Some(why) = refusal(rs, rows.clone(), format) {
         return Err(io::Error::other(why));
     }
-    let mut out = BufWriter::with_capacity(1 << 16, out);
+    let mut out = BufWriter::with_capacity(1 << 16, Stoppable { out, stop });
     let mut notes = vec![];
     match format {
         Format::Csv => match crate::csv::write(rs, rows.clone(), &mut out)? {
@@ -149,11 +150,11 @@ pub fn write(rs: &ResultSet, rows: Range<usize>, format: &Format, out: impl Writ
             1 => notes.push("1 value starts like a formula: a spreadsheet may run it. Excel format keeps it as text.".into()),
             n => notes.push(format!("{} values start like formulas: a spreadsheet may run them. Excel format keeps them as text.", fmt_count(n))),
         },
-        Format::Json => json(rs, rows.clone(), &mut out)?,
+        Format::Json => json(rs, rows.clone(), &mut out, stop)?,
         Format::Sql { dialect, into } => inserts(rs, rows.clone(), *dialect, into, &mut out)?,
         Format::Markdown => markdown(rs, rows.clone(), &mut out)?,
         Format::Excel => {
-            let sheets = excel(rs, rows.clone(), SHEET_ROWS, &mut out)?;
+            let sheets = excel(rs, rows.clone(), SHEET_ROWS, &mut out, stop)?;
             if sheets > 1 {
                 notes.push(format!("The rows continue across {sheets} sheets, as one holds {}.", fmt_count(SHEET_ROWS as u64)));
             }
@@ -184,22 +185,20 @@ pub fn save(rs: &ResultSet, rows: Range<usize>, format: &Format, path: &Path, st
 
 fn replace(rs: &ResultSet, rows: Range<usize>, format: &Format, path: &Path, stop: &AtomicBool) -> io::Result<Option<Vec<String>>> {
     // Through a link, so that what it points to is replaced and not the link.
-    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = &match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e) if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) => {
+            return Err(io::Error::new(e.kind(), "it's a link to a file that doesn't exist or can't be reached"));
+        }
+        Err(_) => path.to_path_buf(),
+    };
     let old = std::fs::metadata(path).ok();
     if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "the file is read-only"));
     }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut temp = tempfile::Builder::new();
-    temp.prefix(".yadbc-export-");
-    // As any new file: what the umask leaves of this, not the owner only.
-    #[cfg(unix)]
-    let everyone = std::os::unix::fs::PermissionsExt::from_mode(0o666);
-    #[cfg(unix)]
-    temp.permissions(everyone);
-    // Removed when dropped, however this ends.
-    let file = temp.tempfile_in(dir)?;
-    let notes = write(rs, rows, format, Stoppable { out: file.as_file(), stop })?;
+    let file = temporary(dir, old.is_some())?;
+    let notes = write(rs, rows, format, file.as_file(), stop)?;
     if let Some(old) = old {
         file.as_file().set_permissions(old.permissions())?;
     }
@@ -212,6 +211,23 @@ fn replace(rs: &ResultSet, rows: Range<usize>, format: &Format, path: &Path, sto
     Ok(Some(notes))
 }
 
+/// The file to write to first, removed when dropped. When it `replaces` another,
+/// only the owner may read it until it gets that one's permissions, which can be
+/// as strict; otherwise it's as any new file, with what the umask leaves.
+fn temporary(dir: &Path, replaces: bool) -> io::Result<tempfile::NamedTempFile> {
+    let mut temp = tempfile::Builder::new();
+    temp.prefix(".yadbc-export-");
+    #[cfg(unix)]
+    let everyone = std::os::unix::fs::PermissionsExt::from_mode(0o666);
+    #[cfg(unix)]
+    if !replaces {
+        temp.permissions(everyone);
+    }
+    #[cfg(not(unix))]
+    let _ = replaces;
+    temp.tempfile_in(dir)
+}
+
 /// Fails the next write once `stop` is set.
 struct Stoppable<'a, W> {
     out: W,
@@ -220,10 +236,7 @@ struct Stoppable<'a, W> {
 
 impl<W: Write> Write for Stoppable<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.stop.load(Ordering::Relaxed) {
-            // Not `Interrupted`, which `write_all` tries again.
-            return Err(io::Error::other(crate::transaction::CANCELED));
-        }
+        go_on(self.stop)?;
         self.out.write(bytes)
     }
 
@@ -232,11 +245,41 @@ impl<W: Write> Write for Stoppable<'_, W> {
     }
 }
 
+/// Fails once `stop` is set.
+fn go_on(stop: &AtomicBool) -> io::Result<()> {
+    match stop.load(Ordering::Relaxed) {
+        // Not `Interrupted`, which `write_all` tries again.
+        true => Err(io::Error::other(crate::transaction::CANCELED)),
+        false => Ok(()),
+    }
+}
+
+/// An error naming the cell that `format` can't hold.
+fn bad_cell(rs: &ResultSet, row: usize, col: usize, why: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("Row {}, “{}”: {why}", fmt_count(row as u64 + 1), rs.columns[col]))
+}
+
 /// Which columns hold only numbers (and NULLs) in the whole result. The rows
 /// come as text whatever their type, so this goes by their looks, and by column:
 /// one zip code with a leading zero keeps all of them text.
-fn numeric(rs: &ResultSet) -> Vec<bool> {
-    (0..rs.columns.len()).map(|c| !rs.is_masked(c) && (0..rs.rows()).all(|r| rs.get(r, c).is_none_or(is_number))).collect()
+fn numeric(rs: &ResultSet, stop: &AtomicBool) -> io::Result<Vec<bool>> {
+    // Nothing is written meanwhile, which is when a stop is noticed otherwise.
+    const CHECK_EVERY: usize = 4096;
+    let column = |c| {
+        if rs.is_masked(c) {
+            return Ok(false);
+        }
+        for r in 0..rs.rows() {
+            if r % CHECK_EVERY == 0 {
+                go_on(stop)?;
+            }
+            if !rs.get(r, c).is_none_or(is_number) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    (0..rs.columns.len()).map(column).collect()
 }
 
 /// Whether `text` is a JSON number that a program reading it as a double, as
@@ -281,8 +324,8 @@ fn unique(columns: &[String]) -> Vec<String> {
 }
 
 /// An array with an object a row, each on its own line.
-fn json(rs: &ResultSet, rows: Range<usize>, out: &mut impl Write) -> io::Result<()> {
-    let numeric = numeric(rs);
+fn json(rs: &ResultSet, rows: Range<usize>, out: &mut impl Write, stop: &AtomicBool) -> io::Result<()> {
+    let numeric = numeric(rs, stop)?;
     let keys = unique(&rs.columns).iter().map(serde_json::to_string).collect::<Result<Vec<_>, _>>()?;
     out.write_all(b"[")?;
     for (i, r) in rows.enumerate() {
@@ -314,6 +357,10 @@ fn inserts(rs: &ResultSet, rows: Range<usize>, dialect: Dialect, into: &str, out
             line += if c == 0 { "(" } else { ", " };
             match rs.shown(r, c) {
                 None => line += "NULL",
+                // Databases and their clients take it for the end of the script, or refuse it.
+                Some(text) if text.contains('\0') => {
+                    return Err(bad_cell(rs, r, c, "holds a NUL character, which SQL text can't. Export as CSV or JSON instead."));
+                }
                 Some(text) => line += &dialect.literal(text),
             }
         }
@@ -381,8 +428,8 @@ const CONTENT: &str = "application/vnd.openxmlformats-officedocument.spreadsheet
 /// A workbook with the header on top of each sheet and at most `sheet_rows` rows
 /// in one. Text is never a formula there. NULL is a cell left out, an empty
 /// string an empty text. Returns how many sheets it took.
-fn excel(rs: &ResultSet, rows: Range<usize>, sheet_rows: usize, out: &mut impl Write) -> io::Result<usize> {
-    let numeric = numeric(rs);
+fn excel(rs: &ResultSet, rows: Range<usize>, sheet_rows: usize, out: &mut impl Write, stop: &AtomicBool) -> io::Result<usize> {
+    let numeric = numeric(rs, stop)?;
     let letters: Vec<String> = (0..rs.columns.len()).map(column_letters).collect();
     let mut zip = ZipWriter::new_stream(out);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -406,9 +453,7 @@ fn excel(rs: &ResultSet, rows: Range<usize>, sheet_rows: usize, out: &mut impl W
                 match rs.shown(r, c) {
                     None => {}
                     Some(number) if numeric[c] => xml += &format!("<c r=\"{letter}{n}\"><v>{number}</v></c>"),
-                    Some(text) => text_cell(&mut xml, letter, n, text).map_err(|e| {
-                        io::Error::other(format!("Row {}, “{}”: {e}", fmt_count(r as u64 + 1), rs.columns[c]))
-                    })?,
+                    Some(text) => text_cell(&mut xml, letter, n, text).map_err(|e| bad_cell(rs, r, c, e))?,
                 }
             }
             xml += "</row>";
@@ -501,6 +546,9 @@ mod tests {
     use crate::schema::collect;
     use crate::{Chunk, Session};
 
+    /// Never set.
+    static GO: AtomicBool = AtomicBool::new(false);
+
     fn result(columns: &[&str], cells: &[Option<&str>]) -> ResultSet {
         let mut rs = ResultSet::new(columns.iter().map(|c| c.to_string()).collect(), vec![]);
         // A chunk a row, so that cells are found across chunks.
@@ -514,7 +562,7 @@ mod tests {
 
     fn text(rs: &ResultSet, rows: Range<usize>, format: &Format) -> String {
         let mut out = vec![];
-        write(rs, rows, format, &mut out).unwrap();
+        write(rs, rows, format, &mut out, &GO).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -572,7 +620,7 @@ mod tests {
             &[Some("1.5"), Some("=1+1"), Some("007"), None, Some("a <b> & \"c\"\n  d "), Some("8"), Some("-2"), Some(""), Some("9")],
         );
         let mut out = vec![];
-        assert_eq!(write(&rs, 0..3, &Format::Excel, &mut out).unwrap(), [""; 0]);
+        assert_eq!(write(&rs, 0..3, &Format::Excel, &mut out, &GO).unwrap(), [""; 0]);
         let s = |v: &str| Data::String(v.into());
         assert_eq!(sheets(out), [[
             vec![s("n"), s("v"), s("n")],
@@ -595,7 +643,7 @@ mod tests {
         let rs = result(&["n"], &["1", "2", "3", "4", "5"].map(Some));
         let split = |rows, limit| {
             let mut out = vec![];
-            let count = excel(&rs, rows, limit, &mut out).unwrap();
+            let count = excel(&rs, rows, limit, &mut out, &GO).unwrap();
             let sheets = sheets(out);
             assert_eq!(count, sheets.len());
             sheets.iter().map(|rows| rows.iter().map(|row| row[0].to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>()
@@ -609,8 +657,8 @@ mod tests {
     fn excel_refuses_a_cell_it_would_cut() {
         // Two bytes and one unit each: the longest that fits, then one more.
         let (fits, long) = ("é".repeat(CELL_CHARS), "é".repeat(CELL_CHARS + 1));
-        assert!(write(&result(&["doc"], &[Some(&fits)]), 0..1, &Format::Excel, vec![]).is_ok());
-        let error = write(&result(&["doc"], &[Some("x"), Some(&long)]), 0..2, &Format::Excel, vec![]).unwrap_err().to_string();
+        assert!(write(&result(&["doc"], &[Some(&fits)]), 0..1, &Format::Excel, vec![], &GO).is_ok());
+        let error = write(&result(&["doc"], &[Some("x"), Some(&long)]), 0..2, &Format::Excel, vec![], &GO).unwrap_err().to_string();
         assert!(error.starts_with("Row 2, “doc”: longer than the 32,767"), "{error}");
     }
 
@@ -625,9 +673,9 @@ mod tests {
         rs.append(chunk.clone());
         rs.append(chunk.clone());
         assert_eq!(rs.sizes(0..6).collect::<Vec<_>>(), [(1, 1), (4, 1)], "the text that looks like one isn't");
-        assert_eq!(write(&rs, 2..6, &Format::Json, vec![]).unwrap(), ["1 binary value was written as its size."]);
+        assert_eq!(write(&rs, 2..6, &Format::Json, vec![], &GO).unwrap(), ["1 binary value was written as its size."]);
         assert!(refusal(&rs, 0..2, &sql(Dialect::SQLITE)).unwrap().starts_with("“b” holds binary"));
-        assert!(write(&rs, 0..2, &sql(Dialect::SQLITE), vec![]).is_err());
+        assert!(write(&rs, 0..2, &sql(Dialect::SQLITE), vec![], &GO).is_err());
         assert_eq!(refusal(&rs, 2..4, &sql(Dialect::SQLITE)), None, "not among these rows");
         let mut masked = ResultSet::new(rs.columns.clone(), vec![false, true]);
         masked.append(chunk);
@@ -645,7 +693,7 @@ mod tests {
             assert!(out.contains("••••••") && !out.contains("4321"), "{out}");
         }
         let mut out = vec![];
-        write(&rs, 0..2, &Format::Excel, &mut out).unwrap();
+        write(&rs, 0..2, &Format::Excel, &mut out, &GO).unwrap();
         assert_eq!(sheets(out)[0][1..], [[Data::Float(1.), Data::String("••••••".into())], [Data::Float(2.), Data::Empty]]);
     }
 
@@ -725,6 +773,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_column_named_twice_goes_by_the_database() {
+        let refused = |names: &[&str], dialect| refusal(&result(names, &[]), 0..0, &sql(dialect)).is_some();
+        let (pg, lite, my) = (Dialect::POSTGRES, Dialect::SQLITE, Dialect::MYSQL);
+        assert_eq!([pg, lite, my].map(|d| refused(&["id", "ID"], d)), [false, true, true]);
+        assert_eq!([pg, lite, my].map(|d| refused(&["é", "É"], d)), [false, false, true]);
+        assert_eq!([pg, lite, my].map(|d| refused(&["id", "id"], d)), [true; 3]);
+    }
+
+    #[test]
+    fn a_nul_stops_a_script_and_is_named() {
+        let rs = result(&["id", "note"], &[Some("1"), Some("fine"), Some("2"), Some("a\0b")]);
+        let error = write(&rs, 0..2, &sql(Dialect::SQLITE), vec![], &GO).unwrap_err().to_string();
+        assert!(error.starts_with("Row 2, “note”: holds a NUL"), "{error}");
+        assert!(text(&rs, 0..2, &Format::Json).contains("a\\u0000b"));
+    }
+
+    #[test]
+    fn stopping_ends_the_look_for_numbers() {
+        let rs = result(&["n"], &[Some("1")]);
+        assert_eq!(numeric(&rs, &GO).unwrap(), [true]);
+        assert!(numeric(&rs, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn sizes_are_found_in_the_chunks_asked_for() {
+        let mut rs = ResultSet::new(vec!["b".into()], vec![]);
+        for rows in [2, 0, 1, 3] {
+            let mut chunk = Chunk::new(1);
+            (0..rows).for_each(|n| chunk.push_size(n));
+            rs.append(chunk);
+        }
+        for (start, end) in (0..=6).flat_map(|start| (start..=6).map(move |end| (start, end))) {
+            let found: Vec<_> = rs.sizes(start..end).map(|(row, _)| row).collect();
+            assert_eq!(found, (start..end).collect::<Vec<_>>(), "{start}..{end}");
+        }
+    }
+
     fn files(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect()
     }
@@ -767,9 +853,34 @@ mod tests {
         for format in [Format::Csv, Format::Json, Format::Markdown, sql(Dialect::MYSQL)] {
             let stop = AtomicBool::new(false);
             let mut out = StopAfterFirst(&stop, 0);
-            assert!(write(&rs, 0..rs.rows(), &format, Stoppable { out: &mut out, stop: &stop }).is_err());
+            assert!(write(&rs, 0..rs.rows(), &format, &mut out, &stop).is_err());
             assert_eq!(out.1, 1, "{format:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_on_its_way_to_replace_another_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |file: &Path| std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(temporary(dir.path(), true).unwrap().path()), 0o600);
+        // A new one is as the umask has any other.
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, "").unwrap();
+        assert_eq!(mode(temporary(dir.path(), false).unwrap().path()), mode(&plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_nothing_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link.csv");
+        std::os::unix::fs::symlink(dir.path().join("gone.csv"), &link).unwrap();
+        let error = save(&result(&["a"], &[Some("1")]), 0..1, &Format::Csv, &link, &GO).unwrap_err();
+        assert!(error.contains("a link to a file that doesn't exist"), "{error}");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(files(dir.path()), ["link.csv"]);
     }
 
     #[cfg(unix)]
