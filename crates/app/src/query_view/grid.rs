@@ -16,12 +16,16 @@ pub(super) struct Grid {
     pub(super) rs: Arc<ResultSet>,
     /// Which of its columns are shown, and where.
     pub(super) columns: Columns,
+    /// How many rows of a browsed table come before `rs`, on the pages before. The
+    /// tab's page can be another already, when loading it was refused.
+    pub(super) first_row: usize,
     /// Which of the run's results `rs` is.
     pub(super) shown: usize,
     /// The names and arrangement of the results that were shown, by result.
     pub(super) arranged: BTreeMap<usize, (Vec<String>, Columns)>,
-    /// The result shown when the SQL ran again, until the next one arrives.
-    pub(super) rerun: Option<usize>,
+    /// The result shown when the SQL ran again, until it arrives, and what was
+    /// selected in it once another arrived first.
+    pub(super) rerun: Option<(usize, Option<TableSelection>)>,
     pub(super) on_arrange: Option<OnArrange>,
     /// By the result's column, shown or not.
     pub(super) widths: Vec<Pixels>,
@@ -89,7 +93,8 @@ impl Grid {
         let (rows, cols) = (self.rs.rows() + self.changes.added.len(), self.columns.len());
         let cell = |r, place| self.columns.at(place).and_then(|c| self.value(r, c).flatten()).unwrap_or("").to_string();
         Some(match (selection, &self.range) {
-            (TableSelection::Cell(..), Some((rows, places))) => tsv(rows.clone(), places.clone(), cell),
+            // A range from a cell of the run before can reach past what's loaded.
+            (TableSelection::Cell(..), Some((block, places))) => tsv(*block.start()..=(*block.end()).min(rows.saturating_sub(1)), places.clone(), cell),
             (TableSelection::Cell(r, place), None) => cell(r, place),
             (TableSelection::Row(r), _) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
             (TableSelection::Column(place), _) => tsv(0..=rows.saturating_sub(1), place..=place, cell),
@@ -298,6 +303,8 @@ mod tests {
         assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "2");
         grid.range = Some((0..=1, 0..=1));
         assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "c1\t1\nc2\t2");
+        grid.range = Some((0..=9, 0..=1));
+        assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "c1\t1\nc2\t2", "only rows there are");
         let col = grid.columns.at(0).unwrap();
         grid.changes.set(&grid.rs, 0, col, Some("new".into()));
         let key = vec![("id".to_string(), Some("1".to_string()))];

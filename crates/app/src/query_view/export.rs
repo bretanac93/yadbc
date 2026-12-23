@@ -46,11 +46,25 @@ pub(super) struct Inserts {
     _subscription: Subscription,
 }
 
-/// The rows to export. Which they are is settled only when the export starts.
-#[derive(Clone, Copy, PartialEq)]
+/// The rows to export.
+#[derive(Clone, PartialEq)]
 enum Which {
+    /// Those loaded once the export starts.
     All,
-    Selected,
+    /// Those selected when they were offered: a search going on in the background
+    /// can still move the selection.
+    Selected(Range<usize>),
+}
+
+/// Why an export can't start now.
+fn waits(running: bool, writing: bool) -> Option<&'static str> {
+    match () {
+        // It would get the rows there are so far, with no word of the rest.
+        _ if running => Some("Wait for the query to finish."),
+        // Starting another would cancel it.
+        _ if writing => Some("Another export is being written."),
+        _ => None,
+    }
 }
 
 /// The rows a selection reaches, by `range` or else the one selected. Only
@@ -76,15 +90,36 @@ fn all_rows(rows: usize, paged: bool, partial: bool) -> String {
     }
 }
 
+/// What the inserts will hold: `count` rows, or the ones selected when the prompt
+/// opened, by the numbers the inspector gives them; `before` are on earlier pages.
+fn inserts_label(which: &Which, count: usize, before: usize) -> String {
+    match which {
+        Which::All => format!("Insert {} into", row_count(count as u64)),
+        Which::Selected(rows) => {
+            let (first, last) = (fmt_count((before + rows.start + 1) as u64), fmt_count((before + rows.end) as u64));
+            if rows.len() == 1 { format!("Insert row {first} into") } else { format!("Insert rows {first} to {last} into") }
+        }
+    }
+}
+
 impl QueryView {
-    fn rows_to_export(&self, which: Which, cx: &App) -> Option<Range<usize>> {
+    fn rows_to_export(&self, which: &Which, cx: &App) -> Option<Range<usize>> {
+        let rs = &self.table.read(cx).delegate().rs;
+        match which {
+            _ if rs.columns.is_empty() => None,
+            Which::All => Some(0..rs.rows()),
+            Which::Selected(rows) => (rows.end <= rs.rows()).then(|| rows.clone()),
+        }
+    }
+
+    fn selected_rows(&self, cx: &App) -> Option<Range<usize>> {
         let table = self.table.read(cx);
         let grid = table.delegate();
-        match which {
-            _ if grid.rs.columns.is_empty() => None,
-            Which::All => Some(0..grid.rs.rows()),
-            Which::Selected => selected(table.selection(), grid.range.as_ref().map(|(rows, _)| rows), grid.rs.rows()),
-        }
+        selected(table.selection(), grid.range.as_ref().map(|(rows, _)| rows), grid.rs.rows())
+    }
+
+    fn export_waits(&self) -> Option<&'static str> {
+        waits(self.running(), self.export.under_way.as_ref().is_some_and(|e| e.writing))
     }
 
     /// The Export menu, or the button to cancel the export being written.
@@ -116,7 +151,7 @@ impl QueryView {
     fn ask_table(&mut self, which: Which, window: &mut Window, cx: &mut Context<Self>) {
         let dialect = self.session.dialect();
         // Before the person types a name for nothing.
-        if self.refuses(which, &Format::Sql { dialect, into: String::new() }, cx) {
+        if self.refuses(&which, &Format::Sql { dialect, into: String::new() }, cx) {
             return;
         }
         self.notice = None;
@@ -141,17 +176,17 @@ impl QueryView {
 
     fn export_inserts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Inserts { which, table, .. }) = &self.export.inserts else { return };
-        let (which, dialect) = (*which, self.session.dialect());
+        let (which, dialect) = (which.clone(), self.session.dialect());
         // The bar already says what's wrong with the name.
         let Ok(into) = export::table_name(&table.read(cx).value(), dialect) else { return };
-        if self.rows_to_export(which, cx).is_some() {
+        if self.export_waits().is_none() && self.rows_to_export(&which, cx).is_some() {
             self.close_inserts(window, cx);
             self.export(which, Format::Sql { dialect, into }, cx);
         }
     }
 
     /// Whether `format` can't hold the rows, saying so.
-    fn refuses(&mut self, which: Which, format: &Format, cx: &mut Context<Self>) -> bool {
+    fn refuses(&mut self, which: &Which, format: &Format, cx: &mut Context<Self>) -> bool {
         let Some(rows) = self.rows_to_export(which, cx) else { return true };
         let refusal = export::refusal(&self.table.read(cx).delegate().rs, rows, format);
         let refused = refusal.is_some();
@@ -164,10 +199,10 @@ impl QueryView {
 
     /// Writes the rows to a file the user picks, in the background.
     fn export(&mut self, which: Which, format: Format, cx: &mut Context<Self>) {
-        if self.must_wait(cx) || self.refuses(which, &format, cx) {
+        if self.export_waits().is_some() || self.must_wait(cx) || self.refuses(&which, &format, cx) {
             return;
         }
-        let Some(rows) = self.rows_to_export(which, cx) else { return };
+        let Some(rows) = self.rows_to_export(&which, cx) else { return };
         let rs = self.table.read(cx).delegate().rs.clone();
         let hint = self.exec.export_hint().filter(|_| which == Which::All);
         let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
@@ -224,17 +259,16 @@ impl QueryView {
     pub(super) fn render_inserts(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let Inserts { which, table, .. } = self.export.inserts.as_ref()?;
         let theme = cx.theme();
-        let rows = self.rows_to_export(*which, cx);
-        let count = row_count(rows.as_ref().map_or(0, |r| r.len()) as u64);
-        let what = match which {
-            Which::All => format!("Insert {count} into"),
-            Which::Selected => format!("Insert the selected {count} into"),
-        };
+        let rows = self.rows_to_export(which, cx);
+        let before = self.table.read(cx).delegate().first_row;
+        let what = inserts_label(which, rows.as_ref().map_or(0, |r| r.len()), before);
         let typed = table.read(cx).value();
         let name = export::table_name(&typed, self.session.dialect());
-        let ready = name.is_ok() && rows.is_some();
+        let waits = self.export_waits();
+        let ready = name.is_ok() && rows.is_some() && waits.is_none();
         // As the file will have it: names are quoted, so case and spaces count.
         let (note, color) = match name {
+            _ if waits.is_some() => (waits.unwrap_or_default().to_string(), theme.muted_foreground),
             Ok(name) => (name, theme.muted_foreground),
             Err(_) if typed.trim().is_empty() => (String::new(), theme.muted_foreground),
             Err(why) => (why, theme.danger),
@@ -276,24 +310,24 @@ fn export_menu(menu: PopupMenu, view: &Entity<QueryView>, window: &mut Window, c
     let hint = this.exec.export_hint();
     let unsaved = !grid.changes.is_empty();
     let mut menu = menu.label(all_rows(grid.rs.rows(), this.browsing.is_some(), hint.is_some()));
-    let selected = this.rows_to_export(Which::Selected, cx).map(|rows| rows.len());
+    let selected = this.selected_rows(cx);
     for note in hint.into_iter().chain(unsaved.then_some("Unsaved edits aren't included.")) {
         menu = menu.label(note);
     }
-    menu = formats(menu, view, Which::All);
+    menu = formats(menu, view, &Which::All);
     let Some(selected) = selected else { return menu };
-    let label = if selected == 1 { "Selected row".to_string() } else { format!("{} selected rows", fmt_count(selected as u64)) };
-    let view = view.clone();
-    menu.separator().submenu(label, window, cx, move |menu, _, _| formats(menu, &view, Which::Selected))
+    let label = if selected.len() == 1 { "Selected row".to_string() } else { format!("{} selected rows", fmt_count(selected.len() as u64)) };
+    let (view, which) = (view.clone(), Which::Selected(selected));
+    menu.separator().submenu(label, window, cx, move |menu, _, _| formats(menu, &view, &which))
 }
 
-fn formats(menu: PopupMenu, view: &Entity<QueryView>, which: Which) -> PopupMenu {
+fn formats(menu: PopupMenu, view: &Entity<QueryView>, which: &Which) -> PopupMenu {
     FORMATS.into_iter().fold(menu, |menu, (label, format)| {
-        let view = view.clone();
+        let (view, which) = (view.clone(), which.clone());
         menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
             view.update(cx, |this, cx| match &format {
-                Some(format) => this.export(which, format.clone(), cx),
-                None => this.ask_table(which, window, cx),
+                Some(format) => this.export(which.clone(), format.clone(), cx),
+                None => this.ask_table(which.clone(), window, cx),
             })
         }))
     })
@@ -301,7 +335,7 @@ fn formats(menu: PopupMenu, view: &Entity<QueryView>, which: Which) -> PopupMenu
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, Ordering, TableSelection, Task, UnderWay, all_rows, selected};
+    use super::{Arc, AtomicBool, Ordering, TableSelection, Task, UnderWay, Which, all_rows, inserts_label, selected, waits};
 
     #[test]
     fn selected_rows_are_those_in_the_database() {
@@ -321,6 +355,20 @@ mod tests {
         assert_eq!(all_rows(1, false, false), "1 row");
         assert_eq!(all_rows(50_000, false, true), "50,000 rows loaded");
         assert_eq!(all_rows(1000, true, false), "1,000 rows on this page");
+    }
+
+    #[test]
+    fn the_prompt_names_the_rows_it_will_insert() {
+        assert_eq!(inserts_label(&Which::All, 1200, 0), "Insert 1,200 rows into");
+        assert_eq!(inserts_label(&Which::Selected(0..1), 1, 0), "Insert row 1 into");
+        assert_eq!(inserts_label(&Which::Selected(2..5), 3, 1000), "Insert rows 1,003 to 1,005 into");
+    }
+
+    #[test]
+    fn an_export_waits_for_the_query_and_the_export_before_it() {
+        assert_eq!(waits(false, false), None);
+        assert!(waits(true, false).unwrap().contains("query"));
+        assert!(waits(false, true).unwrap().contains("export"));
     }
 
     #[test]

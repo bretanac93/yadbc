@@ -4,7 +4,7 @@
 //!
 //! What a format can't hold is refused or noted, never dropped in silence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
@@ -330,16 +330,27 @@ fn is_number(text: &str) -> bool {
     ours.len() <= 15 || ((fraction.is_some() || exponent.is_some()) && format!("{value:e}").split('e').next().is_some_and(|m| significant(m) == ours))
 }
 
-/// `columns` with a number added to a repeated name: a JSON object with a key
-/// twice loses one of the values in most readers.
-fn unique(columns: &[String]) -> Vec<String> {
-    let mut taken: HashSet<String> = columns.iter().cloned().collect();
-    let mut seen = HashSet::new();
-    columns
+/// `names` with a number added to a repeated one: a JSON object with a key twice
+/// loses one of the values in most readers.
+pub fn unique(names: &[impl AsRef<str>]) -> Vec<String> {
+    let mut taken: HashSet<String> = names.iter().map(|n| n.as_ref().to_string()).collect();
+    // The number to try next for each name seen.
+    let mut next: HashMap<&str, usize> = HashMap::new();
+    names
         .iter()
-        .map(|c| match seen.insert(c) {
-            true => c.clone(),
-            false => (2..).map(|n| format!("{c}_{n}")).find(|n| taken.insert(n.clone())).expect("there's always another number"),
+        .map(|name| {
+            let name = name.as_ref();
+            let Some(number) = next.get_mut(name) else {
+                next.insert(name, 2);
+                return name.to_string();
+            };
+            loop {
+                let numbered = format!("{name}_{number}");
+                *number += 1;
+                if taken.insert(numbered.clone()) {
+                    return numbered;
+                }
+            }
         })
         .collect()
 }

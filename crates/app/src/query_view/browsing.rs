@@ -27,14 +27,15 @@ pub(super) struct Browsing {
     pub restore: Option<(usize, Selected)>,
     /// The SQL of the staged edits, while it's shown instead of the rows.
     pub review: Option<Review>,
-    /// The table's layout, when the connection has no file to keep it in.
-    pub layout: TableLayout,
+    /// The table's layout while it isn't in the connection's file: there is none,
+    /// or it couldn't be written.
+    pub layout: Option<TableLayout>,
 }
 
 impl Browsing {
     pub fn new(schema: &str, table: &str, order: Option<(String, bool)>, view: usize) -> Self {
         let browse = Browse { order, ..Browse::new(schema, table) };
-        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None, review: None, layout: TableLayout::default() }
+        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None, review: None, layout: None }
     }
 
     /// Sorts by a column header's new state, from the first page. Returns the

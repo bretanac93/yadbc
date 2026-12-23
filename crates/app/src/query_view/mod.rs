@@ -718,6 +718,7 @@ impl QueryView {
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
         let key_columns = browse.as_ref().map(|b| self.key_columns(&b.schema, &b.table, cx)).unwrap_or_default();
+        let first_row = browse.as_ref().map_or(0, |b| b.page * Browse::PAGE_ROWS);
         let pk = browse.filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         if let Some(b) = &mut self.browsing {
             (b.pk, b.review) = (pk, None);
@@ -726,6 +727,7 @@ impl QueryView {
         self.export.inserts = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
+            grid.first_row = first_row;
             grid.end_run(&last);
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
@@ -867,9 +869,8 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Where a browsed table's layout is kept, and its key there; none for
+    /// Where the layout of `schema.table` is kept, and its key there; none for
     /// connections that aren't saved.
-    /// Where the layout of `schema.table` is kept, when it's remembered.
     fn layout_place(&self, schema: &str, table: &str) -> Option<(PathBuf, String)> {
         let connection = &self.recorder.as_ref()?.connection;
         let key = browsing::layout_key(self.session.database().as_deref(), schema, table);
@@ -885,18 +886,19 @@ impl QueryView {
     /// The browsed table's layout; the default otherwise.
     fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
         let Some(b) = &self.browsing else { return Default::default() };
-        match self.layout_place(&b.browse.schema, &b.browse.table) {
-            Some(_) => self.layout(&b.browse.schema, &b.browse.table),
-            None => b.layout.clone(),
-        }
+        b.layout.clone().unwrap_or_else(|| self.layout(&b.browse.schema, &b.browse.table))
     }
 
     fn save_layout(&mut self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+        let mut layout = self.saved_layout();
+        change(&mut layout);
         let Some(b) = &self.browsing else { return };
-        if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
-            let _ = yadbc_core::layout::update(&path, &key, change);
-        } else if let Some(b) = &mut self.browsing {
-            change(&mut b.layout);
+        let saved = self.layout_place(&b.browse.schema, &b.browse.table).map(|(path, key)| yadbc_core::layout::update(&path, &key, |l| l.clone_from(&layout)));
+        if let Some(Err(e)) = &saved {
+            self.notice = Some(Err(format!("Couldn't save the table's layout, so it lasts only while this tab shows it: {e}")));
+        }
+        if let Some(b) = &mut self.browsing {
+            b.layout = (!matches!(saved, Some(Ok(())))).then_some(layout);
         }
     }
 
@@ -907,8 +909,9 @@ impl QueryView {
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &mut self.browsing else { return };
         let sort = b.sort(col, sort);
-        self.save_layout(|l| l.sort = sort);
         self.run(Run::Browse, window, cx);
+        // After the run, which clears what's said about the one before.
+        self.save_layout(|l| l.sort = sort);
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,7 +1047,7 @@ impl QueryView {
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
-        let mut stopped = false;
+        let (mut stopped, mut ended) = (false, false);
         for ev in batch {
             let timed_out = matches!(ev, Event::TimedOut { .. });
             match self.exec.apply(ev) {
@@ -1064,6 +1067,7 @@ impl QueryView {
                     })
                 }
                 Step::Ended { rows, error: None } => {
+                    ended = true;
                     stopped = rows.is_none();
                     self.restore_place(cx);
                     self.end_approved(rows, None, None);
@@ -1073,6 +1077,7 @@ impl QueryView {
                     }
                 }
                 Step::Ended { error: Some(failure), .. } => {
+                    ended = true;
                     stopped = true;
                     // An approved run's SQL isn't in the editor if that was edited since.
                     let edited = self.approved.as_ref().is_some_and(|a| a.sql() != self.sql(cx));
@@ -1095,6 +1100,9 @@ impl QueryView {
                     }
                 }
             }
+        }
+        if ended {
+            self.forget_missing_rows(cx);
         }
         self.follow_transaction(stopped, cx);
         cx.notify();
@@ -1135,8 +1143,22 @@ impl QueryView {
             self.export.inserts = None;
             self.lay_out(self.browsing.is_some().then_some(&saved), cx);
         }
+        // Its rows are all here, unless it's the one still being read.
+        if !(self.exec.is_partial() && (self.running() || self.exec.is_paused())) {
+            self.forget_missing_rows(cx);
+        }
         self.follow_search(cx);
         cx.notify();
+    }
+
+    /// Once a result has all its rows: a selection from the run before may be past them.
+    fn forget_missing_rows(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let selection = t.selection();
+            if !t.delegate_mut().forget_missing_rows(selection) {
+                t.clear_selection(cx);
+            }
+        });
     }
 
     fn status(&self, paged: bool, cx: &App) -> String {
