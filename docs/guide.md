@@ -54,7 +54,9 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 ## Browsing and editing tables
 
-Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort and the column widths you set are remembered per table for saved connections.
+Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort, the column widths you set, and the columns you pin or hide are remembered per table for saved connections.
+
+**Columns.** Point at a column's header and open its menu to pin it, which keeps it in view on the left while the rest scroll, or to hide it. "N hidden", in the status bar, brings hidden columns back, one or all. Reset columns, in the header's menu, undoes pins, hidden columns and widths. This works on any result, and SQL run again keeps it while the columns stay the same. Hiding only changes the grid: copying a row or a range takes the columns shown, in their order, while Export CSV writes every column. A table's layout goes by column name, so a renamed column shows again, unpinned, and the last column shown can't be hidden.
 
 **Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
 

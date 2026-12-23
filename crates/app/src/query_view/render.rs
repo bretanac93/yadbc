@@ -172,6 +172,7 @@ impl Render for QueryView {
                                 })
                             }),
                     )
+                    .children(self.hidden_columns(cx))
                     .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
                         bar.child(
                             Button::new("export-csv")

@@ -1,9 +1,10 @@
 //! Following foreign keys from a browsed row, and going back: what a row
 //! links to, and the places left behind. No GPUI.
 
-use gpui_kit::component::table::TableSelection;
 use yadbc_core::{Dialect, ResultSet};
 use yadbc_core::schema::{self, Browse, ForeignKey, Schema};
+
+use super::columns::Selected;
 
 /// Where a link goes from one row: the rows it references, or that reference it.
 #[derive(Debug, PartialEq)]
@@ -126,7 +127,7 @@ pub(super) struct Place {
     pub view: usize,
     /// The row at the top of the grid.
     pub top: usize,
-    pub selection: TableSelection,
+    pub selection: Selected,
 }
 
 /// Back and Forward between browsed tables, within one tab.
@@ -174,6 +175,8 @@ impl History {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::component::table::TableSelection;
+    use crate::query_view::columns::Columns;
     use yadbc_core::schema::{Column, Table, TableKind};
 
     use super::*;
@@ -300,7 +303,7 @@ mod tests {
     }
 
     fn place(table: &str) -> Place {
-        Place { browse: Browse::new("s", table), view: 0, top: 0, selection: TableSelection::None }
+        Place { browse: Browse::new("s", table), view: 0, top: 0, selection: Selected::NONE }
     }
 
     #[test]
@@ -309,7 +312,7 @@ mod tests {
         assert!(!h.can_go_back() && !h.can_go_forward());
         assert_eq!(h.back(place("a")), None);
         let mut orders = place("orders");
-        (orders.browse.filter, orders.browse.page, orders.top, orders.selection) = ("id > 3".into(), 2, 40, TableSelection::Cell(45, 1));
+        (orders.browse.filter, orders.browse.page, orders.top, orders.selection) = ("id > 3".into(), 2, 40, Selected::new(TableSelection::Cell(45, 1), &Columns::all(2), &["id".into(), "note".into()]));
         h.leave(orders.clone());
         h.leave(place("customers"));
         assert_eq!(h.back(place("lines")), Some(place("customers")));

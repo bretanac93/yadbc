@@ -3,6 +3,7 @@
 
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 
+use super::columns::Selected;
 use super::relations::{self, Link, Place};
 use super::*;
 
@@ -11,7 +12,8 @@ impl QueryView {
     pub(super) fn place(&self, cx: &App) -> Option<Place> {
         let b = self.browsing.as_ref()?;
         let t = self.table.read(cx);
-        Some(Place { browse: b.browse.clone(), view: b.view, top: t.visible_range().rows().start, selection: t.selection() })
+        let selection = Selected::new(t.selection(), &t.delegate().columns, &t.delegate().rs.columns);
+        Some(Place { browse: b.browse.clone(), view: b.view, top: t.visible_range().rows().start, selection })
     }
 
     /// The rows `row` of the browsed table references, and those that reference it.
@@ -56,7 +58,7 @@ impl QueryView {
         let order = self.layout(&target.schema, &target.table).sort;
         self.history.leave(from);
         let browse = Browse { order, ..target };
-        self.go(Place { browse, view: 0, top: 0, selection: TableSelection::None }, window, cx);
+        self.go(Place { browse, view: 0, top: 0, selection: Selected::NONE }, window, cx);
     }
 
     /// The columns of `schema.table` that are part of a foreign key.
@@ -128,7 +130,7 @@ impl QueryView {
         let Some((top, selection)) = self.browsing.as_mut().and_then(|b| b.restore.take()) else { return };
         self.table.update(cx, |t, cx| {
             let (rows, cols) = (t.delegate().rs.rows(), t.delegate().columns.len());
-            match selection {
+            match selection.again(&t.delegate().columns, &t.delegate().rs.columns) {
                 TableSelection::Cell(r, c) if r < rows && c < cols => t.set_selected_cell(r, c, cx),
                 TableSelection::Row(r) if r < rows => t.set_selected_row(r, cx),
                 TableSelection::Column(c) if c < cols => t.set_selected_col(c, cx),
