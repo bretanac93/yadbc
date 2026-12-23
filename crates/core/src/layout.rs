@@ -1,4 +1,4 @@
-//! How each browsed table was last laid out (column widths, sort), kept per
+//! How each browsed table was last laid out (columns, widths, sort), kept per
 //! connection so a table opens the way it was left.
 
 use std::collections::BTreeMap;
@@ -11,6 +11,11 @@ pub struct TableLayout {
     /// Column and descending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<(String, bool)>,
+    /// Names of the columns kept in view on the left, in that order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
     /// By column name, so added or dropped columns don't shift them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub widths: BTreeMap<String, f32>,
@@ -58,10 +63,23 @@ mod tests {
         update(&path, &k, |l| l.widths.insert("id".into(), 80.5).map_or((), |_| ())).unwrap();
         update(&path, "main.other", |l| l.sort = Some(("x".into(), false))).unwrap();
         let all = load(&path);
-        assert_eq!(all[&k], TableLayout { sort: Some(("name".into(), true)), widths: BTreeMap::from([("id".into(), 80.5)]) });
+        assert_eq!(all[&k], TableLayout { sort: Some(("name".into(), true)), widths: BTreeMap::from([("id".into(), 80.5)]), ..TableLayout::default() });
         // Back to the defaults: the entry goes.
         update(&path, "main.other", |l| l.sort = None).unwrap();
         assert!(!load(&path).contains_key("main.other"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn files_from_before_pinned_and_hidden_columns_still_load() {
+        let path = std::env::temp_dir().join(format!("yadbc-old-layout-{}/c.toml", std::process::id()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[\"public.orders\"]\nsort = [\"id\", true]\n\n[\"public.orders\".widths]\nid = 80.5\n").unwrap();
+        let old = TableLayout { sort: Some(("id".into(), true)), widths: BTreeMap::from([("id".into(), 80.5)]), ..TableLayout::default() };
+        assert_eq!(load(&path)["public.orders"], old);
+        update(&path, "public.orders", |l| (l.pinned, l.hidden) = (vec!["id".into()], vec!["note".into(), "a.b".into()])).unwrap();
+        let new = TableLayout { pinned: vec!["id".into()], hidden: vec!["note".into(), "a.b".into()], ..old };
+        assert_eq!(load(&path)["public.orders"], new);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

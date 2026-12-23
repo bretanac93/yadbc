@@ -10469,6 +10469,7 @@ dependencies = [
  "lsp-types",
  "percent-encoding",
  "rusqlite",
+ "serde",
  "serde_json",
  "unicode-properties",
  "url",

@@ -112,6 +112,14 @@ impl Execution {
         self.shown.unwrap_or(0)
     }
 
+    /// The columns of result `i`, if the run gave one; `in_grid` is the one lent to the grid.
+    pub(super) fn columns<'a>(&'a self, i: usize, in_grid: &'a ResultSet) -> Option<&'a [String]> {
+        if self.shown == Some(i) {
+            return Some(&in_grid.columns);
+        }
+        self.results.get(i).map(|rs| &rs.columns[..])
+    }
+
     /// Rows read so far into the result being filled.
     pub(super) fn loaded(&self) -> usize {
         self.rows.last().copied().unwrap_or(0)

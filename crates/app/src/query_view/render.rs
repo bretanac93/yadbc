@@ -145,7 +145,7 @@ impl Render for QueryView {
                                     .flex_col()
                                     .children(self.render_search(cx))
                                     .child(div().flex_1().min_h_0().child(crate::fonts::table(&self.table, cx)))
-                                    .into_any_element()),
+                                    .into_any_element(), cx),
                             })
                             .into_any_element(),
                     ))
@@ -176,6 +176,7 @@ impl Render for QueryView {
                                 })
                             }),
                     )
+                    .children(self.hidden_columns(cx))
                     .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
                         bar.child(
                             Button::new("export-csv")

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableSelection, TableState};
@@ -47,7 +47,7 @@ mod structure;
 mod transaction;
 
 use browsing::Browsing;
-use columns::Columns;
+use columns::{Columns, OnArrange};
 use transaction::Work;
 use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
@@ -167,8 +167,8 @@ pub struct QueryView {
     changes_schema: bool,
     _reader: Option<Task<()>>,
     vim: VimCursor,
-    /// The selected cell's whole value, beside the grid; `None` while closed.
-    preview: Option<Entity<EditorState>>,
+    /// The selected row, field by field, beside the grid; `None` while closed.
+    preview: Option<preview::Inspector>,
     search: Option<SearchBar>,
     _subscriptions: Vec<Subscription>,
 }
@@ -245,7 +245,11 @@ impl QueryView {
         let on_follow: OnFollow = Rc::new(move |row, col, window, cx| {
             let _ = weak.update(cx, |this, cx| this.follow_cell(row, col, window, cx));
         });
-        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), ..Grid::default() };
+        let weak = cx.entity().downgrade();
+        let on_arrange: OnArrange = Rc::new(move |change, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.arrange(change, window, cx));
+        });
+        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), on_arrange: Some(on_arrange), ..Grid::default() };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
             TableEvent::DoubleClickedCell(row, place) => {
@@ -264,7 +268,6 @@ impl QueryView {
                     }
                     cx.notify();
                 });
-                this.update_preview(window, cx);
             }
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
@@ -707,7 +710,7 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
-        self.exec = Execution::start(query);
+        let last = std::mem::replace(&mut self.exec, Execution::start(query));
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
@@ -719,6 +722,7 @@ impl QueryView {
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
+            grid.end_run(&last);
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
             grid.columns = Columns::default();
@@ -917,13 +921,19 @@ impl QueryView {
 
     /// The browsed table's layout; the default otherwise.
     fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
-        self.browsing.as_ref().map(|b| self.layout(&b.browse.schema, &b.browse.table)).unwrap_or_default()
+        let Some(b) = &self.browsing else { return Default::default() };
+        match self.layout_place(&b.browse.schema, &b.browse.table) {
+            Some(_) => self.layout(&b.browse.schema, &b.browse.table),
+            None => b.layout.clone(),
+        }
     }
 
-    fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+    fn save_layout(&mut self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
         let Some(b) = &self.browsing else { return };
         if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
             let _ = yadbc_core::layout::update(&path, &key, change);
+        } else if let Some(b) = &mut self.browsing {
+            change(&mut b.layout);
         }
     }
 
@@ -955,19 +965,7 @@ impl QueryView {
     /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
     fn copy(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
-        let grid = table.delegate();
-        let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.columns.len());
-        let cell = |r, place| grid.columns.at(place).and_then(|c| grid.value(r, c).flatten()).unwrap_or("").to_string();
-        let text = match table.selection() {
-            TableSelection::Cell(..) if grid.range.is_some() => {
-                let (rows, cols) = grid.range.clone().unwrap_or((0..=0, 0..=0));
-                tsv(rows, cols, cell)
-            }
-            TableSelection::Cell(r, c) => cell(r, c),
-            TableSelection::Row(r) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
-            TableSelection::Column(c) => tsv(0..=rows.saturating_sub(1), c..=c, cell),
-            TableSelection::None => return,
-        };
+        let Some(text) = table.delegate().copied(table.selection()) else { return };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -1049,6 +1047,10 @@ impl QueryView {
 
     /// Ends the innermost thing going on; false if there's none.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // What has the focus comes before what's running.
+        if self.leave_inspector(window, cx) {
+            return true;
+        }
         if self.table.read(cx).delegate().editing.is_some() {
             self.finish_edit(false, window, cx);
         } else if self.is_searching(window, cx) {
@@ -1154,17 +1156,20 @@ impl QueryView {
         if self.unsaved(cx) {
             return;
         }
-        let saved = self.saved_layout().widths;
+        let saved = self.saved_layout();
         let exec = &mut self.exec;
-        self.table.update(cx, |t, cx| {
+        let shown = self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             if !grid.show(exec, i) {
-                return;
+                return false;
             }
             (grid.anchor, grid.range) = (None, None);
-            grid.fit_widths(&saved, crate::fonts::table_size(cx));
-            t.refresh(cx);
+            grid.fit_widths(&saved.widths, crate::fonts::table_size(cx));
+            true
         });
+        if shown {
+            self.lay_out(self.browsing.is_some().then_some(&saved), cx);
+        }
         self.follow_search(cx);
         cx.notify();
     }

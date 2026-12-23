@@ -105,8 +105,8 @@ if (navigator.clipboard) {
 <a class="shot" href="explain.png"><img loading="lazy" src="explain.png" width="1240" height="752" alt="PostgreSQL execution tree with timing bars for the sort, hash join and sequential scans"></a>
 </section>
 <section>
-<h3>JSON and JSONB preview</h3>
-<p>Select a cell and press <kbd>Shift + Enter</kbd> to open its full value beside the grid. Move between rows to compare nested objects and arrays with indentation and syntax highlighting.</p>
+<h3>Row inspector with JSON</h3>
+<p>Press <kbd>Shift + Enter</kbd> to open the selected row beside the grid, field by field. Move between rows to compare nested objects and arrays with indentation and syntax highlighting.</p>
 <a class="shot" href="jsonb.png"><img loading="lazy" src="jsonb.png" width="1240" height="752" alt="An order’s JSONB delivery details expanded beside the results, showing books and a shipping address"></a>
 </section>
 <section>
@@ -131,7 +131,7 @@ if (navigator.clipboard) {
 <dt><kbd>Ctrl + Space</kbd></dt><dd>Show completions</dd>
 <dt><kbd>Ctrl + Shift + F</kbd></dt><dd>Format SQL</dd>
 <dt><kbd>Ctrl + Shift + E</kbd></dt><dd>Explain the query</dd>
-<dt><kbd>Shift + Enter</kbd></dt><dd>Preview the selected grid cell</dd>
+<dt><kbd>Shift + Enter</kbd></dt><dd>Inspect the selected row</dd>
 <dt><kbd>Esc</kbd></dt><dd>Cancel execution</dd>
 </dl>
 <p>On macOS, use Command in place of Ctrl except for Ctrl + Space. Explain can execute the query to measure it. See the <a href="https://github.com/bretanac93/yadbc/blob/master/docs/guide.md">usage guide</a> for database-specific behavior.</p>

@@ -290,10 +290,11 @@ impl Sink {
     }
 
     /// Returns false once canceled or the receiver is gone, so the producer stops.
-    pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>) -> bool {
+    /// `types`: what the database calls each column's, where it says.
+    pub(crate) fn columns(&mut self, names: Vec<String>, masked: Vec<bool>, types: Vec<Option<String>>) -> bool {
         self.flush();
         self.chunk = Chunk::new(names.len());
-        self.cut = !self.send(Event::Columns(ResultSet::new(names, masked))) || self.stopped();
+        self.cut = !self.send(Event::Columns(ResultSet::new(names, masked).with_types(types))) || self.stopped();
         !self.cut
     }
 
@@ -368,7 +369,7 @@ impl Sink {
 pub fn synthetic(rows: usize, cols: usize) -> Query {
     let (mut sink, events, turn) = Sink::new();
     thread::spawn(move || {
-        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect(), vec![]) {
+        if !sink.columns((0..cols).map(|c| format!("col_{c}")).collect(), vec![], vec![]) {
             return sink.finish(Ok(0), None, None);
         }
         for r in 0..rows {
@@ -409,7 +410,7 @@ mod tests {
         assert!(matches!(ends(|_| Err("interrupted".into())), Some(Event::Canceled)));
         assert!(matches!(ends(|sink| Ok(sink.too_late(&AtomicBool::new(false)).into())), Some(Event::Canceled)), "never sent");
         assert!(matches!(ends(|sink| Ok(sink.skips_rest().into())), Some(Event::Canceled)), "statements left out");
-        assert!(matches!(ends(|sink| Ok(sink.columns(vec!["a".into()], vec![]).into())), Some(Event::Canceled)), "rows left out");
+        assert!(matches!(ends(|sink| Ok(sink.columns(vec!["a".into()], vec![], vec![]).into())), Some(Event::Canceled)), "rows left out");
     }
 
     #[test]

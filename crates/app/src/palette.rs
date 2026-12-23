@@ -59,7 +59,7 @@ fn commands() -> Vec<Listed> {
         own("Previous tab", PrevTab),
         own("Go to connection, table or script", QuickOpen),
         own("Copy selected cells", CopySelection),
-        own("Preview cell", PreviewCell),
+        own("Inspect row", PreviewCell),
         own("Search results", SearchResults),
         own("Follow foreign key", FollowReference),
         own("Back to previous table", GoBack),
