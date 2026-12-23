@@ -277,9 +277,21 @@ impl Grid {
         map_column(selection, |place| self.columns.place_of(same_column(old, names, columns.at(place)?)?))
     }
 
-    /// Whether the row of `selection` is there; one without a row lacks none.
-    pub(super) fn has_row_of(&self, selection: TableSelection) -> bool {
-        Self::selected_row(selection).is_none_or(|row| row < self.rs.rows() + self.changes.added.len())
+    /// Drops a range that reaches past the last row. Whether `selection` can stay:
+    /// its row is there, or it has none.
+    pub(super) fn forget_missing_rows(&mut self, selection: TableSelection) -> bool {
+        let rows = self.rs.rows() + self.changes.added.len();
+        let past = |row: usize| row >= rows;
+        let stays = !Self::selected_row(selection).is_some_and(past);
+        if !stays || self.anchor.is_some_and(|(row, _)| past(row)) || self.range.as_ref().is_some_and(|(r, _)| past(*r.end())) {
+            // The cell left is a new range's start, as when it's clicked.
+            self.anchor = match selection {
+                TableSelection::Cell(row, place) if stays => Some((row, place)),
+                _ => None,
+            };
+            self.range = None;
+        }
+        stays
     }
 
     /// A column's header: its name, and a menu to pin or hide it, which shows
@@ -383,9 +395,9 @@ impl QueryView {
 
 #[cfg(test)]
 mod tests {
-    use yadbc_core::Event;
+    use yadbc_core::{Chunk, Event};
 
-    use super::{Arc, Arrange, Columns, Execution, Grid, Moved, ResultSet, Selected, TableLayout, TableSelection, map_column, move_cell, same_column, title};
+    use super::{Arc, Arrange, Columns, Execution, Grid, Moved, RangeInclusive, ResultSet, Selected, TableLayout, TableSelection, map_column, move_cell, same_column, title};
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -626,8 +638,25 @@ mod tests {
         assert_eq!(grid.lay_out(None, TableSelection::None), TableSelection::Cell(4, 1));
         assert!(grid.show(&mut exec, 0));
         assert_eq!(grid.lay_out(None, TableSelection::Cell(4, 1)), TableSelection::None, "only once");
-        // Whether the row came back too shows only at the end.
-        assert!(!grid.has_row_of(TableSelection::Cell(4, 1)) && grid.has_row_of(TableSelection::Column(1)));
+    }
+
+    #[test]
+    fn rows_a_shorter_result_lacks_are_forgotten() {
+        let mut rs = ResultSet::new(names(&["a"]), vec![]);
+        let mut chunk = Chunk::new(1);
+        (0..3).for_each(|_| chunk.push(Some("1")));
+        rs.append(chunk);
+        let mut grid = Grid { rs: Arc::new(rs), ..Grid::default() };
+        let mut after = |selection, anchor, range: Option<RangeInclusive<usize>>| {
+            (grid.anchor, grid.range) = (anchor, range.map(|rows| (rows, 0..=0)));
+            (grid.forget_missing_rows(selection), grid.anchor, grid.range.take().map(|r| r.0))
+        };
+        let cell = |row| TableSelection::Cell(row, 0);
+        assert_eq!(after(cell(2), Some((0, 0)), Some(0..=2)), (true, Some((0, 0)), Some(0..=2)), "all there");
+        assert_eq!(after(cell(3), Some((3, 0)), None), (false, None, None));
+        assert_eq!(after(cell(0), Some((9, 0)), Some(0..=9)), (true, Some((0, 0)), None), "extended from a row that never came");
+        assert_eq!(after(TableSelection::Row(3), None, None), (false, None, None));
+        assert_eq!(after(TableSelection::Column(0), None, None), (true, None, None));
     }
 
     #[test]

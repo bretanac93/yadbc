@@ -913,6 +913,10 @@ impl QueryView {
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        // The run would refuse, with the page already counted on.
+        if self.unsaved(cx) {
+            return;
+        }
         let Some(b) = &mut self.browsing else { return };
         b.browse.page = b.browse.page.saturating_add_signed(delta);
         self.run(Run::Browse, window, cx);
@@ -1099,15 +1103,8 @@ impl QueryView {
                 }
             }
         }
-        // Only now is it known that a row selected before the run isn't there again.
         if ended {
-            self.table.update(cx, |t, cx| {
-                if !t.delegate().has_row_of(t.selection()) {
-                    let grid = t.delegate_mut();
-                    (grid.anchor, grid.range) = (None, None);
-                    t.clear_selection(cx);
-                }
-            });
+            self.forget_missing_rows(cx);
         }
         self.follow_transaction(stopped, cx);
         cx.notify();
@@ -1148,8 +1145,22 @@ impl QueryView {
             self.export.inserts = None;
             self.lay_out(self.browsing.is_some().then_some(&saved), cx);
         }
+        // Its rows are all here, unless it's the one still being read.
+        if !(self.exec.is_partial() && (self.running() || self.exec.is_paused())) {
+            self.forget_missing_rows(cx);
+        }
         self.follow_search(cx);
         cx.notify();
+    }
+
+    /// Once a result has all its rows: a selection from the run before may be past them.
+    fn forget_missing_rows(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let selection = t.selection();
+            if !t.delegate_mut().forget_missing_rows(selection) {
+                t.clear_selection(cx);
+            }
+        });
     }
 
     fn status(&self, paged: bool, cx: &App) -> String {
