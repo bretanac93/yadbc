@@ -3,6 +3,7 @@
 
 use gpui_kit::component::input::EditorState;
 use gpui_kit::component::table::{ColumnSort, TableSelection};
+use yadbc_core::layout::TableLayout;
 use yadbc_core::schema::Browse;
 use gpui_kit::{Entity, Pixels};
 use yadbc_core::structure::Structure;
@@ -25,12 +26,14 @@ pub(super) struct Browsing {
     pub restore: Option<(usize, TableSelection)>,
     /// The SQL of the staged edits, while it's shown instead of the rows.
     pub review: Option<Review>,
+    /// The table's layout, when the connection has no file to keep it in.
+    pub layout: TableLayout,
 }
 
 impl Browsing {
     pub fn new(schema: &str, table: &str, order: Option<(String, bool)>, view: usize) -> Self {
         let browse = Browse { order, ..Browse::new(schema, table) };
-        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None, review: None }
+        Self { browse, view, pk: None, structure: Load::Idle, ddl: None, restore: None, review: None, layout: TableLayout::default() }
     }
 
     /// Sorts by a column header's new state, from the first page. Returns the

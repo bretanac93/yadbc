@@ -126,6 +126,7 @@ pub(super) struct Place {
     pub view: usize,
     /// The row at the top of the grid.
     pub top: usize,
+    /// By the result's column, as the layout may change meanwhile.
     pub selection: TableSelection,
 }
 

@@ -11,7 +11,8 @@ impl QueryView {
     pub(super) fn place(&self, cx: &App) -> Option<Place> {
         let b = self.browsing.as_ref()?;
         let t = self.table.read(cx);
-        Some(Place { browse: b.browse.clone(), view: b.view, top: t.visible_range().rows().start, selection: t.selection() })
+        let selection = columns::map_column(t.selection(), |place| t.delegate().columns.at(place));
+        Some(Place { browse: b.browse.clone(), view: b.view, top: t.visible_range().rows().start, selection })
     }
 
     /// The rows `row` of the browsed table references, and those that reference it.
@@ -128,7 +129,7 @@ impl QueryView {
         let Some((top, selection)) = self.browsing.as_mut().and_then(|b| b.restore.take()) else { return };
         self.table.update(cx, |t, cx| {
             let (rows, cols) = (t.delegate().rs.rows(), t.delegate().columns.len());
-            match selection {
+            match columns::map_column(selection, |col| t.delegate().columns.place_of(col)) {
                 TableSelection::Cell(r, c) if r < rows && c < cols => t.set_selected_cell(r, c, cx),
                 TableSelection::Row(r) if r < rows => t.set_selected_row(r, cx),
                 TableSelection::Column(c) if c < cols => t.set_selected_col(c, cx),
