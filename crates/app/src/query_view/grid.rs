@@ -14,6 +14,16 @@ const MAX_CELL_CHARS: usize = 200;
 pub(super) struct Grid {
     /// Shared with an export in progress, so it needn't copy the rows.
     pub(super) rs: Arc<ResultSet>,
+    /// Which of its columns are shown, and where.
+    pub(super) columns: Columns,
+    /// Which of the run's results `rs` is.
+    pub(super) shown: usize,
+    /// The names and arrangement of the results that were shown, by result.
+    pub(super) arranged: BTreeMap<usize, (Vec<String>, Columns)>,
+    /// The result shown when the SQL ran again, until the next one arrives.
+    pub(super) rerun: Option<usize>,
+    pub(super) on_arrange: Option<OnArrange>,
+    /// By the result's column, shown or not.
     pub(super) widths: Vec<Pixels>,
     /// Header clicks sort on the server; only while browsing a table.
     pub(super) sortable: bool,
@@ -25,13 +35,13 @@ pub(super) struct Grid {
     pub(super) on_follow: Option<OnFollow>,
     /// Edits waiting for Save; only while browsing a table with a primary key.
     pub(super) changes: Changes,
-    /// The cell being edited in place, and its input.
+    /// The cell being edited in place (row, the result's column), and its input.
     pub(super) editing: Option<(usize, usize, Entity<InputState>)>,
     /// The next cell selection comes from Shift+arrows: grow the range.
     pub(super) extending: bool,
     /// The cell a Shift+click or Shift+arrow range starts from: the last one picked without Shift.
     pub(super) anchor: Option<(usize, usize)>,
-    /// Selected cells, both corners included: (rows, columns).
+    /// Selected cells, both corners included: (rows, places in `columns`).
     pub(super) range: Option<(RangeInclusive<usize>, RangeInclusive<usize>)>,
 }
 
@@ -60,12 +70,29 @@ impl Grid {
         if !self.changes.is_empty() || self.editing.is_some() {
             return false;
         }
+        self.keep_arrangement();
         let (rs, swapped) = match exec.show(i, std::mem::take(&mut self.rs)) {
             Ok(rs) => (rs, true),
             Err(kept) => (kept, false),
         };
         self.rs = rs;
+        if swapped {
+            (self.shown, self.columns) = (i, Columns::all(self.rs.columns.len()));
+        }
         swapped
+    }
+
+    /// The text to copy for `selection`: what's on screen, so shown columns in their order.
+    pub(super) fn copied(&self, selection: TableSelection) -> Option<String> {
+        let (rows, cols) = (self.rs.rows() + self.changes.added.len(), self.columns.len());
+        let cell = |r, place| self.columns.at(place).and_then(|c| self.value(r, c).flatten()).unwrap_or("").to_string();
+        Some(match (selection, &self.range) {
+            (TableSelection::Cell(..), Some((rows, places))) => tsv(rows.clone(), places.clone(), cell),
+            (TableSelection::Cell(r, place), None) => cell(r, place),
+            (TableSelection::Row(r), _) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
+            (TableSelection::Column(place), _) => tsv(0..=rows.saturating_sub(1), place..=place, cell),
+            (TableSelection::None, _) => return None,
+        })
     }
 
     /// A row index from the selection, whether a row or a cell is selected.
@@ -97,31 +124,37 @@ impl Grid {
 
 impl TableDelegate for Grid {
     fn columns_count(&self, _: &App) -> usize {
-        self.rs.columns.len()
+        self.columns.len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
         self.rs.rows() + self.changes.added.len()
     }
 
-    fn column(&self, ix: usize, _: &App) -> Column {
+    fn column(&self, place: usize, _: &App) -> Column {
+        // The table asks only for places below `columns_count`.
+        let ix = self.columns.at(place).unwrap_or_default();
         let name = self.rs.columns[ix].clone();
         let width = self.widths.get(ix).copied().unwrap_or(px(120.));
         let sort = match &self.sort {
             Some((col, desc)) if *col == name => if *desc { ColumnSort::Descending } else { ColumnSort::Ascending },
             _ => ColumnSort::Default,
         };
-        let column = Column::new(SharedString::from(format!("{ix}")), name).width(width);
+        // Not movable: dragging a header would reorder the table's columns but not ours.
+        let column = Column::new(SharedString::from(format!("{ix}")), name).width(width).movable(false);
+        // They lead `columns`, as the table needs.
+        let column = if self.columns.is_pinned(ix) { column.fixed_left() } else { column };
         if self.sortable { column.sort(sort) } else { column }
     }
 
-    fn perform_sort(&mut self, col: usize, sort: ColumnSort, window: &mut Window, cx: &mut Context<TableState<Self>>) {
-        let (Some(on_sort), Some(name)) = (self.on_sort.clone(), self.rs.columns.get(col).cloned()) else { return };
+    fn perform_sort(&mut self, place: usize, sort: ColumnSort, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        let (Some(on_sort), Some(name)) = (self.on_sort.clone(), self.columns.at(place).and_then(|c| self.rs.columns.get(c)).cloned()) else { return };
         // The view re-queries, which updates this table: not while it's mid-update.
         window.defer(cx, move |window, cx| on_sort(name, sort, window, cx));
     }
 
-    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+    fn cell_label(&self, row: usize, place: usize, _: &App) -> Option<SharedString> {
+        let col = self.columns.at(place)?;
         Some(match self.value(row, col) {
             None => "DEFAULT".into(),
             Some(None) => "NULL".into(),
@@ -129,13 +162,18 @@ impl TableDelegate for Grid {
         })
     }
 
+    fn render_th(&mut self, place: usize, _: &mut Window, cx: &mut Context<TableState<Self>>) -> impl IntoElement {
+        self.render_heading(place, cx)
+    }
+
     fn render_td(
         &mut self,
         row: usize,
-        col: usize,
+        place: usize,
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let Some(col) = self.columns.at(place) else { return div() };
         if let Some((_, _, input)) = self.editing.as_ref().filter(|(r, c, _)| (*r, *c) == (row, col)) {
             return div().child(Input::new(input).xsmall().text_size(px(crate::fonts::table_size(cx))).aria_label("Cell value"));
         }
@@ -180,7 +218,7 @@ impl TableDelegate for Grid {
                 div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
             }
         };
-        if self.range.as_ref().is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&col)) {
+        if self.range.as_ref().is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&place)) {
             return cell.w_full().bg(theme.selection);
         }
         if self.changes.deleted.contains(&row) {
@@ -206,7 +244,8 @@ pub(super) fn scale_widths(names: &[String], widths: &mut [Pixels], saved: &BTre
 mod tests {
     use yadbc_core::{Chunk, Event};
 
-    use super::{Arc, BTreeMap, Changes, Execution, Grid, PLACEHOLDER, ResultSet, px, scale_widths};
+    use super::{Arc, BTreeMap, Changes, Columns, Execution, Grid, PLACEHOLDER, ResultSet, TableSelection, px, scale_widths};
+    use yadbc_core::layout::TableLayout;
 
     /// Every surface showing a cell (the grid, its labels, the preview, copy) reads `value`.
     #[test]
@@ -230,6 +269,34 @@ mod tests {
         // The key that finds the row is the real one.
         let key = vec![("id".to_string(), Some("7".to_string()))];
         assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap()[0], yadbc_core::edit::Change::Delete { key });
+    }
+
+    /// With `c` pinned and `b` hidden, copies follow the screen, while staged
+    /// edits and exports go by the result's own columns.
+    #[test]
+    fn copies_follow_the_screen_and_edits_the_result() {
+        let names: Vec<String> = ["id", "b", "c"].map(String::from).into();
+        let mut rs = ResultSet::new(names.clone(), vec![]);
+        let mut chunk = Chunk::new(3);
+        for v in ["1", "b1", "c1", "2", "b2", "c2"] {
+            chunk.push(Some(v));
+        }
+        rs.append(chunk);
+        let layout = TableLayout { pinned: vec!["c".into()], hidden: vec!["b".into()], ..TableLayout::default() };
+        let mut grid = Grid { rs: Arc::new(rs), columns: Columns::laid_out(&names, &layout), ..Grid::default() };
+        assert_eq!(grid.copied(TableSelection::Row(0)).unwrap(), "c1\t1");
+        assert_eq!(grid.copied(TableSelection::Column(0)).unwrap(), "c1\nc2");
+        assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "2");
+        grid.range = Some((0..=1, 0..=1));
+        assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "c1\t1\nc2\t2");
+        let col = grid.columns.at(0).unwrap();
+        grid.changes.set(&grid.rs, 0, col, Some("new".into()));
+        let key = vec![("id".to_string(), Some("1".to_string()))];
+        let set = vec![("c".to_string(), Some("new".to_string()))];
+        assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap(), [yadbc_core::edit::Change::Update { key, set }]);
+        let mut csv = vec![];
+        yadbc_core::csv::write(&grid.rs, &mut csv).unwrap();
+        assert!(csv.starts_with(b"id,b,c"), "an export has every column");
     }
 
     /// Two results of one run, as from the filter `id = 1; select * from t where id = 2`.

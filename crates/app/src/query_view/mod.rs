@@ -30,6 +30,7 @@ use crate::schema_tree::SchemaTree;
 
 mod browsing;
 mod checking;
+mod columns;
 mod confirm;
 mod editing;
 mod execution;
@@ -45,6 +46,7 @@ mod structure;
 mod transaction;
 
 use browsing::Browsing;
+use columns::{Columns, OnArrange};
 use transaction::Work;
 use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
@@ -240,10 +242,18 @@ impl QueryView {
         let on_follow: OnFollow = Rc::new(move |row, col, window, cx| {
             let _ = weak.update(cx, |this, cx| this.follow_cell(row, col, window, cx));
         });
-        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), ..Grid::default() };
+        let weak = cx.entity().downgrade();
+        let on_arrange: OnArrange = Rc::new(move |change, window, cx| {
+            let _ = weak.update(cx, |this, cx| this.arrange(change, window, cx));
+        });
+        let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), on_arrange: Some(on_arrange), ..Grid::default() };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
-            TableEvent::DoubleClickedCell(row, col) => this.start_edit(*row, *col, window, cx),
+            TableEvent::DoubleClickedCell(row, place) => {
+                if let Some(col) = table.read(cx).delegate().columns.at(*place) {
+                    this.start_edit(*row, col, window, cx);
+                }
+            }
             // With Shift held (click or arrows), the range grows from the anchor to this cell.
             TableEvent::SelectCell(row, col) => {
                 table.update(cx, |t, cx| {
@@ -260,8 +270,9 @@ impl QueryView {
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
                 let grid = table.read(cx).delegate();
-                let changed = browsing::changed_widths(&grid.widths, widths, &grid.rs.columns);
-                table.update(cx, |t, _| t.delegate_mut().widths = widths.clone());
+                let widths = grid.columns.by_result(widths, &grid.widths);
+                let changed = browsing::changed_widths(&grid.widths, &widths, &grid.rs.columns);
+                table.update(cx, |t, _| t.delegate_mut().widths = widths);
                 this.save_layout(|l| l.widths.extend(changed));
             }
             TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => table.update(cx, |t, cx| {
@@ -696,7 +707,7 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
         self.changes_schema = changes_schema(&sql);
-        self.exec = Execution::start(query);
+        let last = std::mem::replace(&mut self.exec, Execution::start(query));
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
@@ -708,8 +719,10 @@ impl QueryView {
         self._edit = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
+            grid.end_run(&last);
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
+            grid.columns = Columns::default();
             t.refresh(cx);
         });
         self.read(Some(ROW_CAP), window, cx);
@@ -904,13 +917,19 @@ impl QueryView {
 
     /// The browsed table's layout; the default otherwise.
     fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
-        self.browsing.as_ref().map(|b| self.layout(&b.browse.schema, &b.browse.table)).unwrap_or_default()
+        let Some(b) = &self.browsing else { return Default::default() };
+        match self.layout_place(&b.browse.schema, &b.browse.table) {
+            Some(_) => self.layout(&b.browse.schema, &b.browse.table),
+            None => b.layout.clone(),
+        }
     }
 
-    fn save_layout(&self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+    fn save_layout(&mut self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
         let Some(b) = &self.browsing else { return };
         if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
             let _ = yadbc_core::layout::update(&path, &key, change);
+        } else if let Some(b) = &mut self.browsing {
+            change(&mut b.layout);
         }
     }
 
@@ -942,19 +961,7 @@ impl QueryView {
     /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
     fn copy(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
-        let grid = table.delegate();
-        let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.rs.columns.len());
-        let cell = |r, c| grid.value(r, c).flatten().unwrap_or("").to_string();
-        let text = match table.selection() {
-            TableSelection::Cell(..) if grid.range.is_some() => {
-                let (rows, cols) = grid.range.clone().unwrap_or((0..=0, 0..=0));
-                tsv(rows, cols, cell)
-            }
-            TableSelection::Cell(r, c) => cell(r, c),
-            TableSelection::Row(r) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
-            TableSelection::Column(c) => tsv(0..=rows.saturating_sub(1), c..=c, cell),
-            TableSelection::None => return,
-        };
+        let Some(text) = table.delegate().copied(table.selection()) else { return };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
@@ -1125,7 +1132,7 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let Some((r, c)) = t.selected_cell() else { return };
             let grid = t.delegate();
-            let (last_row, last_col) = ((grid.rs.rows() + grid.changes.added.len()).saturating_sub(1), grid.rs.columns.len().saturating_sub(1));
+            let (last_row, last_col) = ((grid.rs.rows() + grid.changes.added.len()).saturating_sub(1), grid.columns.len().saturating_sub(1));
             let row = r.saturating_add_signed(rows).min(last_row);
             let col = c.saturating_add_signed(cols).min(last_col);
             t.delegate_mut().extending = true;
@@ -1139,17 +1146,20 @@ impl QueryView {
         if self.unsaved(cx) {
             return;
         }
-        let saved = self.saved_layout().widths;
+        let saved = self.saved_layout();
         let exec = &mut self.exec;
-        self.table.update(cx, |t, cx| {
+        let shown = self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             if !grid.show(exec, i) {
-                return;
+                return false;
             }
             (grid.anchor, grid.range) = (None, None);
-            grid.fit_widths(&saved, crate::fonts::table_size(cx));
-            t.refresh(cx);
+            grid.fit_widths(&saved.widths, crate::fonts::table_size(cx));
+            true
         });
+        if shown {
+            self.lay_out(self.browsing.is_some().then_some(&saved), cx);
+        }
         cx.notify();
     }
 
