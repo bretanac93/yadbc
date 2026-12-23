@@ -367,12 +367,10 @@ impl QueryView {
         let row = self.inspected_row(cx);
         let grid = self.table.read(cx).delegate();
         let rows = grid.rs.rows() + grid.changes.added.len();
-        // Counted as the pager does, from the table's first page.
-        let before = self.browsing.as_ref().map_or(0, |b| b.browse.page * Browse::PAGE_ROWS);
         let title = match row {
             None => "No row selected".to_string(),
             Some(row) if row >= grid.rs.rows() => "New row".into(),
-            Some(row) => format!("Row {}", fmt_count((before + row + 1) as u64)),
+            Some(row) => format!("Row {}", fmt_count((grid.first_row + row + 1) as u64)),
         };
         let deleted = row.is_some_and(|r| grid.changes.deleted.contains(&r));
         let view = cx.entity().downgrade();

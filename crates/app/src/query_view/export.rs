@@ -260,7 +260,7 @@ impl QueryView {
         let Inserts { which, table, .. } = self.export.inserts.as_ref()?;
         let theme = cx.theme();
         let rows = self.rows_to_export(which, cx);
-        let before = self.browsing.as_ref().map_or(0, |b| b.browse.page * Browse::PAGE_ROWS);
+        let before = self.table.read(cx).delegate().first_row;
         let what = inserts_label(which, rows.as_ref().map_or(0, |r| r.len()), before);
         let typed = table.read(cx).value();
         let name = export::table_name(&typed, self.session.dialect());

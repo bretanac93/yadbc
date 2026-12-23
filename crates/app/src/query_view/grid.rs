@@ -16,6 +16,9 @@ pub(super) struct Grid {
     pub(super) rs: Arc<ResultSet>,
     /// Which of its columns are shown, and where.
     pub(super) columns: Columns,
+    /// How many rows of a browsed table come before `rs`, on the pages before. The
+    /// tab's page can be another already, when loading it was refused.
+    pub(super) first_row: usize,
     /// Which of the run's results `rs` is.
     pub(super) shown: usize,
     /// The names and arrangement of the results that were shown, by result.

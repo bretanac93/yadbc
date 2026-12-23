@@ -235,12 +235,7 @@ impl QueryView {
                     this.notice = Some(Err(refusal.into()));
                     return cx.notify();
                 }
-                if this.stays_put(cx) {
-                    return;
-                }
-                if let Some(b) = &mut this.browsing {
-                    b.browse = browse;
-                }
+                b.browse = browse;
                 this.run(Run::Browse, window, cx);
             }
         });
@@ -723,6 +718,7 @@ impl QueryView {
         let sort = browse.as_ref().and_then(|b| b.order.clone());
         let sortable = browse.is_some();
         let key_columns = browse.as_ref().map(|b| self.key_columns(&b.schema, &b.table, cx)).unwrap_or_default();
+        let first_row = browse.as_ref().map_or(0, |b| b.page * Browse::PAGE_ROWS);
         let pk = browse.filter(|_| !self.session.is_read_only()).and_then(|b| self.primary_key(&b.schema, &b.table, cx));
         if let Some(b) = &mut self.browsing {
             (b.pk, b.review) = (pk, None);
@@ -731,6 +727,7 @@ impl QueryView {
         self.export.inserts = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
+            grid.first_row = first_row;
             grid.end_run(&last);
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
@@ -909,17 +906,7 @@ impl QueryView {
         self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }
 
-    /// Whether another page, sort or filter would be refused. To ask before
-    /// changing any: the rows stay, and are numbered by the page.
-    fn stays_put(&mut self, cx: &mut Context<Self>) -> bool {
-        // While the connection is busy it's loaded after, see `run_confirmed`.
-        (self.tx.busy.is_none() || self.has_changes(cx)) && self.unsaved(cx)
-    }
-
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stays_put(cx) {
-            return;
-        }
         let Some(b) = &mut self.browsing else { return };
         let sort = b.sort(col, sort);
         self.run(Run::Browse, window, cx);
@@ -928,9 +915,6 @@ impl QueryView {
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.stays_put(cx) {
-            return;
-        }
         let Some(b) = &mut self.browsing else { return };
         b.browse.page = b.browse.page.saturating_add_signed(delta);
         self.run(Run::Browse, window, cx);
