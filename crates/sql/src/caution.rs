@@ -67,8 +67,6 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             end
         }
         Part::Code(i) => {
-            // SQLite quotes names in brackets too; `scan` doesn't know.
-            clear &= postgres || mysql || b[i] != b'[';
             if b[i] == b'(' {
                 out.push(Token::Open { glued: last_end == i });
             } else if !b[i].is_ascii_whitespace() {
@@ -81,11 +79,8 @@ fn tokens(sql: &str, dialect: Dialect) -> Option<Vec<Token>> {
             clear &= match b[r.start] {
                 // MySQL runs what's in `/*! … */`. Postgres comments nest.
                 b'/' => !(mysql && (text.starts_with("/*!") || text.starts_with("/*M!"))) && !(postgres && text[2..].contains("/*")),
-                // MySQL wants a space after `--`. Postgres ends the line at a lone `\r` too.
-                b'-' | b'#' => {
-                    let bare = mysql && text.starts_with("--") && text[2..].starts_with(|c: char| !c.is_ascii_whitespace() && !c.is_ascii_control());
-                    !bare && !text.trim_end_matches(['\r', '\n']).contains('\r')
-                }
+                // Postgres ends the line at a lone `\r` too.
+                b'-' | b'#' => !text.trim_end_matches(['\r', '\n']).contains('\r'),
                 b'\'' => !escapes(text, '\''),
                 // Postgres's names have no escapes.
                 b'"' => postgres || !escapes(text, '"'),

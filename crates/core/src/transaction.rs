@@ -537,6 +537,20 @@ mod tests {
             assert_eq!(RT.block_on(late).unwrap_err(), GONE, "{next}");
             RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
         }
+        // Set beforehand, a plain commit begins the next one too.
+        run(&session, "set completion_type = 'CHAIN'").unwrap();
+        RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+        let before = session.transaction();
+        for same in ["savepoint s", "rollback to savepoint s", "select 1 as start"] {
+            run(&session, same).unwrap();
+            assert_eq!(session.transaction(), before, "{same}");
+        }
+        run(&session, "commit").unwrap();
+        assert_eq!(state(&session), TxState::Open);
+        let late = session.apply_within(vec!["insert into yadbc_tx.t values (900)".into()], before);
+        assert_eq!(RT.block_on(late).unwrap_err(), GONE);
+        run(&session, "set completion_type = 'NO_CHAIN'").unwrap();
+        RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
 
         // Closing asks while a run may have opened one: known once its statement
         // ends, only suspected inside a procedure.

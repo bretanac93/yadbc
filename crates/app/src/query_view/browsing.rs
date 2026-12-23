@@ -83,6 +83,13 @@ mod tests {
         assert!(refused("id = 1; select * from other"));
         assert!(refused("1 = 1; insert into audit values ('again'); select 1"));
         assert!(refused("1 = 0 union all select * from other"));
+        let refuses = |filter: &str, dialect| Browsing::refusal(&format!("select * from t\nwhere {filter}\n limit 1000"), dialect).is_some();
+        let (lite, my) = (yadbc_core::Dialect::SQLITE, yadbc_core::Dialect::MYSQL);
+        assert!(refuses("0 and exists(select 1 as [x(]) union all select 2", lite), "a name in brackets");
+        assert!(!refuses("[union] = 1 and [a;b] = 2", lite));
+        assert!(refuses("-1--1 union all select 2", my), "not a comment there");
+        assert!(refuses("1 = 0 /*! union all select 2 */", my), "nor this");
+        assert!(!refuses("name = 'it\\'s' -- union", my));
         for fine in ["id = 1", "name = 'a; b union c'", "id in (select 1 union select 2)", "id > 1 order by name", "id = 1 -- ; select 2"] {
             assert!(!refused(fine), "{fine}");
         }

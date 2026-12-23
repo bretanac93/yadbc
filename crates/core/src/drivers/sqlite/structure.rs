@@ -9,13 +9,13 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
     let t = lit(table);
     let info = rows(session, format!("select type, sql from sqlite_master where name = {t} and type in ('table', 'view')")).await?;
     let info = info.first().ok_or_else(|| format!("No table {table}."))?;
-    let columns: Vec<Column> = rows(session, format!("select name, type, not \"notnull\", pk > 0, dflt_value from pragma_table_info({t}) order by cid"))
+    let columns: Vec<Column> = rows(session, format!("select name, type, not \"notnull\", pk > 0, dflt_value from pragma_table_info({t}, 'main') order by cid"))
         .await?
         .iter()
         .map(|r| Column { name: text(r, 0), data_type: text(r, 1), nullable: flag(r, 2), primary_key: flag(r, 3), default: r[4].clone(), comment: None })
         .collect();
     let mut constraints = vec![];
-    let pk: Vec<String> = rows(session, format!("select name from pragma_table_info({t}) where pk > 0 order by pk"))
+    let pk: Vec<String> = rows(session, format!("select name from pragma_table_info({t}, 'main') where pk > 0 order by pk"))
         .await?
         .iter()
         .map(|r| Dialect::SQLITE.ident(&text(r, 0)))
@@ -25,7 +25,7 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
     }
     let fks = rows(session, format!(
         "select group_concat(quote(\"from\"), ', '), \"table\", group_concat(quote(\"to\"), ', ')
-         from pragma_foreign_key_list({t}) group by id order by id"
+         from pragma_foreign_key_list({t}, 'main') group by id order by id"
     ))
     .await?;
     constraints.extend(fks.iter().map(|r| Object {
@@ -36,7 +36,7 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
     }));
     let indexes: Vec<Object> = rows(session, format!(
         "select l.name, case when l.\"unique\" then 'unique' else '' end, m.sql, l.origin
-         from pragma_index_list({t}) l left join sqlite_master m on m.name = l.name order by l.name"
+         from pragma_index_list({t}, 'main') l left join sqlite_master m on m.name = l.name order by l.name"
     ))
     .await?
     .iter()

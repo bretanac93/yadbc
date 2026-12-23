@@ -203,6 +203,10 @@ mod tests {
         assert_eq!(rows(&session, "select v from temp.t"), [[s("temporary")]]);
         let shown = crate::schema::Browse::new("main", "t").query(&session);
         assert_eq!(rows(&session, &shown), [[s("1"), s("new")]], "nor are its rows shown");
+        rows(&session, "drop table temp.t; create temp table t (other text); select 1");
+        let columns = RT.block_on(crate::structure::structure(&session, "main", "t")).unwrap().columns;
+        assert_eq!(columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "v"], "nor its columns");
+        assert_eq!(RT.block_on(session.schema()).unwrap()[0].tables[0].columns.len(), 2);
         drop(session);
         let _ = std::fs::remove_file(&path);
     }

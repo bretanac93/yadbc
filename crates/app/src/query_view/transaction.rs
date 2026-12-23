@@ -189,7 +189,8 @@ impl QueryView {
                 let ended = this.session.transaction().ended_since(&this.tx.seen);
                 this.follow_transaction(false, cx);
                 // A browsed table goes back to what's in the database.
-                let reload = command == TxCommand::Rollback && result.is_ok() && this.browsing.is_some() && !this.has_changes(cx);
+                let rolled_back = command == TxCommand::Rollback && result.is_ok();
+                let reload = (this.run_after.take().is_some() || rolled_back) && this.browsing.is_some() && !this.has_changes(cx);
                 if reload {
                     this.run(Run::Browse, window, cx);
                 }
@@ -278,7 +279,7 @@ impl QueryView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.tx.busy = None;
                 // The rows may be from the transaction that was lost.
-                let reload = result.is_ok() && this.browsing.is_some() && !this.has_changes(cx);
+                let reload = (this.run_after.take().is_some() || result.is_ok()) && this.browsing.is_some() && !this.has_changes(cx);
                 let notice = Some(match result {
                     Ok(session) => {
                         (this.session, this.checker) = (session, None);

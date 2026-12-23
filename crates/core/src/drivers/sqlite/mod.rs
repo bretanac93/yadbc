@@ -153,7 +153,7 @@ impl Sqlite {
 
     /// On a read-only connection of its own.
     pub(crate) fn query_read_only(&self, sql: String) -> Query {
-        Self::with_access(self.path.clone(), true, self.masks.clone()).query(sql)
+        Self { limit: self.limit, ..Self::with_access(self.path.clone(), true, self.masks.clone()) }.query(sql)
     }
 
     /// The connection, opened if this is its first use or another file has taken

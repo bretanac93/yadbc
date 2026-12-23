@@ -354,6 +354,9 @@ mod tests {
         // As a subquery, for `insert into t select`.
         let slow = format!("select count(*) from ({})", ENDLESS.replace("{N}", "1000000000000"));
         timeouts(&session, "t", &slow, &count("3000000"), &ENDLESS.replace("{N}", "1000000000000"));
+        // Approved SQL runs read-only, in a session of its own.
+        let approved = session.clone().with_timeout(Some(LIMIT)).query_read_only(slow);
+        assert_eq!(RT.block_on(collect(approved)).err().as_deref(), Some(LATE));
         drop(session);
         std::fs::remove_dir_all(&dir).unwrap();
     }

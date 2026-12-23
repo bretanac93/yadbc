@@ -62,18 +62,26 @@ pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
         .into_iter()
         .filter_map(|r| {
             let text = &sql[r];
-            // What's in parentheses is another query's.
-            let mut words = placed_words(text, dialect).into_iter().filter(|w| w.depth == 0);
-            let mut first = words.next()?;
-            if first.word == "with" {
-                first = words.find(|w| ["select", "insert", "update", "delete", "merge", "values", "replace"].contains(&w.word.as_str()))?;
-            }
-            let head = match first.word.as_str() {
-                "update" => 2,
-                "delete" => 3,
-                _ => return None,
+            let words = placed_words(text, dialect);
+            let is = |i: usize, any: &[&str]| words.get(i).is_some_and(|w| any.contains(&w.word.as_str()));
+            // Postgres can change data in a `with` too: `with gone as (delete …) select …`.
+            let starts = |i: usize| match (i, is(0, &["with"])) {
+                (0, _) => true,
+                (_, false) => false,
+                (_, true) if words[i].depth == 0 => !is(i - 1, &["for", "do", "key"]),
+                (_, true) => is(i - 1, &["as", "materialized"]) && words[i - 1].depth < words[i].depth,
             };
-            (!words.any(|w| w.word == "where")).then(|| text[first.at..].split_whitespace().take(head).collect::<Vec<_>>().join(" "))
+            (0..words.len()).find_map(|i| {
+                let head = match words[i].word.as_str() {
+                    "update" => 2,
+                    "delete" => 3,
+                    _ => return None,
+                };
+                // Up to the end of its parentheses; what's in further ones is another query's.
+                let depth = words[i].depth;
+                let filtered = words[i..].iter().take_while(|w| w.depth >= depth).any(|w| w.depth == depth && w.word == "where");
+                (starts(i) && !filtered).then(|| text[words[i].at..].split_whitespace().take(head).collect::<Vec<_>>().join(" "))
+            })
         })
         .collect()
 }
@@ -82,7 +90,9 @@ pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
 /// statement, and no other query's rows are added to its own.
 pub fn is_one_select(sql: &str, dialect: Dialect) -> bool {
     let adds = |w: &PlacedWord| w.depth == 0 && ["union", "intersect", "except"].contains(&w.word.as_str());
-    statements(sql, dialect).len() == 1 && !placed_words(sql, dialect).iter().any(adds)
+    // MySQL runs what's in `/*! … */`.
+    let hidden = dialect.backslash_escapes && (sql.contains("/*!") || sql.contains("/*M!"));
+    !hidden && statements(sql, dialect).len() == 1 && !placed_words(sql, dialect).iter().any(adds)
 }
 
 /// The words of `sql` outside quotes and comments, lowercased.
@@ -150,7 +160,8 @@ fn skip(sql: &str, dialect: Dialect, i: usize) -> Option<usize> {
     Some(match b[i] {
         q @ (b'\'' | b'"') => skip_quoted(b, i + 1, q, dialect.backslash_escapes),
         b'`' => skip_quoted(b, i + 1, b'`', false),
-        b'-' if b.get(i + 1) == Some(&b'-') => line_end(),
+        b'[' if dialect.bracket_names => b[i..].iter().position(|&c| c == b']').map_or(b.len(), |n| i + n + 1),
+        b'-' if b.get(i + 1) == Some(&b'-') && (!dialect.spaced_dash_comments || b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())) => line_end(),
         b'#' if dialect.hash_comments => line_end(),
         b'/' if b.get(i + 1) == Some(&b'*') => skip_comment(b, i + 2, dialect.nested_comments),
         // Alone, as in `$1`, it's code.
@@ -320,7 +331,9 @@ mod tests {
         let nested = "update users set enabled = (select enabled from defaults where id = 1)";
         assert_eq!(unfiltered_writes(nested, PG), ["update users"]);
         assert_eq!(unfiltered_writes("with x as (select 1 where true) delete from users", PG), ["delete from users"]);
-        for filtered in ["with x as (select 1) delete from users where id in (select * from x)", "update t set a = (select 1) where b", "with x as (select 1) select * from x"] {
+        let inside = "with gone as (delete from users returning *), b as (select 1 where true) select * from gone where id = 1";
+        assert_eq!(unfiltered_writes(inside, PG), ["delete from users"]);
+        for filtered in ["with gone as materialized (delete from t where a returning *) select * from gone", "with x as (select 1) select * from t for update", "with x as (select 1) delete from users where id in (select * from x)", "update t set a = (select 1) where b", "with x as (select 1) select * from x"] {
             assert!(unfiltered_writes(filtered, PG).is_empty(), "{filtered}");
         }
     }

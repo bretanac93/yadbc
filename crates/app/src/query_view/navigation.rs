@@ -36,9 +36,20 @@ impl QueryView {
             || yadbc_core::schema::referencing(schemas, schema, table).next().is_some()
     }
 
+    /// Whether a transaction command is still running, and says so. The rows
+    /// couldn't load, so the last table's would stay under the next one's name.
+    fn between_transactions(&mut self, cx: &mut Context<Self>) -> bool {
+        let busy = self.tx.busy.is_some();
+        if busy {
+            self.notice = Some(Err("Wait for the transaction or the connection, then open it again.".into()));
+            cx.notify();
+        }
+        busy
+    }
+
     /// Opens a link's rows, in this tab; Back returns here.
     pub(super) fn follow(&mut self, target: Browse, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running() || self.unsaved(cx) {
+        if self.running() || self.between_transactions(cx) || self.unsaved(cx) {
             return;
         }
         let Some(from) = self.place(cx) else { return };
@@ -82,7 +93,7 @@ impl QueryView {
     }
 
     fn retrace(&mut self, step: fn(&mut relations::History, Place) -> Option<Place>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running() || self.unsaved(cx) {
+        if self.running() || self.between_transactions(cx) || self.unsaved(cx) {
             return;
         }
         let Some(current) = self.place(cx) else { return };

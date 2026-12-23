@@ -597,11 +597,15 @@ fn may_open_transaction(sql: &str) -> bool {
     sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
 }
 
-/// Whether `sql` may end the open transaction and begin the next: `begin` commits
-/// the one before. It errs towards yes, which only refuses work meant for the old one.
+/// Whether `sql`, after which a transaction is still open, may have ended the one
+/// before: `begin` commits it, and a commit or a rollback can begin the next, also
+/// without saying so (`completion_type`). It errs towards yes, which only refuses
+/// work meant for the old one.
 fn replaces_transaction(sql: &str) -> bool {
-    const WORDS: [&str; 4] = ["begin", "start", "chain", "completion_type"];
-    sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|word| WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)))
+    let words: Vec<String> = sql.split(|c: char| !(c.is_alphanumeric() || c == '_')).map(str::to_ascii_lowercase).collect();
+    let has = |word: &str| words.iter().any(|w| w == word);
+    // `rollback to` a savepoint stays in the same one.
+    has("begin") || has("commit") || (has("start") && has("transaction")) || (has("rollback") && !has("to"))
 }
 
 /// Notes the transaction state the server gave with its last answer.

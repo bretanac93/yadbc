@@ -10,8 +10,7 @@ const HIDDEN: &str = "'…'";
 
 /// `sql` without its values: `alter role …`, `select * from t where a = '…'`.
 pub fn sql(sql: &str, dialect: Dialect) -> String {
-    // SQLite's `[it's]` is a name, which the scanner takes for the start of a text.
-    if quotes_are_ambiguous(sql) || (dialect == Dialect::SQLITE && sql.contains('[')) {
+    if quotes_are_ambiguous(sql) {
         return head(sql);
     }
     let parts: Vec<String> = statements(sql, dialect).into_iter().map(|r| statement(&sql[r], dialect)).collect();
@@ -36,6 +35,8 @@ fn statement(sql: &str, dialect: Dialect) -> String {
             // A lone `$`, as in `$1`.
             '$' if end == i + 1 => out.push(c),
             '`' => out.push_str(&sql[i..end]),
+            // Without its end it could hold anything.
+            '[' if sql[i..end].ends_with(']') => out.push_str(&sql[i..end]),
             // Only Postgres never reads these as text.
             '"' if dialect == Dialect::POSTGRES => out.push_str(&sql[i..end]),
             '\'' | '"' | '$' => out.push_str(HIDDEN),
@@ -70,7 +71,8 @@ mod tests {
 
     #[test]
     fn a_bracketed_name_never_uncovers_a_value() {
-        assert_eq!(sql("select 1 as [it's], 'private'", LITE), "select 1 …");
+        assert_eq!(sql("select 1 as [it's], 'private'", LITE), "select 1 as [it's], '…'");
+        assert_eq!(sql("select [it, 'private'", LITE), "select");
     }
 
     #[test]

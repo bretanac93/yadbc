@@ -222,7 +222,13 @@ impl QueryView {
             let Some(b) = &mut this.browsing else { return };
             let enter = matches!(event, InputEvent::PressEnter { .. });
             if (enter || matches!(event, InputEvent::Change)) && b.filter_applies(enter, &value) {
-                (b.browse.filter, b.browse.page) = (value, 0);
+                let browse = Browse { filter: value, page: 0, ..b.browse.clone() };
+                // Refused before it's the table's: later reloads would fail on it.
+                if let Some(refusal) = Browsing::refusal(&browse.query(&this.session), this.session.dialect()) {
+                    this.notice = Some(Err(refusal.into()));
+                    return cx.notify();
+                }
+                b.browse = browse;
                 this.run(Run::Browse, window, cx);
             }
         });
@@ -629,7 +635,15 @@ impl QueryView {
         if let Run::Transact(command) = what {
             return self.transact(command, window, cx);
         }
-        if self.running() || self.tx.busy.is_some() || self.unsaved(cx) {
+        if self.tx.busy.is_some() {
+            match what {
+                // Its new sort, page or filter is already shown: load it after.
+                Run::Browse => self.run_after = Some(what),
+                Run::Editor { .. } | Run::Transact(_) => self.notice = Some(Err("Wait for the transaction or the connection, then run again.".into())),
+            }
+            return cx.notify();
+        }
+        if self.running() || self.unsaved(cx) {
             return;
         }
         self.notice = None;
@@ -640,10 +654,6 @@ impl QueryView {
         let sql = match (what, &browse) {
             (Run::Browse, Some(b)) => {
                 let sql = b.query(&self.session);
-                if let Some(refusal) = Browsing::refusal(&sql, self.session.dialect()) {
-                    self.notice = Some(Err(refusal.into()));
-                    return cx.notify();
-                }
                 // Show what runs, so it can be tweaked and rerun by hand.
                 self.editor.update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
                 self.sql_start = 0;
