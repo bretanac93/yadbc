@@ -798,8 +798,9 @@ mod tests {
     #[test]
     fn a_run_canceled_too_late_is_not_said_to_have_done_nothing() {
         let files = Files::new("cancel-half");
-        // Each statement is saved by itself, so the first one stays.
-        let p = files.propose("1", "delete from t where a = 1; insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select x from c");
+        // Each statement is saved by itself, so the first one stays. The second adds a
+        // single row, late: with many, SQLite's cache fills and locks out `rows`.
+        let p = files.propose("1", "delete from t where a = 1; insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 1000000000) select max(x) from c");
         let (approved, query) = files.approve(&p, Ok(files.session())).unwrap().send(&files.session(), &Dispatch::default()).unwrap();
         for _ in 0..500 {
             if files.rows() == 2 {
