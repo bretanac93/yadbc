@@ -270,7 +270,7 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite
     let mut batch = rusqlite::Batch::new(conn, sql);
     let (mut last, mut any_columns) = (0u64, false);
     while let Some(mut stmt) = batch.next()? {
-        if sink.unwanted() {
+        if sink.skips_rest() {
             return Ok(last);
         }
         if replaced && !stmt.expanded_sql().is_some_and(|sql| is_rollback(&sql)) {

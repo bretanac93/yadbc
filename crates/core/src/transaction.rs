@@ -525,6 +525,19 @@ mod tests {
         let forever = "with recursive g(n) as (select 1 union all select n + 1 from g where n < 1000) select /*+ no_bnl() */ 1 from g a, g b, g c, g d";
         transactions(&session, "yadbc_tx", rows, forever, "select sleep(0.6)");
 
+        // The server only ever says that one is open, not that it's the next one.
+        for next in ["commit and chain", "rollback and chain", "start transaction"] {
+            RT.block_on(session.transact(TxCommand::Begin)).unwrap();
+            let before = session.transaction();
+            run(&session, "select 1").unwrap();
+            assert_eq!(session.transaction(), before);
+            run(&session, next).unwrap();
+            assert_eq!(state(&session), TxState::Open);
+            let late = session.apply_within(vec!["insert into yadbc_tx.t values (900)".into()], before);
+            assert_eq!(RT.block_on(late).unwrap_err(), GONE, "{next}");
+            RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
+        }
+
         // Closing asks while a run may have opened one: known once its statement
         // ends, only suspected inside a procedure.
         let during = |sql: &str| {

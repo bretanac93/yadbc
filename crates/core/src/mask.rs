@@ -185,6 +185,14 @@ impl<K: Clone + Eq + Hash> Catalog<K> {
     }
 }
 
+/// Longest a query waits for the tables to be read again.
+const REFRESH_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The same under the session's time `limit`: just past it, so the run then knows it's late.
+pub(crate) fn refresh_within(limit: Option<std::time::Duration>) -> std::time::Duration {
+    limit.map_or(REFRESH_WITHIN, |l| REFRESH_WITHIN.min(l.saturating_add(std::time::Duration::from_millis(50))))
+}
+
 /// The SQL about to run, as far as masking its results needs.
 pub(crate) struct Statement {
     pub words: HashSet<String>,

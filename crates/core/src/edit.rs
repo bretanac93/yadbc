@@ -191,6 +191,23 @@ mod tests {
     }
 
     #[test]
+    fn sqlite_edits_never_go_to_a_temporary_table_of_the_same_name() {
+        let path = std::env::temp_dir().join(format!("yadbc-edit-temp-{}.db", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
+        let made = "(id integer primary key, v text)";
+        rows(&session, &format!("create table t {made}; insert into t values (1, 'saved'); create temp table t {made}; insert into temp.t values (1, 'temporary'); select 1"));
+        RT.block_on(session.save("main", "t", &[Change::Update { key: kv(&[("id", Some("1"))]), set: kv(&[("v", Some("new"))]) }])).unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(rows(&session, "select v from main.t"), [[s("new")]]);
+        assert_eq!(rows(&session, "select v from temp.t"), [[s("temporary")]]);
+        let shown = crate::schema::Browse::new("main", "t").query(&session);
+        assert_eq!(rows(&session, &shown), [[s("1"), s("new")]], "nor are its rows shown");
+        drop(session);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn sqlite_changes_apply_in_one_transaction() {
         let dir = std::env::temp_dir().join(format!("yadbc-edit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -204,7 +221,7 @@ mod tests {
             "create table t (id text primary key, n integer default 7, v text default 'dflt');
              insert into t (id, n, v) values ('a', 1, 'x'), ('b', 2, 'y'), ('c', 3, 'z')",
         );
-        quoted_names_and_composite_key(&session, "main", "`odd 't`");
+        quoted_names_and_composite_key(&session, "main", "`main`.`odd 't`");
         all_default_row(&session, "main", "integer primary key");
     }
 
