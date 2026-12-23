@@ -60,10 +60,7 @@ impl QueryView {
         let steps = rows.into_iter().enumerate().map(|(i, (depth, node))| {
             let share = node.self_ms.filter(|_| total > 0.).map_or(0., |t| (t / total).clamp(0., 1.));
             let off = node.misestimate().filter(|m| *m >= Node::MISESTIMATE);
-            let rows = node.rows.map(|r| match node.estimated_rows {
-                Some(est) => format!("{} (est. {})", row_count(r as u64), fmt_count(est as u64)),
-                None => row_count(r as u64),
-            });
+            let rows = rows_label(node);
             div()
                 .id(("plan-step", i))
                 .relative()
@@ -104,5 +101,29 @@ impl QueryView {
             .child(header(summary))
             .child(v_flex().id("plan").flex_1().min_h_0().overflow_y_scroll().children(steps))
             .into_any_element()
+    }
+}
+
+/// What a step says about its rows: how many against the estimate, or the
+/// estimate alone when the plan wasn't run.
+fn rows_label(node: &Node) -> Option<String> {
+    match (node.rows, node.estimated_rows) {
+        (Some(rows), Some(est)) => Some(format!("{} (est. {})", row_count(rows as u64), fmt_count(est as u64))),
+        (Some(rows), None) => Some(row_count(rows as u64)),
+        (None, est) => est.map(|est| format!("est. {}", row_count(est as u64))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Node, rows_label};
+
+    #[test]
+    fn estimates_show_without_a_run() {
+        let label = |rows, estimated_rows| rows_label(&Node { rows, estimated_rows, ..Node::default() });
+        assert_eq!(label(Some(2.), Some(1200.)).as_deref(), Some("2 rows (est. 1,200)"));
+        assert_eq!(label(Some(1.), None).as_deref(), Some("1 row"));
+        assert_eq!(label(None, Some(1200.)).as_deref(), Some("est. 1,200 rows"), "only planned");
+        assert_eq!(label(None, None), None);
     }
 }

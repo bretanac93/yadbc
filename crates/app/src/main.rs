@@ -655,6 +655,15 @@ fn connection_key(n: usize) -> String {
     if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Alt+{n}") }
 }
 
+/// `text` naming shortcuts with Ctrl, as this system has them: Cmd on macOS.
+fn shortcut(text: &str) -> String {
+    shortcut_on(cfg!(target_os = "macos"), text)
+}
+
+fn shortcut_on(mac: bool, text: &str) -> String {
+    if mac { text.replace("Ctrl+", "Cmd+") } else { text.into() }
+}
+
 fn on_connection_keys(el: Div, cx: &mut Context<Shell>) -> Div {
     el.on_action(cx.listener(|this, _: &Connection1, window, cx| this.activate(0, window, cx)))
         .on_action(cx.listener(|this, _: &Connection2, window, cx| this.activate(1, window, cx)))
@@ -1081,4 +1090,13 @@ fn main() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shortcuts_are_named_as_the_system_has_them() {
+        assert_eq!(super::shortcut_on(true, "Ctrl+Enter to run · Ctrl+Shift+Enter to run all"), "Cmd+Enter to run · Cmd+Shift+Enter to run all");
+        assert_eq!(super::shortcut_on(false, "Explain (Ctrl+Shift+E)"), "Explain (Ctrl+Shift+E)");
+    }
 }

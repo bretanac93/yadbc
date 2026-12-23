@@ -1,21 +1,75 @@
 //! [`crate::explain`]: EXPLAIN ANALYZE in a transaction that is rolled back,
 //! read from its tree of `-> step  (cost=… rows=…) (actual time=a..b rows=… loops=…)`.
+//! Single-table updates and deletes have no tree: they're read from the plain table.
+
+use mysql_async::Row;
 
 use super::Mysql;
 use crate::Stopper;
 use crate::explain::{Node, Plan};
 
+/// What stands in for the tree of a statement that MySQL doesn't run with iterators.
+const NO_TREE: &str = "not executable by iterator executor";
+
 pub(crate) async fn explain(mysql: &Mysql, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
-    let mut tree = mysql.rolled_back(format!("explain analyze {sql}"), stopper).await?.concat();
-    // Single-table updates and deletes can't be measured: plan them only.
-    if tree.contains("not executable by iterator executor") {
-        tree = mysql.rolled_back(format!("explain format=tree {sql}"), stopper).await?.concat();
+    let mut text = tree(mysql, "explain analyze", sql, stopper).await?;
+    // Not everything can be measured: an insert is only planned.
+    if text.contains(NO_TREE) {
+        text = tree(mysql, "explain format=tree", sql, stopper).await?;
     }
-    let mut plan = read(&tree);
+    // Updates and deletes of one table have no tree either, only the table.
+    if text.contains(NO_TREE) {
+        let rows = mysql.rolled_back::<Row>(format!("explain format=traditional {sql}"), stopper).await?;
+        return Ok(write(rows.iter().map(step)));
+    }
+    let mut plan = read(&text);
     if plan.roots.iter().all(|n| n.total_ms.is_some()) {
         plan.execution_ms = plan.roots.iter().filter_map(|n| n.total_ms).reduce(f64::max);
     }
     Ok(plan)
+}
+
+async fn tree(mysql: &Mysql, explain: &str, sql: &str, stopper: &Stopper) -> Result<String, String> {
+    let rows = mysql.rolled_back::<Option<String>>(format!("{explain} {sql}"), stopper).await?;
+    Ok(rows.into_iter().flatten().collect())
+}
+
+/// A row of `explain format=traditional`: how a statement reads one table.
+fn step(row: &Row) -> Node {
+    let text = |column: &str| row.get_opt::<Option<String>, _>(column).and_then(Result::ok).flatten();
+    Node {
+        title: title(&text("select_type").unwrap_or_default(), text("type").as_deref(), text("table").as_deref(), text("key").as_deref()),
+        details: text("Extra").into_iter().collect(),
+        estimated_rows: text("rows").and_then(|r| r.parse().ok()),
+        ..Node::default()
+    }
+}
+
+/// "Update: index range scan on t using PRIMARY", in the words of MySQL's own trees.
+fn title(select_type: &str, access: Option<&str>, table: Option<&str>, key: Option<&str>) -> String {
+    let what = select_type.to_lowercase();
+    let mut title = what[..what.len().min(1)].to_uppercase() + what.get(1..).unwrap_or_default();
+    // No table is read when, say, the condition can't be true; the details say so.
+    if let (Some(access), Some(table)) = (access, table) {
+        let access = match access {
+            "ALL" => "table scan",
+            "index" => "index scan",
+            "range" => "index range scan",
+            "const" | "eq_ref" | "ref" | "ref_or_null" | "unique_subquery" | "index_subquery" => "index lookup",
+            other => &other.replace('_', " "),
+        };
+        title += &format!(": {access} on {table}");
+        if let Some(key) = key {
+            title += &format!(" using {key}");
+        }
+    }
+    title
+}
+
+/// The first step is the write; the others are its subqueries.
+fn write(mut steps: impl Iterator<Item = Node>) -> Plan {
+    let root = steps.next().map(|write| Node { children: steps.collect(), ..write });
+    Plan { roots: root.into_iter().collect(), ..Plan::default() }
 }
 
 /// The value after `key` in `text`, up to a space or `)`.
@@ -74,6 +128,17 @@ fn read(tree: &str) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_without_a_tree_read_like_one() {
+        assert_eq!(title("UPDATE", Some("range"), Some("t"), Some("PRIMARY")), "Update: index range scan on t using PRIMARY");
+        assert_eq!(title("DELETE", Some("ALL"), Some("t"), None), "Delete: table scan on t");
+        assert_eq!(title("DEPENDENT SUBQUERY", Some("eq_ref"), Some("u"), Some("k")), "Dependent subquery: index lookup on u using k");
+        assert_eq!(title("UPDATE", None, None, None), "Update", "nothing to read");
+        let node = |title: &str| Node { title: title.into(), ..Node::default() };
+        let plan = write([node("Update"), node("Subquery")].into_iter());
+        assert_eq!((plan.roots.len(), &plan.roots[0].children[0].title[..]), (1, "Subquery"));
+    }
 
     #[test]
     fn reads_mysql_trees() {

@@ -26,7 +26,7 @@ impl Render for QueryView {
                             .ghost()
                             .xsmall()
                             .label("Run")
-                            .tooltip("Run selection or current statement (Ctrl+Enter)")
+                            .tooltip(crate::shortcut("Run selection or current statement (Ctrl+Enter)"))
                             .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
                     )
                 }
@@ -36,7 +36,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Explain")
-                    .tooltip("Explain the current statement (Ctrl+Shift+E)")
+                    .tooltip(crate::shortcut("Explain the current statement (Ctrl+Shift+E)"))
                     .disabled(running)
                     .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
             )
@@ -45,7 +45,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Format")
-                    .tooltip("Format selection or all SQL (Ctrl+Shift+F)")
+                    .tooltip(crate::shortcut("Format selection or all SQL (Ctrl+Shift+F)"))
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
             )
             .child(div().flex_1())

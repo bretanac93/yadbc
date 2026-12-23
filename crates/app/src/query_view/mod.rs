@@ -206,8 +206,7 @@ impl QueryView {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .placeholder("Ctrl+Enter to run · Ctrl+Shift+Enter to run all")
-                ;
+                .placeholder(crate::shortcut("Ctrl+Enter to run · Ctrl+Shift+Enter to run all"));
             let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade(), dialect });
             state.lsp_mut().completion_provider = Some(sql.clone());
             state.lsp_mut().hover_provider = Some(sql);
@@ -218,6 +217,8 @@ impl QueryView {
             // The underline would drift once the text changes.
             InputEvent::Change => {
                 this.clear_error_mark(cx);
+                // An answer on its way is about the old text: it would open over the new.
+                this.editor.update(cx, |e, cx| e.clear_hover_state(cx));
                 this.autosave(cx);
                 this.schedule_check(cx);
             }
@@ -236,6 +237,7 @@ impl QueryView {
                     return cx.notify();
                 }
                 b.browse = browse;
+                b.start_at_top();
                 this.run(Run::Browse, window, cx);
             }
         });
@@ -916,7 +918,7 @@ impl QueryView {
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &mut self.browsing else { return };
-        b.browse.page = b.browse.page.saturating_add_signed(delta);
+        b.turn_page(delta);
         self.run(Run::Browse, window, cx);
     }
 
