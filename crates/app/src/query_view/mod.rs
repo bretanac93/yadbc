@@ -1043,6 +1043,10 @@ impl QueryView {
 
     /// Ends the innermost thing going on; false if there's none.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // What has the focus comes before what's running.
+        if self.leave_inspector(window, cx) {
+            return true;
+        }
         if self.table.read(cx).delegate().editing.is_some() {
             self.finish_edit(false, window, cx);
         } else if self.running() {

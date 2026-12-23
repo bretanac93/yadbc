@@ -16,7 +16,12 @@ const LINE: usize = 60;
 /// An expanded value is as tall as its text, up to this many lines; then it scrolls.
 const MAX_LINES: usize = 20;
 
+/// JSON nested deeper isn't indented: each level adds to every line in it, so a
+/// small value of only brackets would take gigabytes.
+const MAX_DEPTH: usize = 128;
+
 pub(super) struct Inspector {
+    focus: FocusHandle,
     search: Entity<InputState>,
     list: ListState,
     /// The names of the result's columns, to notice another result.
@@ -70,6 +75,12 @@ fn line_count(text: &str) -> usize {
     text.lines().take(MAX_LINES).map(|l| 1 + l.chars().take(MAX_LINES * LINE).count() / LINE).sum::<usize>().clamp(1, MAX_LINES)
 }
 
+/// Whether `s` is JSON. Its numbers may be ones an `f64` can't hold, which
+/// databases can, so it isn't parsed into values.
+fn is_json(s: &str) -> bool {
+    serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok()
+}
+
 /// `value` as JSON. A string, unless the column's type says it's something else
 /// and it reads as that.
 fn json_value(value: &str, data_type: Option<&str>) -> String {
@@ -77,8 +88,8 @@ fn json_value(value: &str, data_type: Option<&str>) -> String {
     let name = data_type.split('(').next().unwrap_or_default().trim_end_matches(" unsigned").trim();
     let as_is = match name {
         "smallint" | "integer" | "int" | "bigint" | "tinyint" | "mediumint" | "int2" | "int4" | "int8" | "numeric" | "decimal" | "real" | "float"
-        | "float4" | "float8" | "double" | "double precision" => serde_json::from_str::<serde_json::Number>(value).is_ok(),
-        "json" | "jsonb" => serde_json::from_str::<serde_json::Value>(value).is_ok(),
+        | "float4" | "float8" | "double" | "double precision" => value.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && is_json(value),
+        "json" | "jsonb" => is_json(value),
         // Postgres sends `t` and `f`; SQLite keeps 1 and 0.
         "bool" | "boolean" => match value {
             "t" | "true" | "1" => return "true".into(),
@@ -119,7 +130,7 @@ fn row_json<'a>(fields: impl Iterator<Item = (&'a str, Option<&'a str>, Option<O
 /// their order and numbers their digits.
 pub(super) fn pretty_json(s: &str) -> Option<String> {
     let s = s.trim();
-    if !(s.starts_with('{') || s.starts_with('[')) || serde_json::from_str::<serde_json::Value>(s).is_err() {
+    if !(s.starts_with('{') || s.starts_with('[')) || !is_json(s) {
         return None;
     }
     let mut out = String::with_capacity(s.len() * 2);
@@ -154,6 +165,9 @@ pub(super) fn pretty_json(s: &str) -> Option<String> {
                     out.push(close);
                 } else {
                     depth += 1;
+                    if depth > MAX_DEPTH {
+                        return None;
+                    }
                     newline(&mut out, depth);
                 }
             }
@@ -172,6 +186,23 @@ pub(super) fn pretty_json(s: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// What `selection` inspects: its row, and the result's column if it's a cell.
+/// Nothing once either is gone: a selection outlives the result it was made in.
+fn inspected(selection: TableSelection, grid: &Grid) -> Option<(usize, Option<usize>)> {
+    let (row, col) = match selection {
+        TableSelection::Row(row) => (row, None),
+        TableSelection::Cell(row, place) => (row, Some(grid.columns.at(place)?)),
+        _ => return None,
+    };
+    (row < grid.rs.rows() + grid.changes.added.len()).then_some((row, col))
+}
+
+/// Row `row` as JSON, by the types that came with it: the sidebar's may have
+/// changed since.
+fn grid_row_json(grid: &Grid, row: usize) -> String {
+    row_json(grid.rs.columns.iter().enumerate().map(|(c, name)| (name.as_str(), grid.rs.data_type(c), grid.value(row, c))))
 }
 
 impl QueryView {
@@ -194,6 +225,7 @@ impl QueryView {
         let selection = cx.observe(&self.table, |_, _, cx| cx.notify());
         let follow = cx.observe_in(&cx.entity(), window, |this, _, window, cx| this.sync_inspector(window, cx));
         self.preview = Some(Inspector {
+            focus: cx.focus_handle(),
             search,
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             columns: vec![],
@@ -224,11 +256,8 @@ impl QueryView {
             inspector.expanded.clear();
             inspector.selected = None;
         }
-        let selection = table.selection();
-        let selected = match selection {
-            TableSelection::Cell(_, place) => grid.columns.at(place),
-            _ => None,
-        };
+        let at = inspected(table.selection(), grid);
+        let selected = at.and_then(|(_, col)| col);
         if selected != inspector.selected {
             inspector.selected = selected;
             if let Some(ix) = selected.and_then(|col| inspector.fields.iter().position(|&c| c == col)) {
@@ -239,7 +268,7 @@ impl QueryView {
                 }
             }
         }
-        let Some(row) = Grid::selected_row(selection) else { return };
+        let Some((row, _)) = at else { return };
         let mut changed = vec![];
         for (&col, expanded) in &mut inspector.expanded {
             if let Some(Some(value)) = grid.value(row, col)
@@ -272,11 +301,10 @@ impl QueryView {
         cx.notify();
     }
 
-    /// The row inspected: the grid's selected one, if it's there.
+    /// The row inspected: the grid's selected one.
     fn inspected_row(&self, cx: &App) -> Option<usize> {
         let table = self.table.read(cx);
-        let grid = table.delegate();
-        Grid::selected_row(table.selection()).filter(|&row| row < grid.rs.rows() + grid.changes.added.len())
+        inspected(table.selection(), table.delegate()).map(|(row, _)| row)
     }
 
     /// The type of the result's column `col`: in a browsed table as the sidebar has
@@ -293,9 +321,7 @@ impl QueryView {
     }
 
     fn inspected_json(&self, cx: &App) -> String {
-        let Some(row) = self.inspected_row(cx) else { return String::new() };
-        let grid = self.table.read(cx).delegate();
-        row_json(grid.rs.columns.iter().enumerate().map(|(c, name)| (name.as_str(), self.field_type(c, cx), grid.value(row, c))))
+        self.inspected_row(cx).map(|row| grid_row_json(self.table.read(cx).delegate(), row)).unwrap_or_default()
     }
 
     /// Selects the row `by` rows further in the grid, which the inspector follows.
@@ -315,6 +341,15 @@ impl QueryView {
 
     fn focus_grid(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.table.focus_handle(cx).focus(window, cx);
+    }
+
+    /// Goes back to the grid if the focus is in the inspector; true if it was.
+    pub(super) fn leave_inspector(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let inside = self.preview.as_ref().is_some_and(|i| i.focus.contains_focused(window, cx));
+        if inside {
+            self.focus_grid(window, cx);
+        }
+        inside
     }
 
     /// The grid, with the inspector beside it while it's open.
@@ -411,12 +446,11 @@ impl QueryView {
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            // Before the field that has the focus: Esc goes back to the grid from
-            // anywhere here, and the arrows change the row while a field is searched for.
+            .track_focus(&inspector.focus)
+            // Before the search box: the arrows change the row while a field is searched for.
             .capture_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                 let searching = search.focus_handle(cx).is_focused(window);
                 match ev.keystroke.key.as_str() {
-                    "escape" => this.focus_grid(window, cx),
                     "up" if searching => this.step_row(-1, cx),
                     "down" if searching => this.step_row(1, cx),
                     _ => return,
@@ -514,7 +548,12 @@ impl QueryView {
 
 #[cfg(test)]
 mod tests {
-    use super::{LINE, MAX_LINES, expands, json_value, line_count, marker, matching, one_line, pretty_json, row_json};
+    use std::sync::Arc;
+
+    use gpui_kit::component::table::TableSelection;
+    use yadbc_core::{Chunk, ResultSet};
+
+    use super::{Columns, Grid, LINE, MAX_DEPTH, MAX_LINES, expands, grid_row_json, inspected, json_value, line_count, marker, matching, one_line, pretty_json, row_json};
 
     #[test]
     fn missing_values_and_texts_that_read_alike_differ() {
@@ -557,6 +596,47 @@ mod tests {
         for (value, t) in [("NaN", "numeric"), ("007", "INTEGER"), ("{1,2}", "integer[]"), ("{1,2}", "numeric(10,2)[]"), ("{oops", "json")] {
             assert_eq!(json_value(value, Some(t)), format!("{value:?}"));
         }
+    }
+
+    #[test]
+    fn numbers_past_an_f64_stay_numbers() {
+        for (value, t) in [("1e400", "numeric"), ("-1e400", "numeric"), (r#"{"n":[1e400]}"#, "jsonb")] {
+            assert_eq!(json_value(value, Some(t)), value);
+        }
+        assert_eq!(pretty_json(r#"{"n":1e400}"#).unwrap(), "{\n  \"n\": 1e400\n}");
+        assert_eq!(json_value("[1]", Some("numeric")), r#""[1]""#, "JSON, but no number");
+    }
+
+    #[test]
+    fn json_nested_too_deep_is_left_as_it_is() {
+        let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
+        assert!(pretty_json(&nested(MAX_DEPTH)).is_some());
+        assert_eq!(pretty_json(&nested(MAX_DEPTH + 1)), None);
+    }
+
+    /// One row with the columns `names`, the first an int4.
+    fn grid(names: &[&str]) -> Grid {
+        let mut rs = ResultSet::new(names.iter().map(|n| n.to_string()).collect(), vec![]).with_types(vec![Some("int4".into())]);
+        let mut chunk = Chunk::new(names.len());
+        names.iter().for_each(|_| chunk.push(Some("1")));
+        rs.append(chunk);
+        Grid { rs: Arc::new(rs), columns: Columns::all(names.len()), ..Grid::default() }
+    }
+
+    #[test]
+    fn a_selection_that_outlived_its_result_inspects_nothing() {
+        let (wide, narrow) = (grid(&["a", "b", "c"]), grid(&["a"]));
+        let cell = TableSelection::Cell(0, 2);
+        assert_eq!(inspected(cell, &wide), Some((0, Some(2))));
+        assert_eq!(inspected(cell, &narrow), None, "no such column");
+        assert_eq!(inspected(TableSelection::Cell(1, 0), &narrow), None, "no such row");
+        assert_eq!(inspected(TableSelection::Row(0), &narrow), Some((0, None)));
+        assert_eq!([inspected(TableSelection::Column(0), &wide), inspected(TableSelection::None, &wide)], [None, None]);
+    }
+
+    #[test]
+    fn a_rows_json_goes_by_the_types_that_came_with_it() {
+        assert_eq!(grid_row_json(&grid(&["a", "b"]), 0), "{\n  \"a\": 1,\n  \"b\": \"1\"\n}");
     }
 
     #[test]

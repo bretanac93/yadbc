@@ -12,6 +12,7 @@ gpui-kit = { version = "1.1", features = ["tree-sitter-sql"] }
 lsp-types = "0.97"
 gpui-fps = "1"
 async-channel = "2"
+serde = "1"
 serde_json = "1"
 jiff = "1"
 url = "2"
