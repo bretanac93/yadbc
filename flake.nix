@@ -55,7 +55,7 @@
             src = ./.;
             cargoLock.lockFile = ./Cargo.lock;
 
-            # The DB tests need live servers (see README); don't run them here.
+            # The DB tests need live servers (see CONTRIBUTING.md); don't run them here.
             doCheck = false;
 
             nativeBuildInputs = with pkgs; [
