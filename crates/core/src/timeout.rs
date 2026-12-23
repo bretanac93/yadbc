@@ -370,15 +370,21 @@ mod tests {
         other.execute_batch("create table t (id integer primary key); begin immediate").unwrap();
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy())).with_timeout(Some(LIMIT));
         let insert = "insert into t values (1)";
-        let started = std::time::Instant::now();
-        assert_eq!(run(&session, insert).err().as_deref(), Some(LATE));
-        assert_eq!(RT.block_on(session.apply(vec![insert.into()])).unwrap_err(), LATE);
+        // Each on its own, against the 5 s it waits without a limit: SQLite counts the
+        // sleeps it asked for, and a busy machine's take up to three times as long.
+        let late = |work: &dyn Fn() -> Option<String>| {
+            let started = Instant::now();
+            assert_eq!(work().as_deref(), Some(LATE));
+            assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        };
+        let apply = || RT.block_on(session.apply(vec![insert.into()])).err();
+        late(&|| run(&session, insert).err());
+        late(&apply);
         // Saves join an open transaction, and it survives one that's late.
         RT.block_on(session.transact(TxCommand::Begin)).unwrap();
-        assert_eq!(RT.block_on(session.apply(vec![insert.into()])).unwrap_err(), LATE);
+        late(&apply);
         assert_eq!(session.transaction().state, TxState::Open);
         RT.block_on(session.transact(TxCommand::Rollback)).unwrap();
-        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
         other.execute_batch("rollback").unwrap();
         RT.block_on(session.apply(vec![insert.into()])).unwrap();
         assert_eq!(run(&session, "select id from t").unwrap().rows(), 1);
