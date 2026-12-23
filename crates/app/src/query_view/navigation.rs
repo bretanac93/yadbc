@@ -68,7 +68,9 @@ impl QueryView {
 
     /// Alt+Enter: opens the row the selected cell's foreign key references.
     pub(super) fn follow_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((row, col)) = self.table.read(cx).selected_cell() else { return };
+        let table = self.table.read(cx);
+        let Some((row, place)) = table.selected_cell() else { return };
+        let Some(col) = table.delegate().columns.at(place) else { return };
         self.follow_cell(row, col, window, cx);
     }
 
@@ -125,7 +127,7 @@ impl QueryView {
     pub(super) fn restore_place(&mut self, cx: &mut Context<Self>) {
         let Some((top, selection)) = self.browsing.as_mut().and_then(|b| b.restore.take()) else { return };
         self.table.update(cx, |t, cx| {
-            let (rows, cols) = (t.delegate().rs.rows(), t.delegate().rs.columns.len());
+            let (rows, cols) = (t.delegate().rs.rows(), t.delegate().columns.len());
             match selection {
                 TableSelection::Cell(r, c) if r < rows && c < cols => t.set_selected_cell(r, c, cx),
                 TableSelection::Row(r) if r < rows => t.set_selected_row(r, cx),

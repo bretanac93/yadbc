@@ -79,7 +79,8 @@ impl QueryView {
     pub(super) fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = &self.preview else { return };
         let table = self.table.read(cx);
-        let TableSelection::Cell(row, col) = table.selection() else { return };
+        let TableSelection::Cell(row, place) = table.selection() else { return };
+        let Some(col) = table.delegate().columns.at(place) else { return };
         let text = match table.delegate().value(row, col) {
             None => "DEFAULT".to_string(),
             Some(None) => "NULL".to_string(),

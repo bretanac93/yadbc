@@ -30,6 +30,7 @@ use crate::schema_tree::SchemaTree;
 
 mod browsing;
 mod checking;
+mod columns;
 mod confirm;
 mod editing;
 mod execution;
@@ -45,6 +46,7 @@ mod structure;
 mod transaction;
 
 use browsing::Browsing;
+use columns::Columns;
 use transaction::Work;
 use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
@@ -243,7 +245,11 @@ impl QueryView {
         let grid = Grid { on_sort: Some(on_sort), on_follow: Some(on_follow), ..Grid::default() };
         let table = cx.new(|cx| TableState::new(grid, window, cx).cell_selectable(true).col_selectable(true));
         let edit_on_double_click = cx.subscribe_in(&table, window, |this, table, ev: &TableEvent, window, cx| match ev {
-            TableEvent::DoubleClickedCell(row, col) => this.start_edit(*row, *col, window, cx),
+            TableEvent::DoubleClickedCell(row, place) => {
+                if let Some(col) = table.read(cx).delegate().columns.at(*place) {
+                    this.start_edit(*row, col, window, cx);
+                }
+            }
             // With Shift held (click or arrows), the range grows from the anchor to this cell.
             TableEvent::SelectCell(row, col) => {
                 table.update(cx, |t, cx| {
@@ -260,8 +266,9 @@ impl QueryView {
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
                 let grid = table.read(cx).delegate();
-                let changed = browsing::changed_widths(&grid.widths, widths, &grid.rs.columns);
-                table.update(cx, |t, _| t.delegate_mut().widths = widths.clone());
+                let widths = grid.columns.by_result(widths, &grid.widths);
+                let changed = browsing::changed_widths(&grid.widths, &widths, &grid.rs.columns);
+                table.update(cx, |t, _| t.delegate_mut().widths = widths);
                 this.save_layout(|l| l.widths.extend(changed));
             }
             TableEvent::SelectRow(_) | TableEvent::SelectColumn(_) | TableEvent::ClearSelection => table.update(cx, |t, cx| {
@@ -710,6 +717,7 @@ impl QueryView {
             let grid = t.delegate_mut();
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
+            grid.columns = Columns::default();
             t.refresh(cx);
         });
         self.read(Some(ROW_CAP), window, cx);
@@ -943,8 +951,8 @@ impl QueryView {
     fn copy(&mut self, cx: &mut Context<Self>) {
         let table = self.table.read(cx);
         let grid = table.delegate();
-        let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.rs.columns.len());
-        let cell = |r, c| grid.value(r, c).flatten().unwrap_or("").to_string();
+        let (rows, cols) = (grid.rs.rows() + grid.changes.added.len(), grid.columns.len());
+        let cell = |r, place| grid.columns.at(place).and_then(|c| grid.value(r, c).flatten()).unwrap_or("").to_string();
         let text = match table.selection() {
             TableSelection::Cell(..) if grid.range.is_some() => {
                 let (rows, cols) = grid.range.clone().unwrap_or((0..=0, 0..=0));
@@ -1125,7 +1133,7 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let Some((r, c)) = t.selected_cell() else { return };
             let grid = t.delegate();
-            let (last_row, last_col) = ((grid.rs.rows() + grid.changes.added.len()).saturating_sub(1), grid.rs.columns.len().saturating_sub(1));
+            let (last_row, last_col) = ((grid.rs.rows() + grid.changes.added.len()).saturating_sub(1), grid.columns.len().saturating_sub(1));
             let row = r.saturating_add_signed(rows).min(last_row);
             let col = c.saturating_add_signed(cols).min(last_col);
             t.delegate_mut().extending = true;

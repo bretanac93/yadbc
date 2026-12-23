@@ -94,12 +94,13 @@ impl QueryView {
         }
     }
 
-    /// Applies `f` to the staged changes with the selected row, if any.
+    /// Applies `f` to the staged changes with the selected row, if any, and
+    /// the result's column if a cell is selected.
     pub(super) fn change_selected(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Grid, usize, Option<usize>)) {
         self.table.update(cx, |t, cx| {
             let selection = t.selection();
             let col = match selection {
-                TableSelection::Cell(_, c) => Some(c),
+                TableSelection::Cell(_, place) => t.delegate().columns.at(place),
                 _ => None,
             };
             if let Some(row) = Grid::selected_row(selection) {
