@@ -99,11 +99,11 @@ impl client::Handler for Client {
             Ok(false) => {
                 UNKNOWN.lock().unwrap().insert((self.host.clone(), self.port), key.clone());
                 format!(
-                    "{target} isn't a known SSH host yet. Its key is {fingerprint}: check it with the server's admin, then trust it, or connect once with ssh."
+                    "Unknown SSH host {target}. Verify {fingerprint} with the server administrator before trusting this key."
                 )
             }
             Err(russh::keys::Error::KeyChanged { line }) => format!(
-                "The SSH key of {target} doesn't match {} line {line}: it changed, or someone is in between. Not connecting.",
+                "SSH host key mismatch for {target} ({} line {line}). The key changed or the connection was intercepted. Connection blocked.",
                 self.known_hosts.display()
             ),
             Err(e) => format!("Couldn't check {target} against {}: {e}", self.known_hosts.display()),
@@ -272,7 +272,7 @@ pub(crate) mod tests {
         let fresh = dir.join(format!("known_hosts.{}", std::process::id()));
         let _ = std::fs::remove_file(&fresh);
         let unknown = open(&ssh, None, fresh.clone()).err().unwrap();
-        assert!(unknown.contains("isn't a known SSH host") && unknown.contains("SHA256:"), "{unknown}");
+        assert!(unknown.contains("Unknown SSH host") && unknown.contains("SHA256:"), "{unknown}");
         let fingerprint = unknown_host(&ssh.host, ssh.port).expect("key remembered");
         assert!(unknown.contains(&fingerprint));
         trust_host_in(&ssh.host, ssh.port, &fresh).unwrap();
@@ -284,7 +284,7 @@ pub(crate) mod tests {
         let other_key = "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
         std::fs::write(&fresh, format!("{} ssh-ed25519 {other_key}\n", line.split(' ').next().unwrap())).unwrap();
         let changed = open(&ssh, None, fresh.clone()).err().unwrap();
-        assert!(changed.contains("doesn't match"), "{changed}");
+        assert!(changed.contains("key mismatch"), "{changed}");
         assert_eq!(unknown_host(&ssh.host, ssh.port), None);
         let _ = std::fs::remove_file(&fresh);
 

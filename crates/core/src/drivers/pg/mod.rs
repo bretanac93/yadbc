@@ -246,8 +246,8 @@ impl Pg {
         }
         match tokio::time::timeout(mask::refresh_within(self.limit), self.refresh_masks()).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("couldn't read the tables to mask: {e}"),
-            Err(_) => eprintln!("couldn't read the tables to mask in time"),
+            Ok(Err(e)) => eprintln!("Couldn't load masking information: {e}"),
+            Err(_) => eprintln!("Timed out loading masking information."),
         }
     }
 

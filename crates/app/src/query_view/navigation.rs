@@ -41,7 +41,7 @@ impl QueryView {
     fn between_transactions(&mut self, cx: &mut Context<Self>) -> bool {
         let busy = self.tx.busy.is_some();
         if busy {
-            self.notice = Some(Err("Wait for the transaction or the connection, then open it again.".into()));
+            self.notice = Some(Err("Wait for the transaction or connection to finish, then retry.".into()));
             cx.notify();
         }
         busy
@@ -79,7 +79,7 @@ impl QueryView {
         match outgoing.into_iter().find(|l| l.columns.contains(&name)) {
             Some(Link { target: Some(target), .. }) => self.follow(target, window, cx),
             Some(Link { label, .. }) => self.notice = Some(Err(format!("Nothing to open: {label}."))),
-            None => self.notice = Some(Err(format!("{name} isn't a foreign key. Related lists this row's links."))),
+            None => self.notice = Some(Err(format!("{name} isn't a foreign key. Use Related to see links."))),
         }
         cx.notify();
     }

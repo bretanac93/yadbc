@@ -4,6 +4,7 @@
 use yadbc_core::access::Access;
 use yadbc_core::connections::{COLORS, Confirm, Connection, Kind, ServerSettings, SslMode};
 use yadbc_core::mask;
+use yadbc_core::settings::Guard;
 use yadbc_core::ssh::SshSettings;
 use yadbc_core::{ClientCert, Trust};
 
@@ -18,9 +19,10 @@ pub const DIRECT: &str = "Direct";
 pub const THROUGH_SSH: &str = "Through SSH";
 pub const PW_SAVED: &str = "Saved password";
 pub const PW_COMMAND: &str = "A command's output";
-pub const CONFIRMS: [(&str, Confirm); 2] = [("Updates and deletes with no WHERE", Confirm::Unfiltered), ("All writes and schema changes", Confirm::Writes)];
+pub const CONFIRMS: [(&str, Confirm); 2] = [("Updates and deletes without WHERE", Confirm::Unfiltered), ("All writes and schema changes", Confirm::Writes)];
 /// A connection without its own agent access; the other choices are [`Access`]'s labels.
-pub const AGENTS_FOLLOW: &str = "Same as Settings";
+pub const AGENTS_FOLLOW: &str = "Use global setting";
+pub const WRITE_WARNING: &str = "Writes take effect immediately. Use only with disposable databases.";
 /// The colour choices: "None", then core's [`COLORS`] capitalized.
 pub const COLOR_LABELS: [&str; 7] = ["None", "Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"];
 
@@ -179,7 +181,7 @@ impl ConnectionForm {
             let port = text(&self.port);
             let mysql = self.driver == MYSQL;
             let (default_port, default_user) = defaults(self.driver);
-            let port = if port.is_empty() { default_port.parse().expect("a port") } else { port.parse().map_err(|_| format!("Port must be a number from 1 to 65535, not “{port}”."))? };
+            let port = if port.is_empty() { default_port.parse().expect("a port") } else { port.parse().map_err(|_| "Enter a port from 1 to 65535.")? };
             let trust = match self.trust {
                 TRUST_FILE => match text(&self.ca_file) {
                     path if path.is_empty() => return Err("Choose the certificate file to trust.".into()),
@@ -195,7 +197,7 @@ impl ConnectionForm {
                     return Err("Enter the SSH host.".into());
                 }
                 let port = text(&self.ssh_port);
-                let port = if port.is_empty() { 22 } else { port.parse().map_err(|_| format!("SSH port must be a number from 1 to 65535, not “{port}”."))? };
+                let port = if port.is_empty() { 22 } else { port.parse().map_err(|_| "Enter an SSH port from 1 to 65535.")? };
                 let user = or(text(&self.ssh_user), os_user);
                 if user.is_empty() {
                     return Err("Enter the SSH user.".into());
@@ -207,7 +209,7 @@ impl ConnectionForm {
             let client_cert = match (text(&self.client_cert), text(&self.client_key)) {
                 _ if ssl_mode == SslMode::Disable => None,
                 (cert, key) if cert.is_empty() && key.is_empty() => None,
-                (cert, key) if cert.is_empty() || key.is_empty() => return Err("A client certificate needs both its file and its key file.".into()),
+                (cert, key) if cert.is_empty() || key.is_empty() => return Err("Provide both the client certificate and its key.".into()),
                 (cert, key) => Some(ClientCert { cert, key }),
             };
             let password_command = match self.password_from {
@@ -232,7 +234,7 @@ impl ConnectionForm {
         };
         let timeout = match text(&self.timeout) {
             t if t.is_empty() => None,
-            t => Some(t.parse().map_err(|_| format!("Timeout must be a whole number of seconds, 1 or more, not “{t}”. Leave it empty for no limit."))?),
+            t => Some(t.parse().map_err(|_| "Enter a whole number of seconds above zero, or leave blank for no limit.")?),
         };
         let name = match text(&self.name) {
             name if !name.is_empty() => name,
@@ -248,7 +250,7 @@ impl ConnectionForm {
         // A choice that isn't there asks about everything.
         conn.confirm = CONFIRMS.iter().find(|(l, _)| *l == self.confirm).map_or(Confirm::Writes, |(_, c)| *c);
         conn.timeout = timeout;
-        conn.agents = Access::ALL.into_iter().find(|a| a.label() == self.agents);
+        conn.agents = self.agent_override();
         conn.group = self.group.clone();
         conn.masks = mask::parse(&self.masks)?;
         if let Some(id) = id {
@@ -296,7 +298,7 @@ impl Section {
 impl ConnectionForm {
     /// One line on what a folded section holds, so nothing in it hides
     /// silently. `group` is the chosen group's name.
-    pub fn summary(&self, section: Section, group: Option<&str>) -> String {
+    pub fn summary(&self, section: Section, group: Option<&str>, global: Guard) -> String {
         let mut parts: Vec<String> = vec![];
         match section {
             Section::Security => {
@@ -336,12 +338,12 @@ impl ConnectionForm {
                 }
             }
             Section::Safety => {
-                parts.push(if self.asks_about_writes() { "Asks before every write" } else { "Asks when WHERE is missing" }.into());
+                parts.push(if self.read_only { "Read-only connection" } else if self.asks_about_writes() { "Confirm all writes" } else { "Confirm without WHERE" }.into());
                 parts.push(match self.timeout.trim() {
-                    "" => "no timeout".into(),
-                    t => format!("{t} s timeout"),
+                    "" => "no time limit".into(),
+                    t => format!("{t} s limit"),
                 });
-                parts.push(format!("AI agents: {}", self.agents.to_lowercase()));
+                parts.push(format!("Agents: {}", self.access(global).label().to_lowercase()));
             }
         }
         parts.join(" · ")
@@ -363,7 +365,26 @@ impl ConnectionForm {
         }
     }
 
-    fn asks_about_writes(&self) -> bool {
+    fn agent_override(&self) -> Option<Access> {
+        Access::ALL.into_iter().find(|a| a.label() == self.agents)
+    }
+
+    pub fn access(&self, global: Guard) -> Access {
+        yadbc_core::access::effective(global, self.agent_override(), self.read_only)
+    }
+
+    pub fn agents_hint(&self, global: Guard) -> Option<&'static str> {
+        match self.access(global) {
+            Access::ReadWrite => Some(WRITE_WARNING),
+            _ if self.agents == AGENTS_FOLLOW => None,
+            Access::Disabled => Some("Agents can't see or use this connection."),
+            Access::Scratchpad => Some("Agents can see tables. Only you can run SQL."),
+            Access::ReadOnly if self.read_only => None,
+            Access::ReadOnly => Some("Agents can read. Writes need your approval."),
+        }
+    }
+
+    pub fn asks_about_writes(&self) -> bool {
         self.confirm != CONFIRMS[0].0
     }
 }
@@ -440,13 +461,13 @@ mod tests {
     #[test]
     fn summaries_say_what_a_folded_section_holds() {
         let pg = blank_pg();
-        assert_eq!(pg.summary(Section::Security, None), "TLS if offered · trusted CAs");
-        assert_eq!(pg.summary(Section::Ssh, None), "Off");
-        assert_eq!(pg.summary(Section::Masking, None), "Off");
-        assert_eq!(pg.summary(Section::Organize, None), "No group");
-        assert_eq!(pg.summary(Section::Safety, None), "Asks when WHERE is missing · no timeout · AI agents: same as settings");
+        assert_eq!(pg.summary(Section::Security, None, Guard::Reads), "TLS if offered · trusted CAs");
+        assert_eq!(pg.summary(Section::Ssh, None, Guard::Reads), "Off");
+        assert_eq!(pg.summary(Section::Masking, None, Guard::Reads), "Off");
+        assert_eq!(pg.summary(Section::Organize, None, Guard::Reads), "No group");
+        assert_eq!(pg.summary(Section::Safety, None, Guard::Reads), "Confirm without WHERE · no time limit · Agents: read only");
         let safe = ConnectionForm { confirm: CONFIRMS[1].0, timeout: " 30 ".into(), agents: "Read only", ..blank_pg() };
-        assert_eq!(safe.summary(Section::Safety, None), "Asks before every write · 30 s timeout · AI agents: read only");
+        assert_eq!(safe.summary(Section::Safety, None, Guard::Reads), "Confirm all writes · 30 s limit · Agents: read only");
         let set = ConnectionForm {
             ssl_mode: "Require",
             trust: TRUST_NONE,
@@ -458,12 +479,35 @@ mod tests {
             masks: "users.email ".into(),
             ..blank_pg()
         };
-        assert_eq!(set.summary(Section::Masking, None), "users.email");
-        assert_eq!(set.summary(Section::Security, None), "TLS required · not verified · client certificate · password from a command");
-        assert_eq!(set.summary(Section::Ssh, None), "Via bastion");
-        assert_eq!(set.summary(Section::Organize, Some("Shop")), "Shop · read-only");
+        assert_eq!(set.summary(Section::Masking, None, Guard::Reads), "users.email");
+        assert_eq!(set.summary(Section::Security, None, Guard::Reads), "TLS required · not verified · client certificate · password from a command");
+        assert_eq!(set.summary(Section::Ssh, None, Guard::Reads), "Via bastion");
+        assert_eq!(set.summary(Section::Organize, Some("Shop"), Guard::Reads), "Shop · read-only");
         let off = ConnectionForm { ssl_mode: "Disable", client_cert: "/c.pem".into(), ..blank_pg() };
-        assert_eq!(off.summary(Section::Security, None), "No TLS", "certificates don't apply without TLS");
+        assert_eq!(off.summary(Section::Security, None, Guard::Reads), "No TLS", "certificates don't apply without TLS");
+    }
+
+    #[test]
+    fn safety_shows_effective_access_without_changing_the_draft() {
+        let mut form = blank_pg();
+        let summary = |form: &ConnectionForm, global| form.summary(Section::Safety, None, global);
+        assert!(summary(&form, Guard::Strict).ends_with("Agents: scratchpad only"));
+        assert!(summary(&form, Guard::Off).ends_with("Agents: read and write"));
+        assert_eq!(form.agents_hint(Guard::Strict), None);
+        assert_eq!(form.agents_hint(Guard::Off), Some(WRITE_WARNING));
+        form.read_only = true;
+        assert!(summary(&form, Guard::Off).ends_with("Agents: read only"));
+        assert_eq!(form.agents_hint(Guard::Off), None);
+        form.confirm = CONFIRMS[1].0;
+        form.agents = Access::ReadWrite.label();
+        assert_eq!(summary(&form, Guard::Strict), "Read-only connection · no time limit · Agents: read only");
+        assert_eq!(form.agents_hint(Guard::Strict), None);
+        assert_eq!(form.to_connection(None, "").unwrap().confirm, Confirm::Writes);
+        form.read_only = false;
+        assert_eq!(form.agents_hint(Guard::Strict), Some(WRITE_WARNING));
+        assert_eq!(summary(&form, Guard::Strict), "Confirm all writes · no time limit · Agents: read and write");
+        form.agents = Access::Disabled.label();
+        assert!(summary(&form, Guard::Off).ends_with("Agents: disabled"));
     }
 
     #[test]
@@ -490,15 +534,15 @@ mod tests {
     fn says_what_to_fix() {
         let err = |form: ConnectionForm| form.to_connection(None, "").unwrap_err();
         assert_eq!(err(ConnectionForm { driver: SQLITE, ..blank_pg() }), "Choose the database file.");
-        assert!(err(ConnectionForm { port: "54x".into(), ..blank_pg() }).starts_with("Port must be a number"));
+        assert!(err(ConnectionForm { port: "54x".into(), ..blank_pg() }).starts_with("Enter a port"));
         for timeout in ["0", "-1", "1.5", "30s"] {
-            assert!(err(ConnectionForm { timeout: timeout.into(), ..blank_pg() }).starts_with("Timeout must be"), "{timeout}");
+            assert!(err(ConnectionForm { timeout: timeout.into(), ..blank_pg() }).starts_with("Enter a whole number"), "{timeout}");
         }
         assert_eq!(err(ConnectionForm { trust: TRUST_FILE, ..blank_pg() }), "Choose the certificate file to trust.");
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ..blank_pg() }), "Enter the SSH host.");
         assert_eq!(err(ConnectionForm { route: THROUGH_SSH, ssh_host: "b".into(), ..blank_pg() }), "Enter the SSH user.");
-        assert!(err(ConnectionForm { client_key: "/c.key".into(), ..blank_pg() }).starts_with("A client certificate needs both"));
-        assert!(err(ConnectionForm { masks: "users.".into(), ..blank_pg() }).contains("isn't a column to mask"));
+        assert!(err(ConnectionForm { client_key: "/c.key".into(), ..blank_pg() }).starts_with("Provide both the client certificate"));
+        assert!(err(ConnectionForm { masks: "users.".into(), ..blank_pg() }).contains("Invalid column"));
         assert_eq!(err(ConnectionForm { password_from: PW_COMMAND, ..blank_pg() }), "Enter the command that prints the password.");
     }
 }

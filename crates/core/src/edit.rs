@@ -28,7 +28,7 @@ pub(crate) fn literal(dialect: Dialect, v: &Value) -> String {
 /// others too: SQLite allows NULL in a key, and any number of rows may share one.
 fn condition(dialect: Dialect, key: &[(String, Value)]) -> Result<String, String> {
     let parts = key.iter().map(|(c, v)| match v {
-        None => Err(format!("A row whose key column “{c}” is NULL can't be updated or deleted here: other rows may have the same key.")),
+        None => Err(format!("Can't update or delete this row. NULL in key column “{c}” may match multiple rows.")),
         Some(v) => Ok(format!("{} = {}", dialect.ident(c), dialect.literal(v))),
     });
     Ok(parts.collect::<Result<Vec<_>, _>>()?.join(" and "))
@@ -181,7 +181,7 @@ mod tests {
         for change in [Change::Delete { key: key.clone() }, Change::Update { key: key.clone(), set: kv(&[("v", Some("new"))]) }] {
             let changes = [insert.clone(), change];
             let error = session.statements("main", "t", &changes).unwrap_err();
-            assert!(error.contains("“b” is NULL"), "{error}");
+            assert!(error.contains("NULL in key column “b”"), "{error}");
             assert_eq!(RT.block_on(session.save("main", "t", &changes)).unwrap_err(), error);
         }
         let s = |v: &str| Some(v.to_string());

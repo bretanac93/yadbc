@@ -32,7 +32,7 @@ impl QueryView {
         }
         let unsaved = self.has_changes(cx);
         if unsaved {
-            self.notice = Some(Err("Save or discard your changes first.".into()));
+            self.notice = Some(Err("Save or discard your edits first.".into()));
             cx.notify();
         }
         unsaved
@@ -208,7 +208,7 @@ impl QueryView {
                         this.close_review(window, cx);
                     }
                     this.run(Run::Browse, window, cx);
-                    this.notice = Some(Ok(format!("Saved {} {}{}", count, if count == 1 { "row" } else { "rows" }, this.saved_where())));
+                    this.notice = Some(Ok(format!("Saved {}{}", row_count(count as u64), this.saved_where())));
                 }
                 // Nothing was applied; the edits stay staged to fix or discard.
                 Err(e) => {
@@ -245,5 +245,5 @@ impl QueryView {
 }
 
 fn locked(column: &str) -> String {
-    format!("{column} is masked, so its values can't be edited.")
+    format!("Can't edit masked column {column}.")
 }

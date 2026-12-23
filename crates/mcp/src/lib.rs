@@ -271,18 +271,18 @@ impl Server {
         proposals::room(&inbox, &proposals::default_path(), &sql).map_err(Failure::ours)?;
         handoff::send(&inbox, &note).map_err(Failure::ours)?;
         let state = if handoff::app_running(&inbox) {
-            "It's waiting for review in yadbc"
+            "It's pending in yadbc under Proposals"
         } else {
             match handoff::app_program().map(|app| start(&app)) {
                 Some(Ok(())) => {
                     handoff::mark_alive(&inbox);
-                    "yadbc wasn't open, so it was started, and the SQL waits there for review"
+                    "yadbc started. The SQL is pending under Proposals"
                 }
                 failed => {
                     if let Some(Err(e)) = failed {
                         eprintln!("couldn't start yadbc: {e}");
                     }
-                    "yadbc isn't open; the SQL waits for review until it is"
+                    "Open yadbc to review the SQL under Proposals"
                 }
             }
         };
@@ -371,7 +371,7 @@ fn answer(query: &Query, max: usize) -> Result<String, Failure> {
             }
             Event::Done { rows, .. } => {
                 if results.is_empty() {
-                    return Ok(format!("Done: {rows} rows affected."));
+                    return Ok(format!("{} affected.", yadbc_core::row_count(rows)));
                 }
                 break;
             }
@@ -428,7 +428,7 @@ fn recheck(connection: &Connection, access: Access) -> Result<Access, String> {
 /// even to stderr, which the client reads.
 fn saved() -> Result<Vec<Connection>, String> {
     connections::load(&connections::default_path()).map(|saved| saved.connections).map_err(|_| {
-        let message = "The saved connections couldn't be read. Opening yadbc shows why.";
+        let message = "Couldn't read saved connections. Open yadbc to see why.";
         eprintln!("{message}");
         message.to_string()
     })
@@ -687,7 +687,7 @@ mod tests {
             answer(&session.query(sql.into()), max).map(|text| serde_json::from_str::<Value>(&text).unwrap_or(json!(text)))
         };
         let setup = "create table u (id int, email text); insert into u values (1, 'ana@example.com'), (2, null)";
-        assert_eq!(run("", setup, 9), Ok(json!("Done: 2 rows affected.")));
+        assert_eq!(run("", setup, 9), Ok(json!("2 rows affected.")));
         let sql = "select id, email as x from u";
         assert_eq!(run("", sql, 9), Ok(json!([{"columns": ["id", "x"], "rows": [["1", "ana@example.com"], ["2", null]]}])));
         let hidden = json!([{"columns": ["id", "x"], "rows": [["1", "••••••"], ["2", null]], "masked": ["x"]}]);

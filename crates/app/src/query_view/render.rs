@@ -7,6 +7,8 @@ use gpui_kit::component::tooltip::Tooltip;
 impl Render for QueryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running();
+        let pager = self.render_pager(cx);
+        let paged = pager.is_some();
         let toolbar = h_flex()
             .gap_1()
             .px_2()
@@ -34,7 +36,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Explain")
-                    .tooltip("How the database runs the statement under the cursor (Ctrl+Shift+E)")
+                    .tooltip("Explain the current statement (Ctrl+Shift+E)")
                     .disabled(running)
                     .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
             )
@@ -43,7 +45,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Format")
-                    .tooltip("Format the selection, or all (Ctrl+Shift+F)")
+                    .tooltip("Format selection or all SQL (Ctrl+Shift+F)")
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
             )
             .child(div().flex_1())
@@ -98,7 +100,13 @@ impl Render for QueryView {
                     .when(self.vim.is_bare(), |panel| panel.child(VimCursor::bare_block(&self.editor, cx)));
                 // Just the editor until there's something to show below it.
                 if !self.has_results() {
-                    div().flex_1().min_h_0().child(editor).into_any_element()
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(div().flex_1().min_h_0().child(editor))
+                        .children(self.render_confirm(cx))
+                        .children(self.render_params(cx))
+                        .into_any_element()
                 } else {
                     // Beside the notice above, it takes what's left, not the whole height.
                     div().flex_1().min_h_0().child(v_resizable("editor-results")
@@ -148,12 +156,13 @@ impl Render for QueryView {
                     .border_t_1()
                     .border_color(cx.theme().border)
                     .text_color(if error || matches!(self.notice, Some(Err(_))) { cx.theme().danger } else { cx.theme().muted_foreground })
+                    .children(pager)
                     .child(
                         div()
                             .id("query-status")
                             .flex_1()
                             .text_xs()
-                            .child(self.status(cx))
+                            .child(self.status(paged, cx))
                             .when((self.exec.is_done() || self.exec.is_paused()) && !self.table.read(cx).delegate().rs.columns.is_empty(), |status| {
                                 let view = cx.entity();
                                 status.tooltip(move |window, cx| {
@@ -176,7 +185,7 @@ impl Render for QueryView {
                         bar.child(
                             Button::new("load-more")
                                 .xsmall()
-                                .label(format!("Load {} more", fmt_count(ROW_CAP)))
+                                .label(format!("Load {} more", fmt_count(ROW_CAP as u64)))
                                 .on_click(cx.listener(|this, _, window, cx| this.load_more(false, window, cx))),
                         )
                         .child(
@@ -217,7 +226,6 @@ impl QueryView {
 
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let b = self.browsing.as_ref()?;
-        let browse = &b.browse;
         if let Some(review) = &b.review {
             return Some(self.render_review_bar(review, cx));
         }
@@ -250,12 +258,7 @@ impl QueryView {
                     .into_any_element(),
             );
         }
-        let rows = self.table.read(cx).delegate().rs.rows();
-        let first = browse.page * Browse::PAGE_ROWS;
         let finished = self.exec.is_done();
-        let range = if rows == 0 { "No rows".to_string() } else {
-            format!("Rows {}–{}", fmt_count(first + 1), fmt_count(first + rows))
-        };
         Some(
             h_flex()
                 .flex_wrap()
@@ -272,7 +275,7 @@ impl QueryView {
                             .small()
                             .ghost()
                             .label("Import CSV")
-                            .tooltip("Add the rows of a CSV file; its header names the columns")
+                            .tooltip("Import CSV using the first row as column names")
                             .on_click(cx.listener(|this, _, window, cx| this.import_csv(window, cx))),
                     )
                 })
@@ -295,41 +298,56 @@ impl QueryView {
                             })))
                             .when(self.has_changes(cx), |bar| {
                                 bar.child(
-                                    Button::new("preview-sql")
-                                        .small()
-                                        .label("Preview SQL")
-                                        .tooltip("The statements Save will run")
-                                        .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
+                                    h_flex().flex_grow(1.).flex_shrink_0().justify_end().gap_2()
+                                        .child(
+                                            Button::new("preview-sql")
+                                                .small()
+                                                .label("Preview SQL")
+                                                .tooltip("Preview SQL for pending edits")
+                                                .on_click(cx.listener(|this, _, window, cx| this.open_review(window, cx))),
+                                        )
+                                        .children(self.save_buttons(cx)),
                                 )
                             })
-                            .children(self.save_buttons(cx))
                     }
                 })
-                // The pager wraps as one piece.
-                .child(
-                    h_flex()
-                        .child(
-                            Button::new("prev-page")
-                                .small()
-                                .ghost()
-                                .icon(IconName::ChevronLeft)
-                                .accessibility_label("Previous page")
-                                .disabled(browse.page == 0)
-                                .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
-                        )
-                        .child(div().text_color(cx.theme().muted_foreground).child(range))
-                        .child(
-                            Button::new("next-page")
-                                .small()
-                                .ghost()
-                                .icon(IconName::ChevronRight)
-                                .accessibility_label("Next page")
-                                // A full page probably means more; an exactly full last page shows an empty next one.
-                                .disabled(!finished || rows < Browse::PAGE_ROWS)
-                                .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
-                        ),
-                )
                 .into_any_element(),
+        )
+    }
+
+    fn render_pager(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let b = self.browsing.as_ref().filter(|b| b.view == 0 && b.review.is_none())?;
+        let browse = &b.browse;
+        let rows = self.table.read(cx).delegate().rs.rows();
+        let first = browse.page * Browse::PAGE_ROWS;
+        let finished = self.exec.is_done();
+        let range = match rows {
+            0 => "No rows".to_string(),
+            1 => format!("Row {}", fmt_count((first + 1) as u64)),
+            _ => format!("Rows {}–{}", fmt_count((first + 1) as u64), fmt_count((first + rows) as u64)),
+        };
+        Some(
+            h_flex().flex_shrink_0()
+                .child(
+                    Button::new("prev-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .accessibility_label("Previous page")
+                        .disabled(browse.page == 0)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(-1, window, cx))),
+                )
+                .child(div().text_color(cx.theme().muted_foreground).child(range))
+                .child(
+                    Button::new("next-page")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronRight)
+                        .accessibility_label("Next page")
+                        // A full page probably means more; an exactly full last page shows an empty next one.
+                        .disabled(!finished || rows < Browse::PAGE_ROWS)
+                        .on_click(cx.listener(|this, _, window, cx| this.turn_page(1, window, cx))),
+                ),
         )
     }
 
@@ -337,12 +355,8 @@ impl QueryView {
     pub(super) fn save_buttons(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let staged = &self.table.read(cx).delegate().changes;
         let (changes, saving) = (staged.count(), staged.is_saving());
-        let save = match changes {
-            _ if saving => "Saving…".to_string(),
-            1 => "Save 1 row".into(),
-            n => format!("Save {n} rows"),
-        };
         (changes > 0).then(|| {
+            let save = if saving { "Saving…".into() } else { format!("Save {}", row_count(changes as u64)) };
             h_flex()
                 .gap_2()
                 .flex_shrink_0()
@@ -350,6 +364,7 @@ impl QueryView {
                 .child(
                     Button::new("save")
                         .small()
+                        .min_w(px(110.))
                         .primary()
                         .label(save)
                         .disabled(saving)
@@ -402,7 +417,7 @@ impl QueryView {
                 .small()
                 .ghost()
                 .label("Related")
-                .tooltip("Rows the selected row references, and rows that reference it (Alt+Enter opens the selected cell's)")
+                .tooltip("Show related rows (Alt+Enter follows the selected foreign key)")
                 .disabled(row.is_none())
                 .dropdown_menu(move |menu, _, cx| {
                     let (Some(row), Some(this)) = (row, view.upgrade()) else { return menu };

@@ -219,7 +219,7 @@ pub fn themes(names: impl Iterator<Item = String>, current: Option<&str>) -> Vec
         .chain(names.map(Some))
         .map(|theme| {
             let place = if theme.as_deref() == current { &here } else { &elsewhere };
-            let name = theme.clone().unwrap_or("System light or dark".into());
+            let name = theme.clone().unwrap_or("System".into());
             Item::new(Kind::Theme, name, place, None, Target::Theme(theme))
         })
         .collect();
@@ -359,10 +359,10 @@ mod tests {
     #[test]
     fn themes_start_with_the_current_one() {
         let list = |current| themes(["Ayu", "Nord", "Nord Light"].map(String::from).into_iter(), current);
-        assert_eq!(names(&list(Some("Nord")), ""), ["Nord", "System light or dark", "Ayu", "Nord Light"]);
-        assert_eq!(names(&list(None), ""), ["System light or dark", "Ayu", "Nord", "Nord Light"]);
+        assert_eq!(names(&list(Some("Nord")), ""), ["Nord", "System", "Ayu", "Nord Light"]);
+        assert_eq!(names(&list(None), ""), ["System", "Ayu", "Nord", "Nord Light"]);
         // A theme whose file is gone: nothing to put first.
-        assert_eq!(names(&list(Some("Gone")), ""), ["System light or dark", "Ayu", "Nord", "Nord Light"]);
+        assert_eq!(names(&list(Some("Gone")), ""), ["System", "Ayu", "Nord", "Nord Light"]);
         let nord = list(Some("Nord"));
         assert_eq!((nord[0].place.text.as_str(), nord[1].place.text.as_str()), ("Current", ""));
         assert_eq!(nord[1].target, Target::Theme(None));

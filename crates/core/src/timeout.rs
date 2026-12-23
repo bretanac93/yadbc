@@ -124,7 +124,7 @@ impl std::fmt::Display for Late {
                 if let Some(limit) = limit {
                     write!(f, "{} ", Late::Stopped(*limit))?;
                 }
-                f.write_str("The database didn't answer, so its connection was closed: the run may or may not have taken effect.")
+                f.write_str("Database unresponsive. Connection closed. Changes may have taken effect.")
             }
         }
     }
@@ -573,7 +573,7 @@ mod tests {
             };
             *proxy.freeze_at.lock().unwrap() = None;
             let error = error.unwrap();
-            assert!(error.contains("may or may not have taken effect"), "{during:?}: {error}");
+            assert!(error.contains("Changes may have taken effect"), "{during:?}: {error}");
             assert_eq!((session.is_closed(), session.transaction().state), (true, TxState::Lost), "{during:?}");
             assert!(run(&session, "select 1").is_err(), "it doesn't wait for an answer");
             proxy.frozen.store(false, Ordering::Relaxed);

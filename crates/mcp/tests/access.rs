@@ -160,7 +160,7 @@ fn every_call_follows_the_files() {
     }
     // Clients read stderr too.
     let stderr = std::fs::read_to_string(c.root.join("stderr")).unwrap();
-    assert!(stderr.contains("couldn't be read") && !stderr.contains("local"), "{stderr}");
+    assert!(stderr.contains("Couldn't read saved connections") && !stderr.contains("local"), "{stderr}");
 }
 
 #[test]

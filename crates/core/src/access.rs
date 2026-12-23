@@ -55,8 +55,13 @@ impl From<Guard> for Access {
 /// that is more or less than the global setting, else the global setting.
 /// A read-only connection never allows writes.
 pub fn resolve(global: Guard, connection: &Connection) -> Access {
-    let access = connection.agents.unwrap_or(global.into());
-    if connection.read_only { access.min(Access::ReadOnly) } else { access }
+    effective(global, connection.agents, connection.read_only)
+}
+
+/// Applies the same limits to a draft before it has a valid connection.
+pub fn effective(global: Guard, agents: Option<Access>, read_only: bool) -> Access {
+    let access = agents.unwrap_or(global.into());
+    if read_only { access.min(Access::ReadOnly) } else { access }
 }
 
 /// Every saved connection and what agents may do on it, as the files say now.

@@ -138,3 +138,20 @@ pub enum Event {
     Canceled,
 }
 
+/// 50000 -> "50,000".
+pub fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A row count for results, notices and agent responses.
+pub fn row_count(n: u64) -> String {
+    format!("{} {}", fmt_count(n), if n == 1 { "row" } else { "rows" })
+}

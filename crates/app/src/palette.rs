@@ -264,11 +264,11 @@ impl Render for Palette {
             CommandItem::new().label(label).child(move |_, cx| render_item(&found[i], keys.clone(), cx))
         });
         let (placeholder, label) = match self.mode {
-            Mode::Open => ("Go to a connection, table, script…", "Quick open"),
+            Mode::Open => ("Search connections, tables and scripts…", "Quick open"),
             Mode::Commands => ("Run a command…", "Commands"),
             Mode::Themes => ("Choose a theme…", "Themes"),
         };
-        let empty = if self.loading && self.mode == Mode::Open { "Loading the schema…" } else { "Nothing matches." };
+        let empty = if self.loading && self.mode == Mode::Open { "Loading schema…" } else { "No matches." };
         div()
             .w_full()
             // One Escape closes it, whatever is typed.

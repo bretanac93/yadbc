@@ -49,7 +49,7 @@ fn file_id(_path: &str) -> Option<FileId> {
     None
 }
 
-const REPLACED: &str = "Another file has replaced this database since the transaction began. Roll back to open the new one.";
+const REPLACED: &str = "Database file replaced during the transaction. Roll back to open the new file.";
 
 /// A SQLite database file, and the connection its queries share, so a
 /// transaction lasts from one to the next. Clones share it too, one query at a time.
@@ -369,7 +369,7 @@ impl Masking {
     /// a rollback takes it back.
     fn masked(&mut self, conn: &rusqlite::Connection, rules: &Arc<[Rule]>, stmt: &rusqlite::Statement<'_>) -> Vec<bool> {
         if !self.loaded || self.read.changes_schema() {
-            self.origins = Origins::load(conn, rules).map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+            self.origins = Origins::load(conn, rules).map_err(|e| eprintln!("Couldn't determine which columns to mask. All values are masked. {e}")).ok();
             self.loaded = true;
         }
         let origins = self.origins.as_ref();

@@ -347,7 +347,7 @@ impl<K> Masks<K> {
 
     /// Keeps what a load found; `changes` is the count from before it started.
     pub fn set(&self, changes: u64, known: Result<Known<K>, String>) {
-        let known = known.map_err(|e| eprintln!("couldn't read the tables to mask, so everything is: {e}")).ok();
+        let known = known.map_err(|e| eprintln!("Couldn't determine which columns to mask. All values are masked. {e}")).ok();
         *self.loaded.lock().unwrap_or_else(PoisonError::into_inner) = (changes, known.map(Arc::new));
     }
 }
@@ -389,7 +389,7 @@ impl FromStr for Rule {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, String> {
-        let bad = || format!("“{s}” isn't a column to mask. Write column, table.column or schema.table.column.");
+        let bad = || format!("Invalid column “{s}”. Use column, table.column or schema.table.column.");
         // Each part, `None` for `*`. A quoted one may hold anything, with `""` for a quote.
         let mut parts: Vec<Option<String>> = vec![];
         let mut rest = s.trim();
@@ -624,7 +624,7 @@ mod tests {
         assert_eq!(parse(" *.users . email ,\n\n ssn,").unwrap(), parse("users.email\nssn").unwrap());
         assert_eq!(parse("  ").unwrap(), []);
         for bad in ["*", "users.*", "a.b.c.d", "users.", ".email", "a..b", "\"open", "\"a\"b", "a\"b\"", "\"\""] {
-            assert!(parse(bad).unwrap_err().contains("isn't a column"), "{bad}");
+            assert!(parse(bad).unwrap_err().contains("Invalid column"), "{bad}");
         }
     }
 

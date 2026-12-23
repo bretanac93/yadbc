@@ -49,7 +49,7 @@ impl Browsing {
     /// query's, while edits and imports still go to this table.
     pub fn refusal(sql: &str, dialect: yadbc_core::Dialect) -> Option<&'static str> {
         (!yadbc_sql::is_one_select(sql, dialect))
-            .then_some("The filter has to be one condition, without a second query. Run anything else from the editor.")
+            .then_some("Enter one condition. Run other SQL in the editor.")
     }
 
     /// Whether the filter box's new `value` runs: on Enter, or right away

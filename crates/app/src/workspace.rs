@@ -83,7 +83,7 @@ fn contents(what: &Opening, scripts: Option<&Path>) -> Contents {
     let created = scripts.map(|dir| scripts::create(dir).and_then(|p| std::fs::write(&p, sql).map(|()| p))).transpose();
     let (script, error) = match created {
         Ok(script) => (script, None),
-        Err(e) => (None, Some(format!("Couldn't create a script, so this tab isn't saved: {e}"))),
+        Err(e) => (None, Some(format!("Tab isn't saved. Couldn't create the script: {e}"))),
     };
     Contents { text: Some(sql.into()), script, error }
 }
@@ -126,6 +126,26 @@ pub struct Workspace {
     /// Why switching databases failed.
     switch_error: Option<String>,
     _switching: Option<Task<()>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Transaction,
+    Write,
+}
+
+/// A rollback can be confirmed, but a save or import must finish first.
+/// Apply the same priority across tabs and across connections.
+pub fn quit_hold(holds: impl Iterator<Item = Option<Hold>>) -> Option<(usize, Hold)> {
+    let mut first = None;
+    for (ix, hold) in holds.enumerate() {
+        match hold {
+            Some(Hold::Write) => return Some((ix, Hold::Write)),
+            Some(Hold::Transaction) if first.is_none() => first = Some((ix, Hold::Transaction)),
+            _ => {}
+        }
+    }
+    first
 }
 
 impl EventEmitter<Back> for Workspace {}
@@ -310,7 +330,7 @@ impl Workspace {
                 this.add_tab(session, Opening::Query { sql: sql.clone(), run: false }, window, cx);
                 let held = this.tabs.last().map(|t| t.read(cx).sql(cx)).unwrap_or_default();
                 // The editor may change line endings.
-                if held.replace('\r', "") == sql.replace('\r', "") { Ok(()) } else { Err("the editor can't hold this SQL.".into()) }
+                if held.replace('\r', "") == sql.replace('\r', "") { Ok(()) } else { Err("the editor couldn't preserve the SQL.".into()) }
             });
             opened.unwrap_or_else(|_| Err("the connection was closed.".into()))
         })
@@ -419,7 +439,7 @@ impl Workspace {
                     self.close(i, window, cx);
                 }
                 if let Err(e) = std::fs::remove_file(path) {
-                    panel.update(cx, |p, _| p.error = Some(format!("Couldn't delete it: {e}")));
+                    panel.update(cx, |p, _| p.error = Some(format!("Couldn't delete the script: {e}")));
                 }
                 self.remember_tabs(cx);
             }
@@ -462,12 +482,12 @@ impl Workspace {
     /// unsaved edits: that tab shows instead, as on going back.
     fn switch_database(&mut self, database: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.tabs.iter().position(|t| t.update(cx, |t, cx| t.unsaved(cx))) {
-            self.switch_error = Some("Save or discard the edits in this tab first.".into());
+            self.switch_error = Some("Save or discard your edits first.".into());
             self.activate(ix, window, cx);
             return;
         }
         if self.show_unfinished(window, cx) {
-            self.switch_error = Some("Finish this tab's transaction or save first.".into());
+            self.switch_error = Some("Finish the transaction or wait for the save.".into());
             return;
         }
         let session = self.session.clone();
@@ -498,8 +518,27 @@ impl Workspace {
         true
     }
 
-    pub fn has_transaction(&self, cx: &App) -> bool {
-        self.tabs.iter().any(|t| t.read(cx).has_transaction())
+    pub fn quit_hold(&self, cx: &App) -> Option<(usize, Hold)> {
+        quit_hold(self.tabs.iter().map(|tab| {
+            let tab = tab.read(cx);
+            if tab.writing() { Some(Hold::Write) } else { tab.has_transaction().then_some(Hold::Transaction) }
+        }))
+    }
+
+    pub fn closing_tab(&self, cx: &App) -> bool {
+        self.tabs.iter().any(|tab| tab.read(cx).closing())
+    }
+
+    pub fn prepare_quit(&mut self, show: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            if tab.read(cx).closing() {
+                tab.update(cx, |t, cx| t.cancel_close(cx));
+            }
+        }
+        if let Some(ix) = show {
+            self.tabs[ix].update(cx, |t, cx| t.must_wait(cx));
+            self.activate(ix, window, cx);
+        }
     }
 
     /// Shows the first tab with an open transaction or a save under way, which
@@ -691,7 +730,17 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Opening, contents};
+    use super::{Hold, Opening, contents, quit_hold};
+
+    #[test]
+    fn quitting_waits_for_writes_even_with_a_transaction_elsewhere() {
+        let tx = Some(Hold::Transaction);
+        let write = Some(Hold::Write);
+        assert_eq!(quit_hold([None, tx, write].into_iter()), Some((2, Hold::Write)));
+        assert_eq!(quit_hold([write, tx].into_iter()), Some((0, Hold::Write)));
+        assert_eq!(quit_hold([None, tx, tx].into_iter()), Some((1, Hold::Transaction)));
+        assert_eq!(quit_hold([None].into_iter()), None);
+    }
 
     #[test]
     fn sql_reaches_the_tab_even_without_a_script() {

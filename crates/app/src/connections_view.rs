@@ -13,7 +13,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::Session;
+use yadbc_core::{Session, settings};
 use yadbc_core::access::Access;
 use yadbc_core::connections::{self, Connection, Kind, Saved, ServerSettings};
 
@@ -38,6 +38,7 @@ pub struct ConnectionsView {
     /// read, `saved` lacks its connections, even if the file is repaired since.
     file: Result<PathBuf, String>,
     saved: Saved,
+    global: settings::Guard,
     /// Filters the list by name, group, engine, host, database or file.
     search: Entity<InputState>,
     /// The group the connection being edited is filed under.
@@ -89,6 +90,11 @@ pub struct ConnectionsView {
 impl EventEmitter<Connected> for ConnectionsView {}
 
 impl ConnectionsView {
+    pub fn refresh_access(&mut self, cx: &mut Context<Self>) {
+        self.global = settings::load(&settings::default_path()).agents;
+        cx.notify();
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let file = connections::default_path();
         let (saved, file, status) = match connections::load(&file) {
@@ -109,8 +115,8 @@ impl ConnectionsView {
             input("/path/to/file.db"),
         );
         let (ssh_host, ssh_port, ssh_user, ssh_key) =
-            (input("bastion.example.com"), input("22"), input("Your SSH user"), input("Empty: the SSH agent, then ~/.ssh keys"));
-        let (client_cert, client_key) = (input("Empty: none"), input("/path/to/client.key"));
+            (input("bastion.example.com"), input("22"), input("Your SSH user"), input("Blank uses the SSH agent, then ~/.ssh keys"));
+        let (client_cert, client_key) = (input("Optional"), input("/path/to/client.key"));
         let masks = input("public.users.email, users.phone, ssn");
         let password_command = input("aws rds generate-db-auth-token --hostname … --port 5432 --username …");
         let timeout = input("No limit");
@@ -146,6 +152,7 @@ impl ConnectionsView {
             }),
         ];
         let mut this = Self {
+            global: settings::load(&settings::default_path()).agents,
             file,
             saved,
             search,
@@ -401,7 +408,7 @@ impl ConnectionsView {
         });
         cx.spawn(async move |this, cx| {
             if let Err(e) = store.await {
-                let _ = this.update(cx, |this, cx| this.set_status(Err(format!("Saved, but the password wasn't: {e}")), cx));
+                let _ = this.update(cx, |this, cx| this.set_status(Err(format!("Connection saved. Couldn't save credentials: {e}")), cx));
             }
         })
         .detach();
@@ -651,8 +658,8 @@ impl ConnectionsView {
             }
         }
         let empty = match () {
-            _ if self.saved.connections.is_empty() && self.saved.groups.is_empty() => Some("No saved connections yet."),
-            _ if sections.is_empty() => Some("No connections match."),
+            _ if self.saved.connections.is_empty() && self.saved.groups.is_empty() => Some("No saved connections."),
+            _ if sections.is_empty() => Some("No matching connections."),
             _ => None,
         };
         v_flex()
@@ -697,7 +704,7 @@ impl ConnectionsView {
                     .child(
                         Button::new("paste-url")
                             .label("Paste URL")
-                            .tooltip("New connection from a PostgreSQL, MySQL or SQLite URL")
+                            .tooltip("Paste a PostgreSQL, MySQL or SQLite URL")
                             .disabled(self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.paste_url(window, cx))),
                     ),
@@ -764,7 +771,7 @@ impl Render for ConnectionsView {
                     true => Field::new()
                         .col_span(4)
                         .label("Password command")
-                        .description("Runs at each connect and prints the password: AWS RDS IAM, Cloud SQL or Azure AD tokens, a password manager.")
+                        .description("Runs on each connection. Must print the password or token.")
                         .child(Input::new(&self.password_command).aria_label("Password command")),
                     false => Field::new().col_span(2).label("Password").child(Input::new(&self.password).aria_label("Password").mask_toggle()),
                 })
@@ -774,9 +781,10 @@ impl Render for ConnectionsView {
         let group_name = self.saved.groups.iter().find(|g| Some(&g.id) == draft.group.as_ref()).map(|g| g.name.as_str());
         let sections = Section::for_driver(driver);
         let read_only = self.read_only;
+        let writes = draft.access(self.global) == Access::ReadWrite;
         let mut accordion = Accordion::new("connection-sections").multiple(true).bordered(false);
         for section in sections {
-            let summary = draft.summary(*section, group_name);
+            let summary = draft.summary(*section, group_name, self.global);
             let content = match section {
                 Section::Security => Form::new()
                     .columns(2)
@@ -787,7 +795,7 @@ impl Render for ConnectionsView {
                         form.child(
                             Field::new()
                                 .label("Client certificate")
-                                .description("Only if the server asks for one. PEM files; the key unencrypted.")
+                                .description("Use PEM files and an unencrypted key if required by the server.")
                                 .child(Input::new(&self.client_cert).aria_label("Client certificate")),
                         )
                         .child(Field::new().label("Client key").child(Input::new(&self.client_key).aria_label("Client key")))
@@ -799,7 +807,7 @@ impl Render for ConnectionsView {
                     .child(
                         Field::new()
                             .col_span(4)
-                            .when(ssh, |f| f.description("Host and port above are as the SSH server sees them, often localhost."))
+                            .when(ssh, |f| f.description("Use the database host and port as seen from the SSH server."))
                             .child(Switch::new("through-ssh").label("Connect through an SSH server").checked(ssh).on_click(cx.listener(|this, on: &bool, window, cx| {
                                 Self::choose(&this.route, if *on { THROUGH_SSH } else { DIRECT }, window, cx);
                                 cx.notify();
@@ -822,7 +830,7 @@ impl Render for ConnectionsView {
                     .child(
                         Field::new()
                             .label("Masked columns")
-                            .description("Values show as •••••• in grids, copies, exports and what agents read. Write schema.table.column, table.column or column, separated by commas.")
+                            .description("Masks values in results, copies, exports and agent responses. Separate columns with commas.")
                             .child(Input::new(&self.masks).aria_label("Masked columns")),
                     )
                     .into_any_element(),
@@ -831,7 +839,7 @@ impl Render for ConnectionsView {
                     .child(Field::new().label("Group").child(Select::new(&self.group).accessibility_label("Group")))
                     .child(
                         Field::new()
-                            .description("The database refuses writes; tables can't be edited.")
+                            .description("Blocks writes and table edits.")
                             .child(Switch::new("read-only").label("Read-only").checked(read_only).on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 this.read_only = *checked;
                                 cx.notify();
@@ -840,33 +848,25 @@ impl Render for ConnectionsView {
                     .into_any_element(),
                 Section::Safety => {
                     let hint = |text: &'static str| div().text_sm().text_color(muted).child(text);
-                    let agents = draft.agents;
-                    let writes = agents == Access::ReadWrite.label();
-                    let agents_hint = match agents {
-                        AGENTS_FOLLOW => "Follows Settings → AI agents.",
-                        _ if agents == Access::Disabled.label() => "Agents can't use this connection or see that it exists.",
-                        _ if agents == Access::Scratchpad.label() => "Agents see its tables. You review and run all SQL.",
-                        _ if writes && read_only => "This connection is read-only, so agents can only read.",
-                        _ if writes => "Writes take effect immediately. Use only with disposable databases.",
-                        _ => "Agents can run reads. You review the writes they propose.",
-                    };
+                    let agents_hint = draft.agents_hint(self.global);
                     Form::new()
                         .child(
-                            Field::new().label("Ask before running").child(
+                            Field::new().label("Confirm").child(
                                 v_flex()
                                     .w_full()
                                     .gap_1()
-                                    .child(Select::new(&self.confirm).accessibility_label("Ask before running"))
-                                    .child(hint(if read_only { "This connection is read-only: the database refuses writes, so nothing asks." } else { "Anything that isn't certain to only read counts as a write." })),
+                                    .child(Select::new(&self.confirm).disabled(read_only).accessibility_label("Confirm"))
+                                    .when(read_only, |col| col.child(hint("Read-only connection. Writes are blocked.")))
+                                    .when(!read_only && draft.asks_about_writes(), |col| col.child(hint("Unrecognized statements count as writes."))),
                             ),
                         )
                         .child(
-                            Field::new().label("Timeout in seconds").child(
+                            Field::new().label("Time limit (seconds)").child(
                                 v_flex()
                                     .w_full()
                                     .gap_1()
-                                    .child(Input::new(&self.timeout).aria_label("Timeout in seconds"))
-                                    .child(hint("How long a run, save or import may wait for the database before it's stopped.")),
+                                    .child(Input::new(&self.timeout).aria_label("Time limit (seconds)"))
+                                    .child(hint("Applies to queries, saves and imports.")),
                             ),
                         )
                         .child(
@@ -875,7 +875,7 @@ impl Render for ConnectionsView {
                                     .w_full()
                                     .gap_1()
                                     .child(Select::new(&self.agents).accessibility_label("AI agents"))
-                                    .child(div().text_sm().text_color(if writes && !read_only { cx.theme().danger } else { muted }).child(agents_hint)),
+                                    .children(agents_hint.map(|text| div().text_sm().text_color(if writes { cx.theme().danger } else { muted }).child(text))),
                             ),
                         )
                         .into_any_element()
@@ -966,7 +966,7 @@ impl Render for ConnectionsView {
                                         .max_w(px(560.))
                                         .text_sm()
                                         .text_color(cx.theme().warning)
-                                        .child("The connection is encrypted, but anyone on the network path could pose as the server."),
+                                        .child("Encryption is on. An attacker could impersonate the server."),
                                 )
                             }),
                     )

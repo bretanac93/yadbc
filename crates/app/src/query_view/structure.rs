@@ -62,7 +62,7 @@ impl QueryView {
         let Some(b) = &self.browsing else { return div().into_any_element() };
         let structure = match &b.structure {
             Load::Idle | Load::Loading(_) => {
-                return div().p_3().text_color(theme.muted_foreground).child("Loading the structure…").into_any_element();
+                return div().p_3().text_color(theme.muted_foreground).child("Loading structure…").into_any_element();
             }
             Load::Ready(Err(e)) => return div().p_3().text_color(theme.danger).child(e.clone()).into_any_element(),
             Load::Ready(Ok(s)) => s,
@@ -130,7 +130,7 @@ impl QueryView {
                     .text_color(muted)
                     .child(cell(200.).child("Name"))
                     .child(cell(180.).child("Type"))
-                    .child(cell(80.).child("Null"))
+                    .child(cell(80.).child("Nullable"))
                     .child(div().flex_1().child("Default"))
                     .child(div().flex_1().child("Comment")),
             )

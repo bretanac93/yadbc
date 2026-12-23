@@ -99,7 +99,7 @@ impl Tracker {
 /// What an operation that was canceled returns.
 pub(crate) const CANCELED: &str = "Canceled.";
 /// The transaction that work was meant for is over.
-pub(crate) const GONE: &str = "The transaction this belonged to has ended, so nothing was changed.";
+pub(crate) const GONE: &str = "Transaction ended. No changes were made.";
 
 /// A savepoint around a grid save or a measured plan inside the user's
 /// transaction. Its name is new each time: MySQL replaces one of the same name.
@@ -226,8 +226,8 @@ mod tests {
         assert!(run(a, "select * from nope").is_err());
         if matches!(a, Session::Pg(_)) {
             assert_eq!(state(a), TxState::Failed);
-            assert!(transact(TxCommand::Commit).unwrap_err().contains("roll it back"));
-            assert!(save(&["4"]).unwrap_err().contains("roll it back"));
+            assert!(transact(TxCommand::Commit).unwrap_err().contains("Roll back to continue"));
+            assert!(save(&["4"]).unwrap_err().contains("Roll back to continue"));
             transact(TxCommand::Rollback).unwrap();
         } else {
             assert_eq!(state(a), TxState::Open);

@@ -20,7 +20,7 @@ use yadbc_core::schema::{Browse, TableKind};
 use std::collections::BTreeMap;
 
 use yadbc_sql::{Bound, bind, parameters, statement_at};
-use yadbc_core::{Event, Query, ResultSet};
+use yadbc_core::{Event, Query, ResultSet, fmt_count, row_count};
 
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
@@ -199,7 +199,7 @@ impl QueryView {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .placeholder("SQL. Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter runs all.")
+                .placeholder("Ctrl+Enter to run · Ctrl+Shift+Enter to run all")
                 ;
             let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade(), dialect });
             state.lsp_mut().completion_provider = Some(sql.clone());
@@ -216,7 +216,7 @@ impl QueryView {
             }
             _ => {}
         });
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("where …  (Enter applies)"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("WHERE …"));
         let apply_filter = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
             let value = filter.read(cx).value().to_string();
             let Some(b) = &mut this.browsing else { return };
@@ -374,7 +374,7 @@ impl QueryView {
         let sql = approved.sql().to_string();
         self.set_sql(sql.clone(), window, cx);
         if self.sql(cx) != sql {
-            self.notice = Some(Err("Not run: the editor can't hold this SQL as it was shown.".into()));
+            self.notice = Some(Err("Nothing ran. The editor couldn't preserve the approved SQL.".into()));
             return;
         }
         match self.caution(&sql) {
@@ -403,7 +403,7 @@ impl QueryView {
                     Ok((approved, query)) => {
                         dispatch.arrived(&query);
                         let sql = approved.sql().to_string();
-                        this.notice = (this.sql(cx) != sql).then(|| Ok("This is the result of the SQL you approved, not of what's in the editor now.".into()));
+                        this.notice = (this.sql(cx) != sql).then(|| Ok("Results are from the approved SQL. The editor has changed.".into()));
                         (this.approved, this.bound, this.sql_start) = (Some(approved), None, 0);
                         this.start(query, sql, None, window, cx);
                     }
@@ -596,7 +596,7 @@ impl QueryView {
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         let Some(sql) = self.bind_parameters(sql, false, window, cx) else { return };
         if yadbc_sql::statements(&sql, self.session.dialect()).len() > 1 {
-            self.plan = Load::Ready(Err("Explain one statement at a time: select it, or put the cursor in it.".into()));
+            self.plan = Load::Ready(Err("Select one statement or place the cursor inside it.".into()));
             return cx.notify();
         }
         // What it's sent as: SQLite only plans the statement, the others run it.
@@ -639,7 +639,7 @@ impl QueryView {
             match what {
                 // Its new sort, page or filter is already shown: load it after.
                 Run::Browse => self.run_after = Some(what),
-                Run::Editor { .. } | Run::Transact(_) => self.notice = Some(Err("Wait for the transaction or the connection, then run again.".into())),
+                Run::Editor { .. } | Run::Transact(_) => self.notice = Some(Err("Wait for the transaction or connection to finish, then retry.".into())),
             }
             return cx.notify();
         }
@@ -673,7 +673,7 @@ impl QueryView {
             None => return,
         };
         if confirmed.is_some_and(|agreed| agreed != sql) {
-            self.notice = Some(Err("The SQL changed since you were asked, so nothing ran. Run it again.".into()));
+            self.notice = Some(Err("SQL changed. Nothing ran. Review and run again.".into()));
             return cx.notify();
         }
         // A browsed table's filter is typed by hand, so it's checked too.
@@ -753,7 +753,7 @@ impl QueryView {
         if rs.columns.is_empty() || self.must_wait(cx) {
             return;
         }
-        let partial = self.exec.is_partial();
+        let hint = self.exec.export_hint();
         let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
         let name: String = self.name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
         let chosen = cx.prompt_for_new_path(&dir, Some(&format!("{name}.csv")));
@@ -779,12 +779,7 @@ impl QueryView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.notice = Some(match written {
-                    Ok(()) if partial => Ok(format!(
-                        "Exported the {} rows loaded to {} (Load all first for the rest).",
-                        fmt_count(rows),
-                        path.display()
-                    )),
-                    Ok(()) => Ok(format!("Exported {} rows to {}.", fmt_count(rows), path.display())),
+                    Ok(()) => Ok(format!("Exported {} to {}.{hint}", row_count(rows as u64), path.display())),
                     Err(e) => Err(format!("Couldn't write {}: {e}", path.display())),
                 });
                 cx.notify();
@@ -822,7 +817,7 @@ impl QueryView {
             // can't end meanwhile.
             let Ok(Some(within)) = this.update(cx, |this, cx| {
                 if this.engaged() || this.exec.is_paused() {
-                    this.notice = Some(Err("Nothing imported: wait for what's running, or cancel it, first.".into()));
+                    this.notice = Some(Err("Nothing imported. Wait for the current operation or cancel it.".into()));
                     cx.notify();
                     return None;
                 }
@@ -883,7 +878,7 @@ impl QueryView {
                     this.run(Run::Browse, window, cx);
                 }
                 this.notice = Some(match result {
-                    Ok(()) => Ok(format!("Imported {} rows into {table} from {}{}", fmt_count(rows), path.display(), this.saved_where())),
+                    Ok(()) => Ok(format!("Imported {} into {table} from {}{}", row_count(rows as u64), path.display(), this.saved_where())),
                     Err(e) => Err(transaction::work_failed(Work::Import, &e, &this.session.transaction(), this.session.is_closed())),
                 });
                 cx.notify();
@@ -937,13 +932,11 @@ impl QueryView {
     }
 
     /// Whether the area below the editor has anything to show: a run, its
-    /// parameters or confirmation, a plan, or a browsed table.
+    /// parameters, a plan, or a browsed table.
     pub(super) fn has_results(&self) -> bool {
-        !self.exec.is_idle()
+        self.exec.needs_results(!self.param_inputs.is_empty(), self.confirm.is_some())
             || !matches!(self.plan, Load::Idle)
             || self.browsing.is_some()
-            || self.confirm.is_some()
-            || !self.param_inputs.is_empty()
     }
 
     /// Ctrl+C in the grid: a cell's value, a row as tab-separated values, or a column, one value per line.
@@ -1160,10 +1153,10 @@ impl QueryView {
         cx.notify();
     }
 
-    fn status(&self, cx: &App) -> String {
+    fn status(&self, paged: bool, cx: &App) -> String {
         match &self.notice {
             Some(Ok(note) | Err(note)) => note.clone(),
-            None => self.exec.status(&self.table.read(cx).delegate().rs),
+            None => self.exec.status(&self.table.read(cx).delegate().rs, paged),
         }
     }
 }
@@ -1206,19 +1199,6 @@ impl QueryView {
             cx.notify();
         }
     }
-}
-
-/// 50000 -> "50,000".
-fn fmt_count(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Whether `sql` may add, remove or rename tables or columns.

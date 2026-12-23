@@ -127,7 +127,7 @@ struct Open {
     database: Option<SharedString>,
     /// The saved connection it came from; `None` for one from the command line.
     saved: Option<yadbc_core::connections::Connection>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// Holds the open connections and whichever screen is showing.
@@ -219,8 +219,8 @@ impl Shell {
                                     if std::fs::remove_file(&path).is_ok() {
                                         desk.discarded(&note);
                                         notice = Some(match conn {
-                                            Some(c) => format!("Agent SQL for “{}” was discarded: agents are disabled there.", c.name),
-                                            None => "Agent SQL was discarded: its connection was deleted.".into(),
+                                            Some(c) => format!("Agent SQL discarded. Agents are disabled on “{}”.", c.name),
+                                            None => "Agent SQL discarded. Connection deleted.".into(),
                                         });
                                     }
                                 }
@@ -401,7 +401,7 @@ impl Shell {
                 (None, None) => {
                     let add = async move {
                         let script = handoff::append_to_latest(&yadbc_core::scripts::dir(&p.connection), &text);
-                        let notice = script.as_ref().ok().map(|path| format!("Agent SQL added to “{}” for {}. Connect to edit it.", yadbc_core::scripts::name(path), p.name()));
+                        let notice = script.as_ref().ok().map(|path| format!("Agent SQL saved to “{}” on {}. Connect to edit.", yadbc_core::scripts::name(path), p.name()));
                         desk.opened(&p, script.map(|_| ())).map(|()| notice)
                     };
                     background.spawn(add).await
@@ -434,6 +434,9 @@ impl Shell {
         let before = window.focused(cx);
         let close = cx.subscribe_in(&view, window, move |this, _, _: &settings_view::Close, window, cx| {
             this.settings = None;
+            if let Screen::Connections(view) = &this.screen {
+                view.update(cx, |v, cx| v.refresh_access(cx));
+            }
             before.as_ref().unwrap_or(&this.focus).focus(window, cx);
             cx.notify();
         });
@@ -468,7 +471,7 @@ impl Shell {
             Destination::Activate(i) => return self.activate(i, window, cx),
             Destination::Replace(i) => {
                 if !self.open[i].workspace.update(cx, |w, cx| w.can_replace(window, cx)) {
-                    self.notice = Some("Still using the previous connection. Finish the edits or transaction in this tab, then reconnect.".into());
+                    self.notice = Some("Previous connection still active. Finish pending edits or transactions, then reconnect.".into());
                     return self.activate(i, window, cx);
                 }
                 self.open[i] = self.new_open(session, name, sql, saved, window, cx);
@@ -516,18 +519,32 @@ impl Shell {
             this.open[ix] = next;
             this.activate(ix, window, cx);
         });
-        Open { workspace, name, color, engine, initial_database, database: None, saved, _subscriptions: [close, reopen] }
+        let guard = cx.observe(&workspace, |this, workspace, cx| {
+            if this.quit_held && (workspace.read(cx).closing_tab(cx) || !matches!(this.quit_hold(cx), Some((_, workspace::Hold::Transaction)))) {
+                this.quit_held = false;
+                cx.notify();
+            }
+        });
+        Open { workspace, name, color, engine, initial_database, database: None, saved, _subscriptions: [close, reopen, guard] }
     }
 
-    /// Whether quitting loses no transaction or save; else shows the first tab with one.
+    fn quit_hold(&self, cx: &App) -> Option<(usize, workspace::Hold)> {
+        workspace::quit_hold(self.open.iter().map(|o| o.workspace.read(cx).quit_hold(cx).map(|(_, hold)| hold)))
+    }
+
+    /// Whether quitting loses no transaction or save; else shows the tab in the way.
     fn can_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let held = self.open.iter().position(|o| o.workspace.update(cx, |w, cx| w.show_unfinished(window, cx)));
-        self.quit_held = held.is_some();
-        if let Some(ix) = held {
-            self.leave_settings(cx);
-            self.activate(ix, window, cx);
+        let Some((ix, hold)) = self.quit_hold(cx) else { return true };
+        self.quit_held = hold == workspace::Hold::Transaction;
+        for (i, open) in self.open.iter().enumerate() {
+            open.workspace.update(cx, |w, cx| {
+                let show = w.quit_hold(cx).filter(|_| i == ix).map(|(tab, _)| tab);
+                w.prepare_quit(show, window, cx);
+            });
         }
-        held.is_none()
+        self.leave_settings(cx);
+        self.activate(ix, window, cx);
+        false
     }
 
     /// Closes Settings to show something else: a theme being tried out goes back.
@@ -653,7 +670,7 @@ impl Shell {
     fn render_quit_held(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::{Sizable as _, h_flex};
-        if !self.quit_held || !self.open.iter().any(|o| o.workspace.read(cx).has_transaction(cx)) {
+        if !self.quit_held || !matches!(self.quit_hold(cx), Some((_, workspace::Hold::Transaction))) {
             return None;
         }
         Some(
@@ -666,12 +683,18 @@ impl Shell {
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .text_sm()
-                .child(div().flex_1().child("yadbc is still open because a transaction is, or may be. Quitting rolls back every open transaction."))
-                .child(Button::new("stay").ghost().small().label("Stay").on_click(cx.listener(|this, _, _, cx| {
+                .child(div().flex_1().child("Quitting rolls back all open transactions."))
+                .child(Button::new("stay").ghost().small().label("Keep open").on_click(cx.listener(|this, _, _, cx| {
                     this.quit_held = false;
                     cx.notify();
                 })))
-                .child(Button::new("quit-anyway").danger().small().label("Roll back and quit").on_click(|_, _, cx| cx.quit())),
+                .child(Button::new("quit-anyway").danger().small().label("Roll back and quit").on_click(cx.listener(|this, _, window, cx| {
+                    if matches!(this.quit_hold(cx), Some((_, workspace::Hold::Write))) {
+                        this.can_quit(window, cx);
+                    } else {
+                        cx.quit();
+                    }
+                }))),
         )
     }
 
@@ -711,8 +734,8 @@ impl Shell {
         let picking = matches!(self.screen, Screen::Connections(_));
         let waiting = match self.proposals.iter().filter(|p| p.state == State::Pending).count() {
             0 => None,
-            1 => Some("Review 1 proposal".to_string()),
-            n => Some(format!("Review {n} proposals")),
+            _ if self.review.is_some() => None,
+            n => Some(format!("Proposals ({n})")),
         };
         // Less the + button, the theme and settings buttons, that tab, and on
         // macOS the traffic lights.
@@ -862,7 +885,7 @@ impl Shell {
                 .small()
                 .primary()
                 .label(label)
-                .tooltip("SQL that agents proposed, waiting for your decision")
+                .tooltip("Review pending agent SQL")
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ReviewProposals), cx))
         }))
         .child(crate::theme::picker("theme-strip"))
