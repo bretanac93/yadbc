@@ -304,7 +304,7 @@ mod tests {
         let set = vec![("c".to_string(), Some("new".to_string()))];
         assert_eq!(grid.changes.to_changes(&grid.rs, &["id".into()]).unwrap(), [yadbc_core::edit::Change::Update { key, set }]);
         let mut csv = vec![];
-        yadbc_core::csv::write(&grid.rs, &mut csv).unwrap();
+        yadbc_core::export::write(&grid.rs, 0..grid.rs.rows(), &yadbc_core::export::Format::Csv, &mut csv, &Default::default()).unwrap();
         assert!(csv.starts_with(b"id,b,c"), "an export has every column");
     }
 

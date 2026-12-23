@@ -117,6 +117,7 @@ impl Render for QueryView {
                             .children(self.render_confirm(cx))
                             .children(self.render_browse_bar(cx))
                             .children(self.render_params(cx))
+                            .children(self.render_inserts(cx))
                             .children(self.render_result_tabs(cx))
                             .child(match (&self.plan, self.exec.error()) {
                                 _ if self.browsing.as_ref().is_some_and(|b| b.view > 0) => fill(self.render_structure(cx)),
@@ -165,6 +166,8 @@ impl Render for QueryView {
                         div()
                             .id("query-status")
                             .flex_1()
+                            // A long message wraps rather than pushing the buttons out.
+                            .min_w_0()
                             .text_xs()
                             .child(self.status(paged, cx))
                             .when((self.exec.is_done() || self.exec.is_paused()) && !self.table.read(cx).delegate().rs.columns.is_empty(), |status| {
@@ -177,15 +180,7 @@ impl Render for QueryView {
                             }),
                     )
                     .children(self.hidden_columns(cx))
-                    .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
-                        bar.child(
-                            Button::new("export-csv")
-                                .xsmall()
-                                .ghost()
-                                .label("Export CSV")
-                                .on_click(cx.listener(|this, _, _, cx| this.export_csv(cx))),
-                        )
-                    })
+                    .children(self.render_export(cx))
                     .when(self.exec.is_paused(), |bar| {
                         bar.child(
                             Button::new("load-more")

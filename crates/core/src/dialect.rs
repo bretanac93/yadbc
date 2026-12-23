@@ -5,6 +5,17 @@
 //! Plain data, one constant per driver; [`crate::Session::dialect`] gives a
 //! session's. What's the same everywhere isn't here: `limit`/`offset` paging.
 
+/// Which column names of a table are one name to the database, also when quoted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnCase {
+    /// `id` and `ID` are two columns, as in Postgres.
+    Distinct,
+    /// They're one, but `é` and `É` are two, as in SQLite.
+    SameAscii,
+    /// Letters of any alphabet are the same in either case, as in MySQL.
+    Same,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dialect {
     /// The quote around names that need one: `"`, or `` ` `` for MySQL.
@@ -24,15 +35,16 @@ pub struct Dialect {
     pub dollar_quotes: bool,
     /// Whether `/* /* */ */` is one comment, as in Postgres. Elsewhere the first `*/` ends it.
     pub nested_comments: bool,
+    pub column_case: ColumnCase,
     /// What follows `insert into t` for a row with every column's default.
     pub default_row: &'static str,
 }
 
 impl Dialect {
-    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: false, dollar_quotes: true, nested_comments: true, default_row: "default values" };
-    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: true, dollar_quotes: false, nested_comments: false, default_row: "default values" };
+    pub const POSTGRES: Dialect = Dialect { quote: '"', schemas: true, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: false, dollar_quotes: true, nested_comments: true, column_case: ColumnCase::Distinct, default_row: "default values" };
+    pub const SQLITE: Dialect = Dialect { quote: '"', schemas: false, backslash_escapes: false, hash_comments: false, spaced_dash_comments: false, bracket_names: true, dollar_quotes: false, nested_comments: false, column_case: ColumnCase::SameAscii, default_row: "default values" };
     /// A MySQL "database" is what the others call a schema.
-    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, spaced_dash_comments: true, bracket_names: false, dollar_quotes: false, nested_comments: false, default_row: "() values ()" };
+    pub const MYSQL: Dialect = Dialect { quote: '`', schemas: true, backslash_escapes: true, hash_comments: true, spaced_dash_comments: true, bracket_names: false, dollar_quotes: false, nested_comments: false, column_case: ColumnCase::Same, default_row: "() values ()" };
 
     /// `text` as a string literal.
     pub fn literal(&self, text: &str) -> String {
@@ -47,6 +59,15 @@ impl Dialect {
     pub fn ident(&self, name: &str) -> String {
         let q = self.quote;
         format!("{q}{}{q}", name.replace(q, &format!("{q}{q}")))
+    }
+
+    /// The same for every spelling of a column that this database takes for one.
+    pub(crate) fn column_key(&self, name: &str) -> String {
+        match self.column_case {
+            ColumnCase::Distinct => name.to_string(),
+            ColumnCase::SameAscii => name.to_ascii_lowercase(),
+            ColumnCase::Same => name.to_lowercase(),
+        }
     }
 
     /// The table's name as SQL: `"schema"."table"`; without schemas, `"main"."table"`.

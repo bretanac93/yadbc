@@ -57,7 +57,7 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort, the column widths you set, and the columns you pin or hide are remembered per table for saved connections.
 
-**Columns.** Point at a column's header and open its menu to pin it, which keeps it in view on the left while the rest scroll, or to hide it. "N hidden", in the status bar, brings hidden columns back, one or all. Reset columns, in the header's menu, undoes pins, hidden columns and widths. This works on any result, and SQL run again keeps it while the columns stay the same. Hiding only changes the grid: copying a row or a range takes the columns shown, in their order, while Export CSV writes every column. A table's layout goes by column name, so a renamed column shows again, unpinned, and the last column shown can't be hidden.
+**Columns.** Point at a column's header and open its menu to pin it, which keeps it in view on the left while the rest scroll, or to hide it. "N hidden", in the status bar, brings hidden columns back, one or all. Reset columns, in the header's menu, undoes pins, hidden columns and widths. This works on any result, and SQL run again keeps it while the columns stay the same. Hiding only changes the grid: copying a row or a range takes the columns shown, in their order, while Export writes every column. A table's layout goes by column name, so a renamed column shows again, unpinned, and the last column shown can't be hidden.
 
 **Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
 
@@ -75,7 +75,19 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 - NULL and a new row's DEFAULT are not text and never match: `null` finds only cells holding that word. Hidden columns are left out, and so are masked ones, whose values a match would give away.
 - It stops at a million matches and says how many rows that took.
 
-**CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
+**Exporting.** Export, in the status bar, writes the grid's rows to a file in the background as CSV, JSON, SQL inserts, Markdown or Excel. It never reruns the query. The menu says which rows those are: for a paused result, Load all first to include the rest; for a browsed table, it's the page shown. With cells or rows selected, it also offers just their rows. Every column goes along, and staged edits don't. Cancel export stops it, as closing the tab does. The file appears, or replaces the one it's named after, only once it's complete.
+
+- **CSV**: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. Values starting like a formula (`=`, `+`, `-`, `@`) are kept as they are, and the status bar counts them, since a spreadsheet may run them.
+- **JSON**: an array with one object per row. A repeated column name gets a number (`id`, `id_2`).
+- **SQL inserts**: asks for the table, as `table` or `schema.table`, and quotes names and values the way the connection's database does. Names are taken exactly as typed; quote one that holds a dot. It refuses a result with a repeated column name, and stops at a text holding a NUL character. The script assumes the database's default string settings: no `NO_BACKSLASH_ESCAPES` in MySQL, `standard_conforming_strings` on in Postgres.
+- **Markdown**: a table to paste in an issue. NULL is in italics.
+- **Excel**: text is never a formula, and NULL is an empty cell. Rows past Excel's 1,048,576 continue on another sheet. A value longer than the 32,767 characters a cell holds stops the export and says where it is; use CSV or JSON for those.
+
+JSON and Excel get numbers from the columns that hold nothing else, text otherwise. Numbers that lose digits when read as floating point, such as long ids, stay text, with their whole column.
+
+SQLite and MySQL binary values are loaded only as their size (`<blob 16 bytes>`). SQL inserts refuse them (select `hex(column)` instead); the other formats write the size and the status bar says how many. Postgres `bytea` is exported whole, as `\x…`. Masked values are exported as `••••••`.
+
+**Importing CSV.** Import CSV, on a browsed table, reads a CSV file back: the header names the columns, and the rows go in as one transaction (all or none).
 
 **The sidebar** also lists each table's indexes, foreign keys and triggers, and each schema's functions and procedures (not those of extensions). Double-click one to open its definition in a new tab.
 
