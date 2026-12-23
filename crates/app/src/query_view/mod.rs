@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::input::{EditorState, Input, InputEvent, InputState, RopeExt as _};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, RopeExt as _};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableEvent, TableSelection, TableState};
@@ -165,8 +165,8 @@ pub struct QueryView {
     changes_schema: bool,
     _reader: Option<Task<()>>,
     vim: VimCursor,
-    /// The selected cell's whole value, beside the grid; `None` while closed.
-    preview: Option<Entity<EditorState>>,
+    /// The selected row, field by field, beside the grid; `None` while closed.
+    preview: Option<preview::Inspector>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -265,7 +265,6 @@ impl QueryView {
                     }
                     cx.notify();
                 });
-                this.update_preview(window, cx);
             }
             // A browsed table remembers the columns the user resized.
             TableEvent::ColumnWidthsChanged(widths) => {
@@ -1043,6 +1042,10 @@ impl QueryView {
 
     /// Ends the innermost thing going on; false if there's none.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // What has the focus comes before what's running.
+        if self.leave_inspector(window, cx) {
+            return true;
+        }
         if self.table.read(cx).delegate().editing.is_some() {
             self.finish_edit(false, window, cx);
         } else if self.running() {

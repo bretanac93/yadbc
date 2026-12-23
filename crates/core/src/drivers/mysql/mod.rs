@@ -507,7 +507,7 @@ impl Mysql {
                                 let columns: Vec<_> = columns.iter().map(|c| c.name_str().into_owned()).zip(origins).collect();
                                 mask::masked(known.as_deref(), read, &columns)
                             });
-                            if !sink.columns(columns.iter().map(|c| c.name_str().into_owned()).collect(), masked) {
+                            if !sink.columns(columns.iter().map(|c| c.name_str().into_owned()).collect(), masked, columns.iter().map(data_type).collect()) {
                                 return Ok(rows);
                             }
                         }
@@ -644,6 +644,40 @@ fn cell(c: &mysql_async::Column) -> Cell {
         }
         _ => Cell::Text,
     }
+}
+
+/// A result column's type, as far as the server says. Not for the text and blob
+/// types: it sends `text`, `longtext` and the rest as one.
+fn data_type(c: &mysql_async::Column) -> Option<String> {
+    use mysql_async::consts::{ColumnFlags, ColumnType::*};
+    let flags = c.flags();
+    let binary = c.character_set() == 63;
+    let name = match c.column_type() {
+        // Both are sent as `char`, with a flag.
+        _ if flags.contains(ColumnFlags::ENUM_FLAG) => "enum",
+        _ if flags.contains(ColumnFlags::SET_FLAG) => "set",
+        MYSQL_TYPE_TINY => "tinyint",
+        MYSQL_TYPE_SHORT => "smallint",
+        MYSQL_TYPE_INT24 => "mediumint",
+        MYSQL_TYPE_LONG => "int",
+        MYSQL_TYPE_LONGLONG => "bigint",
+        MYSQL_TYPE_FLOAT => "float",
+        MYSQL_TYPE_DOUBLE => "double",
+        MYSQL_TYPE_DECIMAL | MYSQL_TYPE_NEWDECIMAL => "decimal",
+        MYSQL_TYPE_BIT => "bit",
+        MYSQL_TYPE_YEAR => return Some("year".into()), // always unsigned, and never called that
+        MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE => "date",
+        MYSQL_TYPE_TIME => "time",
+        MYSQL_TYPE_DATETIME => "datetime",
+        MYSQL_TYPE_TIMESTAMP => "timestamp",
+        MYSQL_TYPE_JSON => "json",
+        MYSQL_TYPE_GEOMETRY => "geometry",
+        MYSQL_TYPE_STRING => if binary { "binary" } else { "char" },
+        MYSQL_TYPE_VARCHAR | MYSQL_TYPE_VAR_STRING => if binary { "varbinary" } else { "varchar" },
+        _ => return None,
+    };
+    let number = matches!(name, "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "float" | "double" | "decimal");
+    Some(if number && flags.contains(ColumnFlags::UNSIGNED_FLAG) { format!("{name} unsigned") } else { name.into() })
 }
 
 /// Ends connection `id` on the server, which rolls back and frees its locks. The

@@ -2,16 +2,19 @@
 //! whether a transaction is open; tokio-postgres reads that and drops it, so
 //! this reads it on the way past. Asking with a query instead would take a
 //! snapshot, after which `set transaction isolation level` is refused.
+//! It drops the types of a result's columns too, so those are read here as well.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio_postgres::Socket;
 use tokio_postgres::config::{SslMode, SslNegotiation};
+use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 
 use crate::tls::Tls;
@@ -20,18 +23,76 @@ use crate::transaction::{Tracker, TxState};
 trait Io: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 
+/// What a connection's stream notes as it goes by, shared with the [`Pg`](super::Pg)
+/// using it.
+#[derive(Clone, Default)]
+pub(super) struct Notes {
+    pub(super) tx: Tracker,
+    pub(super) types: Types,
+}
+
+/// The column types of the results a run hasn't got to yet, in order; `None`
+/// between runs, when nobody asks.
+#[derive(Clone, Default)]
+pub(super) struct Types(Arc<Mutex<Option<VecDeque<ColumnTypes>>>>);
+
+/// One result's, by column; `None` for a type that isn't known.
+type ColumnTypes = Vec<Option<String>>;
+
+impl Types {
+    /// Notes the results from here on, or stops and forgets them.
+    pub(super) fn listen(&self, on: bool) {
+        *self.0.lock().expect("no panic while it's held") = on.then(VecDeque::new);
+    }
+
+    /// The next result's. Call once for each.
+    pub(super) fn next(&self) -> ColumnTypes {
+        self.0.lock().expect("no panic while it's held").as_mut().and_then(VecDeque::pop_front).unwrap_or_default()
+    }
+
+    fn note(&self, fields: &[u8]) {
+        if let Some(results) = &mut *self.0.lock().expect("no panic while it's held") {
+            results.push_back(column_types(fields));
+        }
+    }
+}
+
+/// The types in a RowDescription's body: a count, then for each column its name,
+/// ending in a zero, and 18 bytes with the type's id at the sixth. What can't be
+/// read has none.
+fn column_types(body: &[u8]) -> ColumnTypes {
+    let mut rest = body.get(2..).unwrap_or_default();
+    let mut out = vec![];
+    while let Some(end) = rest.iter().position(|&b| b == 0) {
+        let Some((fixed, after)) = rest[end + 1..].split_first_chunk::<18>() else { break };
+        out.push(type_name(u32::from_be_bytes([fixed[6], fixed[7], fixed[8], fixed[9]])));
+        rest = after;
+    }
+    out
+}
+
+/// A built-in type's name; the id of any other means nothing without the catalog.
+fn type_name(oid: u32) -> Option<String> {
+    let t = Type::from_oid(oid)?;
+    Some(match t.kind() {
+        // `int2vector` and `oidvector` are arrays with a name of their own.
+        Kind::Array(of) if t.name().starts_with('_') => format!("{}[]", of.name()),
+        _ => t.name().into(),
+    })
+}
+
 /// Passes bytes through, noting the transaction state in the server's messages.
 pub(super) struct Tap {
     io: Box<dyn Io>,
     /// Ties a password exchange to the TLS session; taken by the one login.
     binding: Mutex<Option<ChannelBinding>>,
     messages: Messages,
-    tx: Tracker,
+    notes: Notes,
 }
 
 impl Tap {
-    fn new(io: impl Io + 'static, binding: Option<ChannelBinding>, tx: Tracker) -> Self {
-        Self { io: Box::new(io), binding: Mutex::new(binding), messages: Messages::default(), tx }
+    fn new(io: impl Io + 'static, binding: Option<ChannelBinding>, notes: Notes) -> Self {
+        Self { io: Box::new(io), binding: Mutex::new(binding), messages: Messages::default(), notes }
     }
 }
 
@@ -44,6 +105,8 @@ struct Messages {
     have: usize,
     /// Bytes of the body still to pass over.
     skip: usize,
+    /// The body of a RowDescription, as far as it's here.
+    fields: Vec<u8>,
 }
 
 impl Messages {
@@ -57,11 +120,18 @@ impl Messages {
         if matches!(self.head[0], b'Z' | b'C') { self.body().min(5) } else { 0 }
     }
 
-    fn read(&mut self, mut bytes: &[u8], tx: &Tracker) {
+    fn read(&mut self, mut bytes: &[u8], notes: &Notes) {
         while !bytes.is_empty() {
             if self.skip > 0 {
                 let n = self.skip.min(bytes.len());
                 self.skip -= n;
+                // One per result, so its body can be kept.
+                if self.head[0] == b'T' {
+                    self.fields.extend_from_slice(&bytes[..n]);
+                    if self.skip == 0 {
+                        notes.types.note(&std::mem::take(&mut self.fields));
+                    }
+                }
                 bytes = &bytes[n..];
                 continue;
             }
@@ -75,7 +145,7 @@ impl Messages {
                 continue;
             }
             let (body, wanted) = (self.body(), self.wanted());
-            note(self.head[0], &self.head[5..5 + wanted], tx);
+            note(self.head[0], &self.head[5..5 + wanted], &notes.tx);
             (self.have, self.skip) = (0, body - wanted);
         }
     }
@@ -102,7 +172,7 @@ impl AsyncRead for Tap {
         let this = self.get_mut();
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.io).poll_read(cx, buf))?;
-        this.messages.read(&buf.filled()[before..], &this.tx);
+        this.messages.read(&buf.filled()[before..], &this.notes);
         Poll::Ready(Ok(()))
     }
 }
@@ -135,12 +205,12 @@ pub(super) struct Connector {
     tls: Tls,
     mode: SslMode,
     negotiation: SslNegotiation,
-    tx: Tracker,
+    notes: Notes,
 }
 
 impl Connector {
-    pub(super) fn new(tls: Tls, config: &tokio_postgres::Config, tx: Tracker) -> Self {
-        Self { tls, mode: config.get_ssl_mode(), negotiation: config.get_ssl_negotiation(), tx }
+    pub(super) fn new(tls: Tls, config: &tokio_postgres::Config, notes: Notes) -> Self {
+        Self { tls, mode: config.get_ssl_mode(), negotiation: config.get_ssl_negotiation(), notes }
     }
 }
 
@@ -161,7 +231,7 @@ pub(super) struct Negotiate {
     tls: <Tls as MakeTlsConnect<Socket>>::TlsConnect,
     mode: SslMode,
     negotiation: SslNegotiation,
-    tx: Tracker,
+    notes: Notes,
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -173,7 +243,7 @@ impl MakeTlsConnect<Socket> for Connector {
 
     fn make_tls_connect(&mut self, domain: &str) -> Result<Negotiate, BoxError> {
         let tls = MakeTlsConnect::<Socket>::make_tls_connect(&mut self.tls, domain)?;
-        Ok(Negotiate { tls, mode: self.mode, negotiation: self.negotiation, tx: self.tx.clone() })
+        Ok(Negotiate { tls, mode: self.mode, negotiation: self.negotiation, notes: self.notes.clone() })
     }
 }
 
@@ -188,20 +258,20 @@ impl TlsConnect<Socket> for Negotiate {
     fn connect(self, mut socket: Socket) -> Self::Future {
         Box::pin(async move {
             if self.mode == SslMode::Disable {
-                return Ok(Tap::new(socket, None, self.tx));
+                return Ok(Tap::new(socket, None, self.notes));
             }
             if self.negotiation == SslNegotiation::Postgres {
                 socket.write_all(&SSL_REQUEST).await?;
                 if socket.read_u8().await? != b'S' {
                     return match self.mode {
-                        SslMode::Prefer => Ok(Tap::new(socket, None, self.tx)),
+                        SslMode::Prefer => Ok(Tap::new(socket, None, self.notes)),
                         _ => Err("server does not support TLS".into()),
                     };
                 }
             }
             let stream = self.tls.connect(socket).await?;
             let binding = stream.channel_binding();
-            Ok(Tap::new(stream, Some(binding), self.tx))
+            Ok(Tap::new(stream, Some(binding), self.notes))
         })
     }
 }
@@ -220,8 +290,8 @@ pub(super) fn unix_socket(config: &tokio_postgres::Config) -> Option<std::path::
 }
 
 #[cfg(unix)]
-pub(super) async fn connect_unix(path: &std::path::Path, tx: Tracker) -> io::Result<Tap> {
-    Ok(Tap::new(tokio::net::UnixStream::connect(path).await?, None, tx))
+pub(super) async fn connect_unix(path: &std::path::Path, notes: Notes) -> io::Result<Tap> {
+    Ok(Tap::new(tokio::net::UnixStream::connect(path).await?, None, notes))
 }
 
 #[cfg(test)]
@@ -260,10 +330,38 @@ mod tests {
         ];
         for (bytes, state) in cases {
             for size in 1..=bytes.len() {
-                let (tx, mut messages) = (Tracker::default(), Messages::default());
-                bytes.chunks(size).for_each(|piece| messages.read(piece, &tx));
-                assert_eq!(tx.get().state, state, "in pieces of {size}: {bytes:?}");
+                let (notes, mut messages) = (Notes::default(), Messages::default());
+                bytes.chunks(size).for_each(|piece| messages.read(piece, &notes));
+                assert_eq!(notes.tx.get().state, state, "in pieces of {size}: {bytes:?}");
             }
+        }
+    }
+
+    #[test]
+    fn arrays_are_named_after_their_elements_unless_they_have_a_name() {
+        let named = [1005, 22, 1028, 30].map(|oid| type_name(oid).unwrap());
+        assert_eq!(named, ["int2[]", "int2vector", "oid[]", "oidvector"]);
+    }
+
+    #[test]
+    fn reads_each_results_types_however_the_bytes_are_split() {
+        let field = |name: &str, oid: u32| [name.as_bytes(), &[0; 7], &oid.to_be_bytes(), &[0; 8]].concat();
+        let int_and_array = [&[0, 2][..], &field("id", 23), &field("tags", 1009)].concat();
+        // An id past the built-in ones: an enum, say.
+        let own = [&[0, 1][..], &field("mood", 16_400)].concat();
+        let bytes = [
+            message(b'T', &int_and_array), message(b'D', b"\0\x01\0\0\0\x02xT"), message(b'C', b"SELECT 1\0"),
+            message(b'T', &own), message(b'T', &[0, 0]), message(b'Z', b"I"),
+        ].concat();
+        for size in 1..=bytes.len() {
+            let (notes, mut messages) = (Notes::default(), Messages::default());
+            messages.read(&message(b'T', &own), &notes);
+            notes.types.listen(true);
+            bytes.chunks(size).for_each(|piece| messages.read(piece, &notes));
+            assert_eq!(notes.types.next(), [Some("int4".to_string()), Some("text[]".into())], "in pieces of {size}");
+            assert_eq!([notes.types.next(), notes.types.next()], [vec![None], vec![]]);
+            notes.types.listen(false);
+            assert_eq!(notes.types.next(), []);
         }
     }
 }
