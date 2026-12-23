@@ -27,6 +27,7 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+Shift+F | Format the selection, or all the SQL |
 | Ctrl+Space | Autocomplete (it also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move) |
 | Ctrl+C in the grid | Copy the selected cell, row or column |
+| Shift+Enter in the grid | Inspect the selected row, field by field; again to close |
 
 On macOS, use Cmd for these, except Ctrl+Space.
 
@@ -62,6 +63,8 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 **Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
+
+**Inspecting a row.** Shift+Enter in the grid opens the selected row beside it, one field under the other, whether or not the grid shows the column. JSON (indented and highlighted) and long text expand, and stay expanded from row to row. NULL, an empty text and a new row's DEFAULT each show as such. It follows the selection, staged edits and new rows. Find field narrows the list by name; Up and Down there change the row, and Esc goes back to the grid. Copy a single value, or the row as JSON: numbers, booleans and JSON columns keep their kind where the type is known, everything else is text, and fields left at their default are omitted. Types come from the schema for a browsed table and from the database for a query; where it doesn't say (an expression in SQLite, your own types in Postgres, the text and blob types in MySQL), none shows.
 
 **CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
 

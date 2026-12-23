@@ -141,7 +141,7 @@ impl Render for QueryView {
                                     .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
                                     .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
                                     .child(crate::fonts::table(&self.table, cx))
-                                    .into_any_element()),
+                                    .into_any_element(), cx),
                             })
                             .into_any_element(),
                     ))

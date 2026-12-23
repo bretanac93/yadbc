@@ -72,10 +72,15 @@ pub fn table_size(cx: &App) -> f32 {
     current(cx).table.size.unwrap_or(12).into()
 }
 
+/// The grid's font, for values shown outside it.
+pub fn table_font(cx: &App) -> (SharedString, f32) {
+    let family = current(cx).table.family.clone().map(SharedString::from).unwrap_or_else(|| cx.theme().mono_font_family.clone());
+    (family, table_size(cx))
+}
+
 /// A custom row height lets the kit inherit our pixel size instead of using UI rems.
 pub fn table<D: TableDelegate>(state: &Entity<TableState<D>>, cx: &App) -> Div {
-    let family = current(cx).table.family.clone().map(SharedString::from).unwrap_or_else(|| cx.theme().mono_font_family.clone());
-    let size = table_size(cx);
+    let (family, size) = table_font(cx);
     div().size_full().font_family(family).text_size(px(size))
         .child(DataTable::new(state).with_size(row_size(cx)).bordered(false))
 }
