@@ -194,7 +194,7 @@ impl Server {
 
     fn open(&mut self, key: &(String, Option<String>), target: &Target) -> Result<Session, Failure> {
         let Target { connection: conn, database, access } = target;
-        if self.sessions.get(key).is_none_or(|(saved, _, session)| saved != conn || session.is_closed()) {
+        if self.sessions.get(key).is_none_or(|(saved, _, session)| !same_but_access(saved, conn) || session.is_closed()) {
             let failed = |message| Failure { message, logged: "Couldn't connect.".into() };
             // Keyring errors mean no saved secret; the server then says what it wants.
             let password = connections::password(&conn.id).ok().flatten();
@@ -290,6 +290,12 @@ impl Server {
     }
 }
 
+/// Whether nothing but what agents may do differs. A session, and the
+/// transaction in it, outlives such a change.
+fn same_but_access(a: &Connection, b: &Connection) -> bool {
+    Connection { agents: b.agents, ..a.clone() } == *b
+}
+
 /// SQL as it's kept, shown and run: the editor has only `\n` line breaks.
 fn tidy(sql: &str) -> String {
     sql.replace("\r\n", "\n").trim().to_string()
@@ -299,13 +305,14 @@ fn tidy(sql: &str) -> String {
 /// When the SQL holds a masked value's placeholder, which approving it would write.
 fn proposal(client: &str, title: Option<&str>, sql: String, target: &Target) -> Result<handoff::Note, String> {
     mask::refuse_placeholder(&sql)?;
+    let title = title.map(|t| one_line(t, 200)).filter(|t| !t.is_empty());
     Ok(handoff::Note {
         connection: target.connection.id.clone(),
         database: target.database.clone(),
-        text: handoff::entry(client, title, &sql),
+        text: handoff::entry(client, title.as_deref(), &sql),
         proposal: Some(handoff::Proposed {
             client: client.into(),
-            title: title.map(|t| one_line(t, 200)).filter(|t| !t.is_empty()),
+            title,
             sql,
             target: target.connection.clone(),
             at: history::now(),
@@ -497,8 +504,7 @@ fn choose(
     }
     if let Some(pin) = pinned {
         // Changing only what agents may do keeps the pin: it's still the same database.
-        let same = |c: &Connection| Connection { agents: c.agents, ..pin.connection.clone() } == *c;
-        return match usable.iter().find(|c| same(c)) {
+        return match usable.iter().find(|c| same_but_access(&pin.connection, c)) {
             Some(c) => Ok(target(c, pin.database.clone())),
             None => Err(format!("The last connection changed or is no longer available. Name a connection from list_connections. Available: {}", names())),
         };
@@ -819,6 +825,8 @@ mod tests {
         let target = Target { connection: saved("shop"), database: None, access: Access::Scratchpad };
         let sent = proposal(&client_label("x\ndrop table t; --"), Some(" Fix\nit "), tidy(" update t\r\nset a = 1; "), &target).unwrap();
         assert!(proposal("x", None, format!("update t set email = '{}'", mask::PLACEHOLDER), &target).is_err());
+        let long = proposal("x", Some(&"t".repeat(1_000_000)), "select 1".into(), &target).unwrap();
+        assert!(long.text.len() < 1000, "the note is as short as the title kept");
         assert_eq!(sent.text, "-- x drop table t; --: Fix it\nupdate t\nset a = 1;\n", "nothing gets out of the comment");
         let p = sent.proposal.unwrap();
         assert_eq!((p.sql.as_str(), p.title.as_deref()), ("update t\nset a = 1;", Some("Fix it")));

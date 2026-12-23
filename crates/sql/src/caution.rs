@@ -444,22 +444,8 @@ mod tests {
         assert!(!asks("select 1 -- a comment\r\nfrom t", PG));
     }
 
-    /// Waits for `future`, which something else drives.
     fn block_on<T>(future: impl Future<Output = T>) -> T {
-        struct Unpark(std::thread::Thread);
-        impl std::task::Wake for Unpark {
-            fn wake(self: std::sync::Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        let waker = std::sync::Arc::new(Unpark(std::thread::current())).into();
-        let mut future = std::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut std::task::Context::from_waker(&waker)) {
-                std::task::Poll::Ready(value) => return value,
-                std::task::Poll::Pending => std::thread::park(),
-            }
-        }
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
     }
 
     /// The names trusted for Postgres are its own, as it lists them.

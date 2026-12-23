@@ -10,7 +10,8 @@ const HIDDEN: &str = "'…'";
 
 /// `sql` without its values: `alter role …`, `select * from t where a = '…'`.
 pub fn sql(sql: &str, dialect: Dialect) -> String {
-    if quotes_are_ambiguous(sql) {
+    // SQLite's `[it's]` is a name, which the scanner takes for the start of a text.
+    if quotes_are_ambiguous(sql) || (dialect == Dialect::SQLITE && sql.contains('[')) {
         return head(sql);
     }
     let parts: Vec<String> = statements(sql, dialect).into_iter().map(|r| statement(&sql[r], dialect)).collect();
@@ -66,6 +67,11 @@ mod tests {
     const PG: Dialect = Dialect::POSTGRES;
     const MY: Dialect = Dialect::MYSQL;
     const LITE: Dialect = Dialect::SQLITE;
+
+    #[test]
+    fn a_bracketed_name_never_uncovers_a_value() {
+        assert_eq!(sql("select 1 as [it's], 'private'", LITE), "select 1 …");
+    }
 
     #[test]
     fn passwords_never_stay() {

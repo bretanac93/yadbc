@@ -27,6 +27,10 @@ struct Client {
 
 impl Client {
     fn start(name: &str) -> Self {
+        Self::start_with(name, &[])
+    }
+
+    fn start_with(name: &str, env: &[(&str, &str)]) -> Self {
         let root = std::env::temp_dir().join(format!("yadbc-mcp-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         // Where `dirs` looks under this HOME.
@@ -46,6 +50,7 @@ impl Client {
         std::fs::write(&log, "").unwrap();
         std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_yadbc-mcp"))
+            .envs(env.iter().copied())
             .env("HOME", &root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .env("XDG_DATA_HOME", root.join("data"))
@@ -189,13 +194,14 @@ fn an_open_transaction_doesnt_outlive_write_access() {
     // postgres://user:password@host:port/database
     let parts: Vec<&str> = url.trim_start_matches("postgres://").split([':', '@', '/']).collect();
     let [user, password, host, port, database] = parts[..] else { panic!("YADBC_TEST_PG isn't a full URL") };
-    let mut c = Client::start("transaction");
-    std::fs::write(
-        c.config.join("connections.toml"),
-        format!("[[connection]]\nid = \"pg-id\"\nname = \"pg\"\ndriver = \"postgres\"\nhost = \"{host}\"\nport = {port}\nuser = \"{user}\"\ndatabase = \"{database}\"\npassword_command = \"echo {password}\"\n"),
-    )
-    .unwrap();
-    // The global setting changes, so the saved connection stays the same.
+    let mut c = Client::start_with("transaction", &[("YADBC_TEST_PASSWORD", password)]);
+    let save = |c: &Client, more: &str| {
+        let text = format!(
+            "[[connection]]\nid = \"pg-id\"\nname = \"pg\"\ndriver = \"postgres\"\nhost = \"{host}\"\nport = {port}\nuser = \"{user}\"\ndatabase = \"{database}\"\npassword_command = 'printenv YADBC_TEST_PASSWORD'\n{more}"
+        );
+        std::fs::write(c.config.join("connections.toml"), text).unwrap();
+    };
+    save(&c, "");
     let allow = |c: &Client, agents: &str| std::fs::write(c.config.join("settings.toml"), format!("agents = \"{agents}\"\n")).unwrap();
     let table = format!("agent_left_open_{}", std::process::id());
     allow(&c, "off");
@@ -206,6 +212,14 @@ fn an_open_transaction_doesnt_outlive_write_access() {
     let _ = c.call("run_query", json!({"sql": "commit"}));
     let found = c.call("run_query", json!({"sql": format!("select count(*) from pg_class where relname = '{table}'")})).unwrap();
     assert!(found.contains(r#""rows":[["0"]]"#), "{found}");
+
+    // But it does outlive a change that takes nothing away.
+    allow(&c, "off");
+    c.call("run_query", json!({"sql": "begin"})).unwrap();
+    c.call("run_query", json!({"sql": format!("create table {table} (a int)")})).unwrap();
+    save(&c, "agents = \"read-write\"\n");
+    c.call("run_query", json!({"sql": "commit"})).unwrap();
+    c.call("run_query", json!({"sql": format!("drop table {table}")})).expect("it was committed");
 }
 
 #[test]

@@ -55,35 +55,65 @@ fn has_dollar_quote(sql: &str) -> bool {
     sql.match_indices('$').any(|(i, _)| skip_dollar_quote(sql, i) != i + 1)
 }
 
-/// Statements that update or delete every row of a table, having no `where`:
-/// the start of each, such as `delete from orders`.
+/// Statements that update or delete every row of a table, having no `where` of
+/// their own: the start of each, such as `delete from orders`.
 pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
     statements(sql, dialect)
         .into_iter()
         .filter_map(|r| {
             let text = &sql[r];
-            let words = words(text, dialect);
-            let head = match words.first().map(String::as_str) {
-                Some("update") => 2,
-                Some("delete") => 3,
+            // What's in parentheses is another query's.
+            let mut words = placed_words(text, dialect).into_iter().filter(|w| w.depth == 0);
+            let mut first = words.next()?;
+            if first.word == "with" {
+                first = words.find(|w| ["select", "insert", "update", "delete", "merge", "values", "replace"].contains(&w.word.as_str()))?;
+            }
+            let head = match first.word.as_str() {
+                "update" => 2,
+                "delete" => 3,
                 _ => return None,
             };
-            (!words.iter().any(|w| w == "where")).then(|| text.split_whitespace().take(head).collect::<Vec<_>>().join(" "))
+            (!words.any(|w| w.word == "where")).then(|| text[first.at..].split_whitespace().take(head).collect::<Vec<_>>().join(" "))
         })
         .collect()
 }
 
+/// Whether `sql`, a select, reads only what its `from` names: it's one
+/// statement, and no other query's rows are added to its own.
+pub fn is_one_select(sql: &str, dialect: Dialect) -> bool {
+    let adds = |w: &PlacedWord| w.depth == 0 && ["union", "intersect", "except"].contains(&w.word.as_str());
+    statements(sql, dialect).len() == 1 && !placed_words(sql, dialect).iter().any(adds)
+}
+
 /// The words of `sql` outside quotes and comments, lowercased.
 fn words(sql: &str, dialect: Dialect) -> Vec<String> {
+    placed_words(sql, dialect).into_iter().map(|w| w.word).collect()
+}
+
+struct PlacedWord {
+    /// Lowercased.
+    word: String,
+    /// Where it starts.
+    at: usize,
+    /// How many parentheses it's in.
+    depth: usize,
+}
+
+fn placed_words(sql: &str, dialect: Dialect) -> Vec<PlacedWord> {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    let mut out = vec![];
+    let (mut out, mut depth) = (vec![], 0usize);
     scan(sql, dialect, |i| {
         if !word(b[i]) {
+            match b[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             return i + 1;
         }
         let end = b[i..].iter().position(|&c| !word(c)).map_or(b.len(), |n| i + n);
-        out.push(sql[i..end].to_ascii_lowercase());
+        out.push(PlacedWord { word: sql[i..end].to_ascii_lowercase(), at: i, depth });
         end
     });
     out
@@ -286,6 +316,13 @@ mod tests {
                    delete from x where id = 1; update y set b = 2 where c; select 1 where true";
         assert_eq!(unfiltered_writes(sql, PG), ["UPDATE users", "update t", "delete from orders"]);
         assert!(unfiltered_writes("insert into t values (1); select * from t", PG).is_empty());
+        // Another query's `where` isn't its own.
+        let nested = "update users set enabled = (select enabled from defaults where id = 1)";
+        assert_eq!(unfiltered_writes(nested, PG), ["update users"]);
+        assert_eq!(unfiltered_writes("with x as (select 1 where true) delete from users", PG), ["delete from users"]);
+        for filtered in ["with x as (select 1) delete from users where id in (select * from x)", "update t set a = (select 1) where b", "with x as (select 1) select * from x"] {
+            assert!(unfiltered_writes(filtered, PG).is_empty(), "{filtered}");
+        }
     }
 
     #[test]
