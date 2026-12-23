@@ -61,6 +61,13 @@ fn run(label: &str, session: &Session, sql: &str) {
         rs.heap_bytes() / 1_048_576,
         rss_mb().saturating_sub(rss_before),
     );
+    // One match in the last row, and one in every row.
+    for text in [format!("customer {}", rs.rows()), "CUSTOMER".into()] {
+        let needle = yadbc_core::find::Needle::new(&text).unwrap();
+        let (start, mut hits) = (Instant::now(), 0);
+        rs.chunks().iter().for_each(|c| c.find(&needle, |_, _| hits += 1));
+        println!("{label:>8}: search {hits:>9} matches · {:>7.1} ms", start.elapsed().as_secs_f64() * 1e3);
+    }
 }
 
 fn main() {

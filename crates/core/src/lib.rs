@@ -11,6 +11,7 @@ pub mod csv;
 pub mod dialect;
 pub mod edit;
 pub mod explain;
+pub mod find;
 pub mod handoff;
 pub mod history;
 pub mod layout;

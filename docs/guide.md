@@ -27,6 +27,7 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+Shift+F | Format the selection, or all the SQL |
 | Ctrl+Space | Autocomplete (it also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move) |
 | Ctrl+C in the grid | Copy the selected cell, row or column |
+| Ctrl+F in the grid | Search the result |
 
 On macOS, use Cmd for these, except Ctrl+Space.
 
@@ -62,6 +63,12 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 **Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
+
+**Searching a result.** Ctrl+F in the grid (Cmd+F on macOS) finds text in the rows already loaded, whatever its case, without running the query again. Matching cells are highlighted and counted; Enter goes to the next one, Shift+Enter to the one before, Esc closes the bar. It reads in the background, so you can keep working, and typing something else starts over at once.
+- Only loaded rows are searched, and the bar says so when there may be more: a paused or cancelled result, or one page of a table. Rows that load later are added to the matches; a new result starts the search again.
+- A cell matches on its whole value, also the part too long to show. Staged edits and new rows match as they're shown, not by the value they replace; rows marked for deletion still match.
+- NULL and a new row's DEFAULT are not text and never match: `null` finds only cells holding that word. Hidden columns are left out, and so are masked ones, whose values a match would give away.
+- It stops at a million matches and says how many rows that took.
 
 **CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
 

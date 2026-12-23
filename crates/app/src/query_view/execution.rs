@@ -82,6 +82,12 @@ impl Execution {
         matches!(self.phase, Phase::Done { .. })
     }
 
+    /// Whether the result shown may be missing rows: a later one is only read
+    /// once it's complete.
+    pub(super) fn is_partial(&self) -> bool {
+        !self.is_done() && self.shown.is_some_and(|i| i + 1 == self.results.len())
+    }
+
     /// Only a paused query still has rows waiting on the server.
     pub(super) fn export_hint(&self) -> &'static str {
         match self.phase {
@@ -308,6 +314,7 @@ mod tests {
         // Back to the first: its rows come back, the second's are kept aside.
         grid = exec.show(0, grid).ok().unwrap();
         assert_eq!(grid.rows(), 3);
+        assert!(!exec.is_partial(), "complete, though the run goes on");
         // A third result doesn't take the grid from the picked one; its rows wait.
         assert_eq!(feed(&mut exec, &mut grid, vec![cols(), rows(4)]), ["nothing", "nothing"]);
         grid = exec.show(2, grid).ok().unwrap();
@@ -325,6 +332,7 @@ mod tests {
         feed(&mut exec, &mut grid, vec![cols(), rows(3)]);
         assert!(!exec.pause_at(Some(4)));
         assert!(exec.pause_at(Some(3)));
+        assert!(exec.is_partial());
         assert!(!exec.is_running());
         assert!(exec.export_hint().contains("Load all"));
         exec.resume();

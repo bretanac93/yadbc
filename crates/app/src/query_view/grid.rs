@@ -36,6 +36,8 @@ pub(super) struct Grid {
     pub(super) anchor: Option<(usize, usize)>,
     /// Selected cells, both corners included: (rows, places in `columns`).
     pub(super) range: Option<(RangeInclusive<usize>, RangeInclusive<usize>)>,
+    /// What the open search bar looks for, and where it is.
+    pub(super) search: Option<Search>,
 }
 
 impl Grid {
@@ -163,7 +165,7 @@ impl TableDelegate for Grid {
             let id = row * self.rs.columns.len() + col;
             // A link: dashed underline in the link colour; a click opens the row it references.
             // In a row, so the link is as wide as its text.
-            return h_flex().child(
+            return h_flex().when(self.is_found(row, place), |cell| mark(cell, cx)).child(
                 div()
                     .id(("follow", id))
                     .text_color(theme.link)
@@ -190,6 +192,7 @@ impl TableDelegate for Grid {
                 div().child(line.chars().take(MAX_CELL_CHARS).collect::<String>())
             }
         };
+        let cell = if self.is_found(row, place) { mark(cell, cx) } else { cell };
         if self.range.as_ref().is_some_and(|(rows, cols)| rows.contains(&row) && cols.contains(&place)) {
             return cell.w_full().bg(theme.selection);
         }
@@ -201,6 +204,12 @@ impl TableDelegate for Grid {
             cell
         }
     }
+}
+
+/// Marks a cell the search found. Underlined too, since an edited or selected
+/// cell has a background of its own.
+fn mark(cell: Div, cx: &App) -> Div {
+    cell.w_full().bg(cx.theme().yellow.opacity(0.3)).underline()
 }
 
 /// Scale open results without sampling rows again or changing saved column widths.

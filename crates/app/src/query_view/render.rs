@@ -87,7 +87,7 @@ impl Render for QueryView {
             // The grid binds Esc too, to clear its selection, and a binding comes
             // before the key itself.
             .on_action(cx.listener(|this, _: &StopFromGrid, window, cx| {
-                if !this.escape(window, cx) {
+                if !this.escape(window, cx) && !this.close_search(window, cx) {
                     cx.propagate();
                 }
             }))
@@ -140,7 +140,11 @@ impl Render for QueryView {
                                     .on_action(cx.listener(|this, _: &FollowReference, window, cx| this.follow_selected(window, cx)))
                                     .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
                                     .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
-                                    .child(crate::fonts::table(&self.table, cx))
+                                    .on_action(cx.listener(|this, _: &SearchResults, window, cx| this.open_search(window, cx)))
+                                    .flex()
+                                    .flex_col()
+                                    .children(self.render_search(cx))
+                                    .child(div().flex_1().min_h_0().child(crate::fonts::table(&self.table, cx)))
                                     .into_any_element()),
                             })
                             .into_any_element(),
