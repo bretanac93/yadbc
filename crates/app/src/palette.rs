@@ -16,7 +16,7 @@ use yadbc_core::{history, scripts};
 
 use crate::query_view::{
     BeginTransaction, CommitTransaction, CopySelection, ExplainSql, FollowReference, FormatSql, GoBack, GoForward, PreviewCell, RollbackTransaction, RunAll,
-    RunStatement,
+    RunStatement, SearchResults,
 };
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowHistory, ShowSchema, ShowScripts, Workspace};
@@ -59,7 +59,8 @@ fn commands() -> Vec<Listed> {
         own("Previous tab", PrevTab),
         own("Go to connection, table or script", QuickOpen),
         own("Copy selected cells", CopySelection),
-        own("Preview cell", PreviewCell),
+        own("Inspect row", PreviewCell),
+        own("Search results", SearchResults),
         own("Follow foreign key", FollowReference),
         own("Back to previous table", GoBack),
         own("Forward to next table", GoForward),

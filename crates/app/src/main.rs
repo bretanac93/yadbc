@@ -58,6 +58,7 @@ impl AssetSource for Assets {
             "icons/key-round.svg" => Some(include_bytes!("../assets/icons/key-round.svg")),
             "icons/dot.svg" => Some(include_bytes!("../assets/icons/dot.svg")),
             "icons/list.svg" => Some(include_bytes!("../assets/icons/list.svg")),
+            "icons/pin.svg" => Some(include_bytes!("../assets/icons/pin.svg")),
             "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
             "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
             "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
@@ -993,6 +994,7 @@ fn main() {
             KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
             KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
             KeyBinding::new("alt-enter", query_view::FollowReference, Some("DataTable")),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" }, query_view::SearchResults, Some("DataTable")),
         ]);
         let (back, forward) = if cfg!(target_os = "macos") { ("cmd-[", "cmd-]") } else { ("alt-left", "alt-right") };
         cx.bind_keys([

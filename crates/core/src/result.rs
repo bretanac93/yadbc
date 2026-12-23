@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 const NULL: u32 = 1 << 31;
@@ -62,6 +63,20 @@ impl Chunk {
         Some(&self.text[start as usize..end as usize])
     }
 
+    /// All the cells' text, one after another.
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The cell holding byte `at` of [`Chunk::text`]: its row, column and the
+    /// range of its text. `at` must be inside the text.
+    pub(crate) fn cell_at(&self, at: usize) -> (usize, usize, std::ops::Range<usize>) {
+        // Empty and NULL cells end where the one before does, so they're passed over.
+        let i = self.ends.partition_point(|end| (end & !NULL) as usize <= at);
+        let start = if i == 0 { 0 } else { self.ends[i - 1] & !NULL };
+        (i / self.cols, i % self.cols, start as usize..(self.ends[i] & !NULL) as usize)
+    }
+
     /// Hands over the rows so far and starts an empty chunk of the same shape.
     /// The next chunk is likely as big: reserve once, and drop growth slack
     /// from the full one (otherwise up to 2x memory).
@@ -86,7 +101,11 @@ pub struct ResultSet {
     pub columns: Vec<String>,
     /// Whether each column's values are hidden, see [`crate::mask`].
     masked: Vec<bool>,
-    chunks: Vec<Chunk>,
+    /// What the database calls each column's type, where it said.
+    types: Vec<Option<String>>,
+    /// Shared, so that whatever still reads the rows while more arrive (a search,
+    /// an export) costs a copy of this list, never of the cells.
+    chunks: Vec<Arc<Chunk>>,
     /// First row index of each chunk, for binary search.
     starts: Vec<usize>,
     rows: usize,
@@ -96,6 +115,16 @@ impl ResultSet {
     /// `masked` says which of `columns` are; ones past its end aren't.
     pub fn new(columns: Vec<String>, masked: Vec<bool>) -> Self {
         Self { columns, masked, ..Default::default() }
+    }
+
+    /// The same result with its columns' types; ones past its end aren't known.
+    pub fn with_types(self, types: Vec<Option<String>>) -> Self {
+        Self { types, ..self }
+    }
+
+    /// Column `col`'s type as the database names it; `None` when it didn't say.
+    pub fn data_type(&self, col: usize) -> Option<&str> {
+        self.types.get(col)?.as_deref()
     }
 
     /// Whether column `col`'s values must not be shown, copied or exported.
@@ -112,11 +141,17 @@ impl ResultSet {
     pub fn append(&mut self, chunk: Chunk) {
         self.starts.push(self.rows);
         self.rows += chunk.rows();
-        self.chunks.push(chunk);
+        self.chunks.push(Arc::new(chunk));
     }
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// The rows in blocks, in order. Later rows only add blocks to the end.
+    /// They hold real values, masked columns' too.
+    pub fn chunks(&self) -> &[Arc<Chunk>] {
+        &self.chunks
     }
 
     /// A cell's real value, even in a masked column: for saving and links, never to show.
@@ -139,7 +174,7 @@ impl ResultSet {
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.chunks.iter().map(Chunk::heap_bytes).sum()
+        self.chunks.iter().map(|c| c.heap_bytes()).sum()
     }
 }
 

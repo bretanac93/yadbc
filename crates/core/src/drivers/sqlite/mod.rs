@@ -281,7 +281,9 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite
         if n > 0 {
             any_columns = true;
             let masked = masking.as_mut().map_or_else(Vec::new, |m| m.masked(conn, &session.masks, &stmt));
-            if !sink.columns(stmt.column_names().map(String::from).collect(), masked) {
+            // As declared; an expression has none.
+            let types = stmt.columns().map(|c| c.decl_type().map(String::from)).collect();
+            if !sink.columns(stmt.column_names().map(String::from).collect(), masked, types) {
                 return Ok(0);
             }
         }

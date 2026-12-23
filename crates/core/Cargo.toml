@@ -12,7 +12,7 @@ tokio-postgres-rustls = "0.14"
 rustls = "0.23"
 webpki-roots = "1"
 futures-util = "0.3"
-rusqlite = { version = "0.44", features = ["bundled", "column_metadata"] }
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "column_metadata"] }
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "7"

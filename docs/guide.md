@@ -27,6 +27,8 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+Shift+F | Format the selection, or all the SQL |
 | Ctrl+Space | Autocomplete (it also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move) |
 | Ctrl+C in the grid | Copy the selected cell, row or column |
+| Shift+Enter in the grid | Inspect the selected row, field by field; again to close |
+| Ctrl+F in the grid | Search the result |
 
 On macOS, use Cmd for these, except Ctrl+Space.
 
@@ -53,7 +55,9 @@ On macOS, use Cmd for these, except Ctrl+Space.
 
 ## Browsing and editing tables
 
-Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort and the column widths you set are remembered per table for saved connections.
+Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter bar takes a `where` condition, clicking a header sorts on the server, and the SQL that runs shows in the editor so you can tweak it. The sort, the column widths you set, and the columns you pin or hide are remembered per table for saved connections.
+
+**Columns.** Point at a column's header and open its menu to pin it, which keeps it in view on the left while the rest scroll, or to hide it. "N hidden", in the status bar, brings hidden columns back, one or all. Reset columns, in the header's menu, undoes pins, hidden columns and widths. This works on any result, and SQL run again keeps it while the columns stay the same. Hiding only changes the grid: copying a row or a range takes the columns shown, in their order, while Export writes every column. A table's layout goes by column name, so a renamed column shows again, unpinned, and the last column shown can't be hidden.
 
 **Following foreign keys.** Related, beside the filter bar, lists the rows the selected row references and the rows that reference it; pick one to open them in the same tab, filtered to that key. A foreign key's values are links, underlined with dashes: click one, or press Alt+Enter on its cell, to open the row it references. Back and Forward (Cmd+[ and Cmd+] on macOS, Alt+Left and Alt+Right elsewhere) return to each table with its filter, sort, page, scroll and selection. Save or discard staged edits first.
 
@@ -62,6 +66,14 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 **Editing** works on tables with a primary key: double-click a cell to change it (Enter keeps it, Esc drops it), or use Add row, Delete row and Set NULL. Changes stay highlighted until Save, which applies them all in one transaction (within the tab's own, if one is open, to be committed with it), or Discard; closing the tab or leaving the connection waits until then.
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
+
+**Inspecting a row.** Shift+Enter in the grid opens the selected row beside it, one field under the other, whether or not the grid shows the column. JSON (indented and highlighted) and long text expand, and stay expanded from row to row. NULL, an empty text and a new row's DEFAULT each show as such. It follows the selection, staged edits and new rows. Find field narrows the list by name; Up and Down there change the row, and Esc goes back to the grid. Copy a single value, or the row as JSON: numbers, booleans and JSON columns keep their kind where the type is known, everything else is text, and fields left at their default are omitted. Types come from the schema for a browsed table and from the database for a query; where it doesn't say (an expression in SQLite, your own types in Postgres, the text and blob types in MySQL), none shows.
+
+**Searching a result.** Ctrl+F in the grid (Cmd+F on macOS) finds text in the rows already loaded, whatever its case, without running the query again. (Letters whose lower case takes another length, such as the Kelvin sign and the capital sharp s, match only themselves.) Matching cells are highlighted and counted; Enter goes to the next one, Shift+Enter to the one before, Esc closes the bar. It reads in the background, so you can keep working, and typing something else starts over at once.
+- Only loaded rows are searched, and the bar says so when there may be more: a paused or cancelled result, or one page of a table. Rows that load later are added to the matches; a new result starts the search again.
+- A cell matches on its whole value, also the part too long to show. Staged edits and new rows match as they're shown, not by the value they replace; rows marked for deletion still match.
+- NULL and a new row's DEFAULT are not text and never match: `null` finds only cells holding that word. Hidden columns are left out, and so are masked ones, whose values a match would give away.
+- It stops at a million matches and says how many rows that took.
 
 **Exporting.** Export, in the status bar, writes the grid's rows to a file in the background as CSV, JSON, SQL inserts, Markdown or Excel. It never reruns the query. The menu says which rows those are: for a paused result, Load all first to include the rest; for a browsed table, it's the page shown. With cells or rows selected, it also offers just their rows. Every column goes along, and staged edits don't. Cancel export stops it, as closing the tab does. The file appears, or replaces the one it's named after, only once it's complete.
 

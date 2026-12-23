@@ -82,6 +82,12 @@ impl Execution {
         matches!(self.phase, Phase::Done { .. })
     }
 
+    /// Whether the result shown may be missing rows: a later one is only read
+    /// once it's complete.
+    pub(super) fn is_partial(&self) -> bool {
+        !self.is_done() && self.shown.is_some_and(|i| i + 1 == self.results.len())
+    }
+
     /// Why the rows in the grid aren't all of the result's, if so. Only the
     /// newest result can be cut short: the ones before it were read whole.
     pub(super) fn export_hint(&self) -> Option<&'static str> {
@@ -108,6 +114,14 @@ impl Execution {
 
     pub(super) fn shown(&self) -> usize {
         self.shown.unwrap_or(0)
+    }
+
+    /// The columns of result `i`, if the run gave one; `in_grid` is the one lent to the grid.
+    pub(super) fn columns<'a>(&'a self, i: usize, in_grid: &'a ResultSet) -> Option<&'a [String]> {
+        if self.shown == Some(i) {
+            return Some(&in_grid.columns);
+        }
+        self.results.get(i).map(|rs| &rs.columns[..])
     }
 
     /// Rows read so far into the result being filled.
@@ -312,6 +326,7 @@ mod tests {
         // Back to the first: its rows come back, the second's are kept aside.
         grid = exec.show(0, grid).ok().unwrap();
         assert_eq!(grid.rows(), 3);
+        assert!(!exec.is_partial(), "complete, though the run goes on");
         // A third result doesn't take the grid from the picked one; its rows wait.
         assert_eq!(feed(&mut exec, &mut grid, vec![cols(), rows(4)]), ["nothing", "nothing"]);
         grid = exec.show(2, grid).ok().unwrap();
@@ -332,6 +347,7 @@ mod tests {
         feed(&mut exec, &mut grid, vec![cols(), rows(3)]);
         assert!(!exec.pause_at(Some(4)));
         assert!(exec.pause_at(Some(3)));
+        assert!(exec.is_partial());
         assert!(!exec.is_running());
         assert!(exec.export_hint().unwrap().contains("Load all"));
         exec.resume();
