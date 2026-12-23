@@ -221,8 +221,8 @@ fn reselect(t: &mut TableState<Grid>, to: impl Fn(usize) -> Option<usize>, cx: &
     t.set_selected_cell(row, moved.place, cx);
 }
 
-/// What to call column `col` in a menu: names can repeat in a result, or be empty.
-fn title(names: &[String], col: usize) -> String {
+/// What to call column `col` in menus and controls: names can repeat in a result, or be empty.
+pub(super) fn title(names: &[String], col: usize) -> String {
     let name = names.get(col).map_or("", String::as_str);
     match names.iter().filter(|n| *n == name).count() {
         _ if name.is_empty() => format!("Column {}", col + 1),
@@ -249,7 +249,7 @@ impl Grid {
     /// those not shown in it, and forgets those of the runs before.
     pub(super) fn end_run(&mut self, exec: &Execution) {
         self.keep_arrangement();
-        self.rerun = (!self.rs.columns.is_empty()).then_some(self.shown);
+        self.rerun = (!self.rs.columns.is_empty()).then_some((self.shown, None));
         let rs = &self.rs;
         self.arranged.retain(|&i, (names, _)| exec.columns(i, rs) == Some(&names[..]));
     }
@@ -257,7 +257,8 @@ impl Grid {
     /// Arranges the columns of the result just shown, and gives what stays
     /// selected of `selection`. A browsed table has its `saved` layout; another
     /// result has the arrangement it had, in this run or the one before, if it
-    /// still gives the same columns. Only the same result run again keeps a selection.
+    /// still gives the same columns. Only the same result run again keeps a
+    /// selection; it waits while the results before that one come and go.
     fn lay_out(&mut self, saved: Option<&TableLayout>, selection: TableSelection) -> TableSelection {
         let names = &self.rs.columns;
         let before = self.arranged.get(&self.shown);
@@ -266,15 +267,14 @@ impl Grid {
             (None, Some((old, columns))) if old == names => columns.clone(),
             (None, _) => Columns::all(names.len()),
         };
-        match before {
-            Some((old, columns)) if self.rerun.take() == Some(self.shown) => {
-                map_column(selection, |place| self.columns.place_of(same_column(old, names, columns.at(place)?)?))
-            }
-            _ => {
-                self.rerun = None;
-                TableSelection::None
-            }
+        let Some((result, waiting)) = self.rerun.take() else { return TableSelection::None };
+        let selection = waiting.unwrap_or(selection);
+        if result != self.shown {
+            self.rerun = Some((result, Some(selection)));
+            return TableSelection::None;
         }
+        let Some((old, columns)) = before else { return TableSelection::None };
+        map_column(selection, |place| self.columns.place_of(same_column(old, names, columns.at(place)?)?))
     }
 
     /// A column's header: its name, and a menu to pin or hide it, which shows
@@ -285,12 +285,14 @@ impl Grid {
         let name = SharedString::from(&self.rs.columns[col]);
         let heading = h_flex().group(GROUP).relative().w_full().min_w_0().child(div().flex_1().min_w_0().truncate().child(name.clone()));
         let Some(on_arrange) = self.on_arrange.clone() else { return heading };
+        let label = format!("Arrange {}", title(&self.rs.columns, col));
         let (pinned, can_hide, any_hidden) = (self.columns.is_pinned(col), self.columns.can_hide(), !self.columns.hidden.is_empty());
         let button = Button::new(("column-menu", col))
             .xsmall()
             .ghost()
             .icon(if pinned { Icon::empty().path("icons/pin.svg") } else { Icon::new(IconName::ChevronDown) })
-            .accessibility_label(format!("Column {name}"))
+            .accessibility_label(label)
+            .tooltip("Pin or hide column")
             .when(!pinned, |b| b.bg(cx.theme().background.blend(cx.theme().table_head)).opacity(0.).group_hover(GROUP, |s| s.opacity(1.)).focus_visible(|s| s.opacity(1.)))
             .dropdown_menu(move |menu, _, _| {
                 let pin = if pinned { ("Unpin column", Arrange::Unpin(col)) } else { ("Pin column", Arrange::Pin(col)) };
@@ -337,6 +339,8 @@ impl QueryView {
                 l.widths.clear();
             }
         });
+        // With a row selected the table reports no change of its own.
+        self.follow_search(cx);
         cx.notify();
     }
 
@@ -604,6 +608,19 @@ mod tests {
         assert!(grid.show(&mut exec, 1));
         grid.lay_out(None, TableSelection::None);
         assert_eq!(grid.columns, second);
+    }
+
+    #[test]
+    fn a_rerun_keeps_the_selection_of_a_later_result() {
+        let (mut grid, mut exec) = (Grid::default(), Execution::default());
+        run(&mut grid, &mut exec, &[&["a"], &["b", "c"]]);
+        open(&mut grid, &mut exec, 1);
+        run(&mut grid, &mut exec, &[&["a"], &["b", "c"]]);
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(4, 1)), TableSelection::None, "the first result had none");
+        assert!(grid.show(&mut exec, 1));
+        assert_eq!(grid.lay_out(None, TableSelection::None), TableSelection::Cell(4, 1));
+        assert!(grid.show(&mut exec, 0));
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(4, 1)), TableSelection::None, "only once");
     }
 
     #[test]

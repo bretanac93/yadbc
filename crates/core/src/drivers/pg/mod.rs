@@ -574,6 +574,8 @@ impl Pg {
                         }
                     }
                     if sink.unwanted() {
+                        // Nobody asks for the types of what's dropped, so they'd pile up.
+                        this.types.listen(false);
                         // Read to the end, dropping the rows: only then has the
                         // server said what became of the transaction.
                         while let Some(msg) = stream.next().await {

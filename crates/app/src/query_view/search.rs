@@ -222,6 +222,16 @@ impl Matches<'_> {
         hit.into_iter().chain(self.staged[..rest(&self.staged)].last()).max().copied()
     }
 
+    /// The match to go to from the cell `selected`; without one, from where the
+    /// rows in view start, at `top`.
+    fn next(&self, selected: Option<Cell>, top: usize, back: bool) -> Option<Cell> {
+        match selected {
+            Some(cell) => self.step(cell, back),
+            None if back => self.step((top, 0), true),
+            None => self.from((top, 0)).or_else(|| self.from((0, 0))),
+        }
+    }
+
     /// The match after `cell`, or before it, going around at the ends.
     fn step(&self, cell: Cell, back: bool) -> Option<Cell> {
         if back {
@@ -425,10 +435,7 @@ impl QueryView {
         let grid = table.delegate();
         let Some(search) = &grid.search else { return };
         let matches = search.matches(grid);
-        let cell = match table.selected_cell() {
-            Some(cell) => matches.step(cell, back),
-            None => matches.from((table.visible_range().rows().start, 0)).or_else(|| matches.from((0, 0))),
-        };
+        let cell = matches.next(table.selected_cell(), table.visible_range().rows().start, back);
         if let Some(cell) = cell {
             self.go_to_match(cell, cx);
         }
@@ -635,6 +642,9 @@ mod tests {
         assert_eq!([(0, 1), (1, 1), (2, 1), (3, 1)].map(|c| found.step(c, false)), [Some((1, 1)), Some((2, 1)), Some((3, 1)), Some((1, 1))]);
         assert_eq!([(1, 1), (3, 1), (2, 0)].map(|c| found.step(c, true)), [Some((3, 1)), Some((2, 1)), Some((1, 1))]);
         assert_eq!(found.from((2, 1)), Some((2, 1)), "typing on stays at a match");
+        // Without a selected cell: from the first row in view, either way.
+        assert_eq!([(0, false), (0, true), (2, false), (2, true)].map(|(top, back)| found.next(None, top, back)), [Some((1, 1)), Some((3, 1)), Some((2, 1)), Some((1, 1))]);
+        assert_eq!(found.next(None, 9, false), Some((1, 1)));
         // Discarded, the loaded values count again.
         grid.changes.discard();
         assert_eq!(grid.search.as_ref().unwrap().matches(&grid).count(), 2);

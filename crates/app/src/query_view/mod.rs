@@ -867,9 +867,8 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Where a browsed table's layout is kept, and its key there; none for
+    /// Where the layout of `schema.table` is kept, and its key there; none for
     /// connections that aren't saved.
-    /// Where the layout of `schema.table` is kept, when it's remembered.
     fn layout_place(&self, schema: &str, table: &str) -> Option<(PathBuf, String)> {
         let connection = &self.recorder.as_ref()?.connection;
         let key = browsing::layout_key(self.session.database().as_deref(), schema, table);
@@ -885,18 +884,19 @@ impl QueryView {
     /// The browsed table's layout; the default otherwise.
     fn saved_layout(&self) -> yadbc_core::layout::TableLayout {
         let Some(b) = &self.browsing else { return Default::default() };
-        match self.layout_place(&b.browse.schema, &b.browse.table) {
-            Some(_) => self.layout(&b.browse.schema, &b.browse.table),
-            None => b.layout.clone(),
-        }
+        b.layout.clone().unwrap_or_else(|| self.layout(&b.browse.schema, &b.browse.table))
     }
 
     fn save_layout(&mut self, change: impl FnOnce(&mut yadbc_core::layout::TableLayout)) {
+        let mut layout = self.saved_layout();
+        change(&mut layout);
         let Some(b) = &self.browsing else { return };
-        if let Some((path, key)) = self.layout_place(&b.browse.schema, &b.browse.table) {
-            let _ = yadbc_core::layout::update(&path, &key, change);
-        } else if let Some(b) = &mut self.browsing {
-            change(&mut b.layout);
+        let saved = self.layout_place(&b.browse.schema, &b.browse.table).map(|(path, key)| yadbc_core::layout::update(&path, &key, |l| l.clone_from(&layout)));
+        if let Some(Err(e)) = &saved {
+            self.notice = Some(Err(format!("Couldn't save the table's layout, so it lasts only while this tab shows it: {e}")));
+        }
+        if let Some(b) = &mut self.browsing {
+            b.layout = (!matches!(saved, Some(Ok(())))).then_some(layout);
         }
     }
 

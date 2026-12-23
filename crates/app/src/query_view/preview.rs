@@ -16,9 +16,9 @@ const LINE: usize = 60;
 /// An expanded value is as tall as its text, up to this many lines; then it scrolls.
 const MAX_LINES: usize = 20;
 
-/// JSON nested deeper isn't indented: each level adds to every line in it, so a
-/// small value of only brackets would take gigabytes.
-const MAX_DEPTH: usize = 128;
+/// How much indenting may add to a JSON text, besides four times its length:
+/// each level adds to every line in it, so 10 MB of nested lists could take gigabytes.
+const INDENTS: usize = 1 << 20;
 
 pub(super) struct Inspector {
     focus: FocusHandle,
@@ -62,7 +62,7 @@ fn marker(value: Option<Option<&str>>) -> Option<&'static str> {
 /// Whether one line doesn't show all of `s`, or shows it less well. Runs for each
 /// field on screen in every frame, so only a short text is read as JSON.
 fn expands(s: &str) -> bool {
-    s.len() > LINE || s.contains('\n') || pretty_json(s).is_some()
+    s.len() > LINE || s.contains(|c: char| c.is_whitespace() && c != ' ') || pretty_json(s).is_some()
 }
 
 /// The start of `s`, on one line.
@@ -109,15 +109,9 @@ fn json_value(value: &str, data_type: Option<&str>) -> String {
 /// comes again gets a number, or a reader would drop one of the two.
 fn row_json<'a>(fields: impl Iterator<Item = (&'a str, Option<&'a str>, Option<Option<&'a str>>)>) -> String {
     let fields: Vec<_> = fields.collect();
-    let mut taken: std::collections::HashSet<String> = fields.iter().map(|f| f.0.to_string()).collect();
-    let mut seen = std::collections::HashSet::new();
+    let keys = yadbc_core::export::unique(&fields.iter().map(|f| f.0).collect::<Vec<_>>());
     let mut out = vec![];
-    for (name, data_type, value) in fields {
-        let mut key = name.to_string();
-        if !seen.insert(name) {
-            key = (2..).map(|n| format!("{name}_{n}")).find(|k| !taken.contains(k)).expect("some number is free");
-            taken.insert(key.clone());
-        }
+    for (key, (_, data_type, value)) in keys.into_iter().zip(fields) {
         if let Some(value) = value {
             let value = value.map_or("null".into(), |v| json_value(v, data_type));
             out.push(format!("{}:{value}", serde_json::Value::from(key)));
@@ -127,8 +121,8 @@ fn row_json<'a>(fields: impl Iterator<Item = (&'a str, Option<&'a str>, Option<O
     pretty_json(&object).unwrap_or(object)
 }
 
-/// `s` indented two spaces a level, if it is a JSON object or array; `None`
-/// otherwise. Re-indents the text instead of re-serializing it, so keys keep
+/// `s` indented two spaces a level, if it is a JSON object or array and that
+/// doesn't make it far longer; `None` otherwise. Re-indents the text instead of re-serializing it, so keys keep
 /// their order and numbers their digits.
 pub(super) fn pretty_json(s: &str) -> Option<String> {
     let s = s.trim();
@@ -144,6 +138,9 @@ pub(super) fn pretty_json(s: &str) -> Option<String> {
     let (mut in_string, mut escaped) = (false, false);
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
+        if out.len() > INDENTS + 4 * s.len() {
+            return None;
+        }
         if in_string {
             out.push(c);
             match c {
@@ -167,9 +164,6 @@ pub(super) fn pretty_json(s: &str) -> Option<String> {
                     out.push(close);
                 } else {
                     depth += 1;
-                    if depth > MAX_DEPTH {
-                        return None;
-                    }
                     newline(&mut out, depth);
                 }
             }
@@ -473,6 +467,8 @@ impl QueryView {
         let Some(&col) = inspector.fields.get(ix).filter(|&&c| c < grid.rs.columns.len()) else { return div().into_any_element() };
         let theme = cx.theme();
         let name = grid.rs.columns[col].clone();
+        // Two columns can have one name, and their buttons still need to differ.
+        let title = columns::title(&grid.rs.columns, col);
         let value = grid.value(row, col);
         let masked = grid.rs.is_masked(col);
         let text = value.flatten().filter(|_| !masked);
@@ -490,7 +486,7 @@ impl QueryView {
                     .readonly(true)
                     .font_family(family.clone())
                     .text_size(px(size))
-                    .aria_label(format!("Value of {name}"))
+                    .aria_label(format!("Value of {title}"))
                     .h(height)
                     .into_any_element()
             }
@@ -526,14 +522,14 @@ impl QueryView {
                                 .xsmall()
                                 .ghost()
                                 .icon(icon)
-                                .accessibility_label(format!("{verb} {name}"))
+                                .accessibility_label(format!("{verb} {title}"))
                                 .tooltip(verb)
                                 .on_click(cx.listener(move |this, _, window, cx| this.toggle_field(col, window, cx))),
                         )
                     })
                     .when(text.is_some(), |bar| {
                         bar.child(
-                            Clipboard::new(("copy-field", col)).accessibility_label(format!("Copy {name}")).tooltip("Copy value").value_fn(move |_, cx| {
+                            Clipboard::new(("copy-field", col)).accessibility_label(format!("Copy {title}")).tooltip("Copy value").value_fn(move |_, cx| {
                                 let Some(view) = view.upgrade() else { return "".into() };
                                 let view = view.read(cx);
                                 let row = view.inspected_row(cx);
@@ -555,7 +551,7 @@ mod tests {
     use gpui_kit::component::table::TableSelection;
     use yadbc_core::{Chunk, ResultSet};
 
-    use super::{Columns, Grid, LINE, MAX_DEPTH, MAX_LINES, expands, grid_row_json, inspected, json_value, line_count, marker, matching, one_line, pretty_json, row_json};
+    use super::{Columns, Grid, INDENTS, LINE, MAX_LINES, expands, grid_row_json, inspected, json_value, line_count, marker, matching, one_line, pretty_json, row_json};
 
     #[test]
     fn missing_values_and_texts_that_read_alike_differ() {
@@ -612,10 +608,12 @@ mod tests {
     }
 
     #[test]
-    fn json_nested_too_deep_is_left_as_it_is() {
-        let nested = |depth: usize| format!("{}1{}", "[".repeat(depth), "]".repeat(depth));
-        assert!(pretty_json(&nested(MAX_DEPTH)).is_some());
-        assert_eq!(pretty_json(&nested(MAX_DEPTH + 1)), None);
+    fn json_that_indenting_would_blow_up_is_left_as_it_is() {
+        let nested = |items: usize| format!("{}0{}{}", "[".repeat(120), ",0".repeat(items), "]".repeat(120));
+        assert!(pretty_json(&nested(100)).is_some(), "deep but small");
+        assert_eq!(pretty_json(&nested(INDENTS / 100)), None);
+        let flat = format!("[0{}]", ",0".repeat(INDENTS));
+        assert!(pretty_json(&flat).is_some(), "long but not deep");
     }
 
     /// One row with the columns `names`, the first an int4.

@@ -26,9 +26,10 @@ pub fn path(connection: &str) -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("yadbc").join("layout").join(format!("{connection}.toml"))
 }
 
-/// The key of `schema.table` in the file.
+/// The key of `schema.table` in the file. A schema with a dot in its name is
+/// quoted, or two tables could share a key.
 pub fn key(schema: &str, table: &str) -> String {
-    format!("{schema}.{table}")
+    if schema.contains('.') { format!("{schema:?}.{table}") } else { format!("{schema}.{table}") }
 }
 
 /// Missing or unreadable files give no layouts.
@@ -53,6 +54,12 @@ pub fn update(path: &Path, key: &str, change: impl FnOnce(&mut TableLayout)) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_two_tables_share_a_key() {
+        assert_eq!(key("public", "orders"), "public.orders");
+        assert_ne!(key("a.b", "c"), key("a", "b.c"));
+    }
 
     #[test]
     fn layouts_round_trip() {

@@ -20,8 +20,9 @@ pub(super) struct Grid {
     pub(super) shown: usize,
     /// The names and arrangement of the results that were shown, by result.
     pub(super) arranged: BTreeMap<usize, (Vec<String>, Columns)>,
-    /// The result shown when the SQL ran again, until the next one arrives.
-    pub(super) rerun: Option<usize>,
+    /// The result shown when the SQL ran again, until it arrives, and what was
+    /// selected in it once another arrived first.
+    pub(super) rerun: Option<(usize, Option<TableSelection>)>,
     pub(super) on_arrange: Option<OnArrange>,
     /// By the result's column, shown or not.
     pub(super) widths: Vec<Pixels>,
