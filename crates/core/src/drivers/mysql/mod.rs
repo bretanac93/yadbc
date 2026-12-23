@@ -515,7 +515,7 @@ impl Mysql {
                             for (i, &kind) in kinds.iter().enumerate() {
                                 match (row.as_ref(i), kind) {
                                     (None | Some(Value::NULL), _) => sink.chunk.push(None),
-                                    (Some(Value::Bytes(b)), Cell::Binary) => sink.chunk.push_fmt(format_args!("<blob {} bytes>", b.len())),
+                                    (Some(Value::Bytes(b)), Cell::Binary) => sink.chunk.push_size(b.len()),
                                     (Some(Value::Bytes(b)), Cell::Bits) => {
                                         sink.chunk.push_fmt(b.iter().fold(0u64, |n, &byte| n << 8 | u64::from(byte)))
                                     }

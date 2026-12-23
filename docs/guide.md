@@ -63,7 +63,19 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
-**CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
+**Exporting.** Export, in the status bar, writes the grid's rows to a file in the background as CSV, JSON, SQL inserts, Markdown or Excel. It never reruns the query. The menu says which rows those are: for a paused result, Load all first to include the rest; for a browsed table, it's the page shown. With cells or rows selected, it also offers just their rows. Every column goes along, and staged edits don't. Cancel export stops it, as closing the tab does. The file appears, or replaces the one it's named after, only once it's complete.
+
+- **CSV**: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. Values starting like a formula (`=`, `+`, `-`, `@`) are kept as they are, and the status bar counts them, since a spreadsheet may run them.
+- **JSON**: an array with one object per row. A repeated column name gets a number (`id`, `id_2`).
+- **SQL inserts**: asks for the table, as `table` or `schema.table`, and quotes names and values the way the connection's database does. Names are taken exactly as typed; quote one that holds a dot. It refuses a result with a repeated column name.
+- **Markdown**: a table to paste in an issue. NULL is in italics.
+- **Excel**: text is never a formula, and NULL is an empty cell. Rows past Excel's 1,048,576 continue on another sheet. A value longer than the 32,767 characters a cell holds stops the export and says where it is; use CSV or JSON for those.
+
+JSON and Excel get numbers from the columns that hold nothing else, text otherwise. Numbers that lose digits when read as floating point, such as long ids, stay text, with their whole column.
+
+SQLite and MySQL binary values are loaded only as their size (`<blob 16 bytes>`). SQL inserts refuse them (select `hex(column)` instead); the other formats write the size and the status bar says how many. Postgres `bytea` is exported whole, as `\x…`. Masked values are exported as `••••••`.
+
+**Importing CSV.** Import CSV, on a browsed table, reads a CSV file back: the header names the columns, and the rows go in as one transaction (all or none).
 
 **The sidebar** also lists each table's indexes, foreign keys and triggers, and each schema's functions and procedures (not those of extensions). Double-click one to open its definition in a new tab.
 

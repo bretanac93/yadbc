@@ -294,7 +294,7 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite
                     Integer(v) => sink.chunk.push_fmt(v),
                     Real(v) => sink.chunk.push_fmt(v),
                     Text(t) => sink.chunk.push(Some(&String::from_utf8_lossy(t))),
-                    Blob(b) => sink.chunk.push_fmt(format_args!("<blob {} bytes>", b.len())),
+                    Blob(b) => sink.chunk.push_size(b.len()),
                 }
             }
             count += 1;

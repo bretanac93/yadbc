@@ -34,6 +34,7 @@ mod columns;
 mod confirm;
 mod editing;
 mod execution;
+mod export;
 mod grid;
 mod navigation;
 mod params;
@@ -120,7 +121,8 @@ pub struct QueryView {
     /// The scratch file this tab's SQL is kept in, and what it holds now.
     script: Option<(PathBuf, String)>,
     _autosave: Option<Task<()>>,
-    _export: Option<Task<()>>,
+    _import: Option<Task<()>>,
+    export: export::Exports,
     /// The editor SQL being run, to record once it ends; browsing isn't recorded.
     ran: Option<String>,
     name: SharedString,
@@ -291,7 +293,8 @@ impl QueryView {
             last_run: Run::Editor { current: true },
             script: None,
             _autosave: None,
-            _export: None,
+            _import: None,
+            export: Default::default(),
             ran: None,
             name,
             editor,
@@ -713,6 +716,7 @@ impl QueryView {
             (b.pk, b.review) = (pk, None);
         }
         self._edit = None;
+        self.export.inserts = None;
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
@@ -754,47 +758,6 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Writes the rows in the grid to a CSV file the user picks.
-    fn export_csv(&mut self, cx: &mut Context<Self>) {
-        let rs = self.table.read(cx).delegate().rs.clone();
-        // An import under way is in the same place.
-        if rs.columns.is_empty() || self.must_wait(cx) {
-            return;
-        }
-        let hint = self.exec.export_hint();
-        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
-        let name: String = self.name.chars().map(|c| if c == '/' || c == '\\' { '_' } else { c }).collect();
-        let chosen = cx.prompt_for_new_path(&dir, Some(&format!("{name}.csv")));
-        self._export = Some(cx.spawn(async move |this, cx| {
-            let path = match chosen.await {
-                Ok(Ok(Some(path))) => path,
-                Ok(Err(e)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.notice = Some(Err(format!("Couldn't open the save dialog: {e}")));
-                        cx.notify();
-                    });
-                    return;
-                }
-                _ => return, // canceled
-            };
-            let rows = rs.rows();
-            let written = cx
-                .background_executor()
-                .spawn({
-                    let path = path.clone();
-                    async move { std::fs::File::create(&path).and_then(|f| yadbc_core::csv::write(&rs, f)) }
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.notice = Some(match written {
-                    Ok(()) => Ok(format!("Exported {} to {}.{hint}", row_count(rows as u64), path.display())),
-                    Err(e) => Err(format!("Couldn't write {}: {e}", path.display())),
-                });
-                cx.notify();
-            });
-        }));
-    }
-
     /// Adds the rows of a CSV file the user picks to the browsed table, all or
     /// none, matching the header's names to its columns.
     fn import_csv(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -809,7 +772,7 @@ impl QueryView {
             multiple: false,
             prompt: Some("Import".into()),
         });
-        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+        self._import = Some(cx.spawn_in(window, async move |this, cx| {
             let path = match chosen.await {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => paths[0].clone(),
                 Ok(Err(e)) => {
@@ -875,7 +838,7 @@ impl QueryView {
         let session = self.session.clone();
         self.tx.work = Some(Work::Import);
         self.notice = Some(Ok("Importing…".into()));
-        self._export = Some(cx.spawn_in(window, async move |this, cx| {
+        self._import = Some(cx.spawn_in(window, async move |this, cx| {
             let Import { table, path, rows, statements, within, .. } = import;
             let result = session.apply_within(statements, within).await;
             let _ = this.update_in(cx, |this, window, cx| {

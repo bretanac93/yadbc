@@ -1,6 +1,7 @@
 //! Query results as they stream in: rows in chunks, with one allocation for a chunk's text.
 
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::time::Duration;
 
 const NULL: u32 = 1 << 31;
@@ -13,6 +14,8 @@ pub struct Chunk {
     cols: usize,
     text: String,
     ends: Vec<u32>,
+    /// Cells holding the size of a binary value rather than the value, in order.
+    sizes: Vec<u32>,
 }
 
 impl Chunk {
@@ -39,6 +42,12 @@ impl Chunk {
         self.end(0)
     }
 
+    /// A binary value, kept only as its size: all that's ever shown of it.
+    pub(crate) fn push_size(&mut self, bytes: usize) {
+        self.sizes.push(self.ends.len() as u32);
+        self.push_fmt(format_args!("<blob {bytes} bytes>"));
+    }
+
     fn end(&mut self, flag: u32) {
         self.ends.push(self.text.len() as u32 | flag);
     }
@@ -62,11 +71,12 @@ impl Chunk {
         self.ends.reserve(full.ends.len());
         full.text.shrink_to_fit();
         full.ends.shrink_to_fit();
+        full.sizes.shrink_to_fit();
         full
     }
 
     pub fn heap_bytes(&self) -> usize {
-        self.text.capacity() + self.ends.capacity() * 4
+        self.text.capacity() + (self.ends.capacity() + self.sizes.capacity()) * 4
     }
 }
 
@@ -113,6 +123,16 @@ impl ResultSet {
     pub fn get(&self, row: usize, col: usize) -> Option<&str> {
         let c = self.starts.partition_point(|&s| s <= row) - 1;
         self.chunks[c].get(row - self.starts[c], col)
+    }
+
+    /// The cells of `rows` (row, column) that hold a binary value's size, not
+    /// the value itself. Masked ones aren't told apart.
+    pub(crate) fn sizes(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
+        self.chunks
+            .iter()
+            .zip(&self.starts)
+            .flat_map(|(chunk, start)| chunk.sizes.iter().map(move |&cell| (start + cell as usize / chunk.cols, cell as usize % chunk.cols)))
+            .filter(move |(row, col)| rows.contains(row) && !self.is_masked(*col))
     }
 
     pub fn heap_bytes(&self) -> usize {

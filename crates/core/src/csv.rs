@@ -2,11 +2,12 @@
 //! empty field and an empty string as `""`. Written from results, read into a table.
 
 use std::io::{self, Write};
+use std::ops::Range;
 
 use crate::{Dialect, ResultSet, Session, Transaction};
 
 /// Rows per `insert`: big enough to load fast, small enough for any driver.
-const INSERT_ROWS: usize = 500;
+pub(crate) const INSERT_ROWS: usize = 500;
 
 /// The rows of a CSV text, the header first; an unquoted empty field is NULL.
 pub fn read(text: &str) -> Result<Vec<Vec<Option<String>>>, String> {
@@ -116,25 +117,33 @@ fn inserts(dialect: Dialect, schema: &str, table: &str, rows: &[Vec<Option<Strin
         .collect())
 }
 
-/// Writes `rs` as shown: masked values as the placeholder, which [`Session::import`] refuses.
-pub fn write(rs: &ResultSet, out: impl Write) -> io::Result<()> {
-    let mut out = io::BufWriter::with_capacity(1 << 16, out);
-    let row = |out: &mut io::BufWriter<_>, cells: &mut dyn Iterator<Item = Option<&str>>| -> io::Result<()> {
+/// Writes `rows` of `rs` as shown: masked values as the placeholder, which
+/// [`Session::import`] refuses. Returns how many cells a spreadsheet would take
+/// for a formula: they're written as they are, or reading them back would differ.
+pub(crate) fn write(rs: &ResultSet, rows: Range<usize>, out: &mut impl Write) -> io::Result<u64> {
+    let mut formulas = 0;
+    let mut row = |cells: &mut dyn Iterator<Item = Option<&str>>| -> io::Result<()> {
         for (i, cell) in cells.enumerate() {
             if i > 0 {
                 out.write_all(b",")?;
             }
             if let Some(text) = cell {
+                formulas += u64::from(is_formula(text));
                 field(out, text)?;
             }
         }
         out.write_all(b"\r\n")
     };
-    row(&mut out, &mut rs.columns.iter().map(|c| Some(c.as_str())))?;
-    for r in 0..rs.rows() {
-        row(&mut out, &mut (0..rs.columns.len()).map(|c| rs.shown(r, c)))?;
+    row(&mut rs.columns.iter().map(|c| Some(c.as_str())))?;
+    for r in rows {
+        row(&mut (0..rs.columns.len()).map(|c| rs.shown(r, c)))?;
     }
-    out.flush()
+    Ok(formulas)
+}
+
+/// Whether a spreadsheet opening `text` in a CSV would run it.
+fn is_formula(text: &str) -> bool {
+    text.starts_with(['=', '+', '-', '@', '\t', '\r']) && text.parse::<f64>().is_err()
 }
 
 fn field(out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -201,7 +210,7 @@ mod tests {
             assert_eq!(RT.block_on(session.import(schema, "yadbc_csv", &rows, session.transaction())).unwrap(), 1202);
             let rs = RT.block_on(crate::schema::collect(session.query("select * from yadbc_csv order by id".into()))).unwrap();
             let mut out = vec![];
-            write(&rs, &mut out).unwrap();
+            write(&rs, 0..rs.rows(), &mut out).unwrap();
             let out = String::from_utf8(out).unwrap();
             assert_eq!(rs.rows(), 1202);
             assert!(out.contains("7,\"line 7, \"\"q\"\"\nnext\",14.5\r\n"), "{}", &out[..300]);
@@ -223,7 +232,7 @@ mod tests {
         }
         rs.append(chunk);
         let mut out = vec![];
-        super::write(&rs, &mut out).unwrap();
+        super::write(&rs, 0..rs.rows(), &mut out).unwrap();
         let out = String::from_utf8(out).unwrap();
         assert_eq!(out, "id,email\r\n1,••••••\r\n2,\r\n");
         let error = inserts(Dialect::SQLITE, "main", "t", &read(&out).unwrap(), |_| false).unwrap_err();
@@ -239,10 +248,20 @@ mod tests {
         }
         rs.append(chunk);
         let mut out = vec![];
-        super::write(&rs, &mut out).unwrap();
+        super::write(&rs, 0..rs.rows(), &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "id,\"note, \"\"quoted\"\"\"\r\n1,plain\r\n2,\r\n3,\"a,b\n\"\"c\"\"\"\r\n4,\"\"\r\n"
         );
+    }
+
+    #[test]
+    fn formulas_are_told_from_numbers() {
+        for text in ["=1+1", "@SUM(A1)", "+cmd|' /C calc'!A0", "-2+3", "\t=1"] {
+            assert!(is_formula(text), "{text:?}");
+        }
+        for text in ["-5", "+1.5", "-1e-7", "a=1", ""] {
+            assert!(!is_formula(text), "{text:?}");
+        }
     }
 }

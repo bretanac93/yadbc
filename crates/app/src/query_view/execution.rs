@@ -82,12 +82,16 @@ impl Execution {
         matches!(self.phase, Phase::Done { .. })
     }
 
-    /// Only a paused query still has rows waiting on the server.
-    pub(super) fn export_hint(&self) -> &'static str {
+    /// Why the rows in the grid aren't all of the result's, if so. Only the
+    /// newest result can be cut short: the ones before it were read whole.
+    pub(super) fn export_hint(&self) -> Option<&'static str> {
+        if self.shown.is_some_and(|shown| shown + 1 < self.results.len()) {
+            return None;
+        }
         match self.phase {
-            Phase::Paused => " Use Load all to export the rest.",
-            Phase::Canceled | Phase::TimedOut { .. } => " Only loaded rows were exported.",
-            _ => "",
+            Phase::Paused => Some("More rows are available. Load all to include them."),
+            Phase::Canceled | Phase::TimedOut { .. } | Phase::Failed { .. } => Some("The query didn't finish. Only loaded rows are included."),
+            Phase::Idle | Phase::Running | Phase::Done { .. } => None,
         }
     }
 
@@ -314,6 +318,9 @@ mod tests {
         assert_eq!(grid.rows(), 4);
         grid = exec.show(1, grid).ok().unwrap();
         assert_eq!(grid.rows(), 5);
+        // The third stops short; the one shown was read to its end.
+        assert!(exec.pause_at(Some(4)));
+        assert_eq!(exec.export_hint(), None);
         // Already shown, or no such result: the grid keeps what it has.
         assert!(exec.show(1, grid.clone()).is_err_and(|kept| kept.rows() == 5));
         assert!(exec.show(9, grid).is_err());
@@ -326,7 +333,7 @@ mod tests {
         assert!(!exec.pause_at(Some(4)));
         assert!(exec.pause_at(Some(3)));
         assert!(!exec.is_running());
-        assert!(exec.export_hint().contains("Load all"));
+        assert!(exec.export_hint().unwrap().contains("Load all"));
         exec.resume();
         assert!(exec.is_running() && !exec.pause_at(None));
     }
@@ -384,13 +391,13 @@ mod tests {
         let after = Duration::from_secs(30);
         let Step::Ended { rows: None, error: Some(Failure { message, at: None, code: None }) } = exec.apply(Event::TimedOut { after }) else { panic!() };
         assert_eq!((message.as_str(), exec.status(&grid, false).as_str()), ("Timed out after 30 s.", "Timed out after 30 s"));
-        assert!(exec.export_hint().contains("Only loaded rows"));
+        assert!(exec.export_hint().unwrap().contains("Only loaded rows"));
         exec.explain_timeout("Roll back.".into());
         assert_eq!((exec.error(), exec.elapsed(), exec.is_running()), (Some("Roll back."), after, false));
 
         let mut exec = running();
         exec.apply(Event::Canceled);
-        assert!(exec.export_hint().contains("Only loaded rows") && exec.error().is_none());
+        assert!(exec.export_hint().unwrap().contains("Only loaded rows") && exec.error().is_none());
         assert_eq!(Execution::default().status(&ResultSet::default(), false), "Ready");
     }
 }

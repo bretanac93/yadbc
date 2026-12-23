@@ -77,7 +77,8 @@ Then `drivers/mod.rs` (`pub(crate) mod <name>`) and `lib.rs` (`pub use`).
   `open`, `query`, `query_read_only`, `dialect`, `is_closed`, `is_read_only`,
   `apply`; `database`/`with_database`/`databases` if it has several).
 - `check.rs`, `schema.rs`, `structure.rs`, `explain.rs`: dispatch arms.
-- `edit.rs` and `csv.rs` go through the dialect: check literals and quoting.
+- `edit.rs`, `csv.rs` and `export.rs` go through the dialect: check literals and quoting.
+  Binary values the result only sizes go in with `Chunk::push_size`, so SQL exports refuse them.
 
 ## 3. SQL crate (`crates/sql`)
 

@@ -22,3 +22,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml_edit = "0.25"
 sha2 = "0.10"
 tempfile = "3"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+calamine = "0.40.0"
