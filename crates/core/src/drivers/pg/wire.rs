@@ -75,7 +75,8 @@ fn column_types(body: &[u8]) -> ColumnTypes {
 fn type_name(oid: u32) -> Option<String> {
     let t = Type::from_oid(oid)?;
     Some(match t.kind() {
-        Kind::Array(of) => format!("{}[]", of.name()),
+        // `int2vector` and `oidvector` are arrays with a name of their own.
+        Kind::Array(of) if t.name().starts_with('_') => format!("{}[]", of.name()),
         _ => t.name().into(),
     })
 }
@@ -334,6 +335,12 @@ mod tests {
                 assert_eq!(notes.tx.get().state, state, "in pieces of {size}: {bytes:?}");
             }
         }
+    }
+
+    #[test]
+    fn arrays_are_named_after_their_elements_unless_they_have_a_name() {
+        let named = [1005, 22, 1028, 30].map(|oid| type_name(oid).unwrap());
+        assert_eq!(named, ["int2[]", "int2vector", "oid[]", "oidvector"]);
     }
 
     #[test]
