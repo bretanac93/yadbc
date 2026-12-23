@@ -2,13 +2,14 @@
 //! state that exists only while a table is open, and its decisions.
 
 use gpui_kit::component::input::EditorState;
-use gpui_kit::component::table::{ColumnSort, TableSelection};
+use gpui_kit::component::table::ColumnSort;
 use yadbc_core::layout::TableLayout;
 use yadbc_core::schema::Browse;
 use gpui_kit::{Entity, Pixels};
 use yadbc_core::structure::Structure;
 
 use super::Load;
+use super::columns::Selected;
 use super::review::Review;
 
 /// One value, so none of it outlives the table it's about.
@@ -23,7 +24,7 @@ pub(super) struct Browsing {
     pub ddl: Option<Entity<EditorState>>,
     /// The row to scroll to and the selection to make once the page is in,
     /// when coming back to it.
-    pub restore: Option<(usize, TableSelection)>,
+    pub restore: Option<(usize, Selected)>,
     /// The SQL of the staged edits, while it's shown instead of the rows.
     pub review: Option<Review>,
     /// The table's layout, when the connection has no file to keep it in.

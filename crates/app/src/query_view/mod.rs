@@ -720,7 +720,8 @@ impl QueryView {
         self.table.update(cx, |t, cx| {
             let grid = t.delegate_mut();
             if !grid.rs.columns.is_empty() {
-                grid.last = Some((grid.rs.columns.clone(), std::mem::take(&mut grid.columns)));
+                grid.keep_arrangement();
+                grid.rerun = Some(grid.shown);
             }
             (grid.rs, grid.sortable, grid.sort, grid.key_columns) = (Arc::default(), sortable, sort, key_columns);
             (grid.changes, grid.editing, grid.anchor, grid.range) = (Changes::default(), None, None, None);
@@ -1160,7 +1161,7 @@ impl QueryView {
             true
         });
         if shown {
-            self.lay_out(&saved, cx);
+            self.lay_out(self.browsing.is_some().then_some(&saved), cx);
         }
         cx.notify();
     }

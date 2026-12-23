@@ -148,20 +148,57 @@ struct Moved {
     anchor: Option<usize>,
 }
 
-/// Moves the cell selected at `place`, and the places of its `range`. A range
-/// is a block on screen: if its columns no longer sit side by side, only the
-/// cell stays selected.
+/// Moves the cell selected at `place`, and the places of its `range`. The cell
+/// stays on its column, as edits go to it, or nothing is selected. The range
+/// stays while it's still a block on screen with the cell at one end.
 fn move_cell(place: usize, range: Option<RangeInclusive<usize>>, to: impl Fn(usize) -> Option<usize>) -> Option<Moved> {
-    let cell = to(place);
+    let place = to(place)?;
     let mut places: Vec<_> = range.into_iter().flatten().filter_map(&to).collect();
     places.sort_unstable();
-    if let (Some(&first), Some(&last)) = (places.first(), places.last())
-        && last - first + 1 == places.len()
-    {
-        let (place, anchor) = if cell == Some(first) { (first, last) } else { (last, first) };
-        return Some(Moved { place, anchor: Some(anchor) });
+    let anchor = match (places.first(), places.last()) {
+        (Some(&first), Some(&last)) if last - first + 1 == places.len() => {
+            if place == first { Some(last) } else { (place == last).then_some(first) }
+        }
+        _ => None,
+    };
+    Some(Moved { place, anchor })
+}
+
+/// The column of `after` that is `before`'s column `col`: the one with its name,
+/// or of several the same one in turn; none if there are more or fewer now.
+fn same_column(before: &[String], after: &[String], col: usize) -> Option<usize> {
+    let name = before.get(col)?;
+    let called = |names: &[String]| (0..names.len()).filter(|&c| names[c] == *name).collect::<Vec<_>>();
+    let (old, new) = (called(before), called(after));
+    if old.len() != new.len() {
+        return None;
     }
-    cell.map(|place| Moved { place, anchor: None })
+    new.get(old.iter().position(|&c| c == col)?).copied()
+}
+
+/// A browsed table's selection, to make again when it's back: its columns may
+/// have changed or moved meanwhile, so the column is kept by name.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Selected {
+    selection: TableSelection,
+    column: Option<String>,
+}
+
+impl Selected {
+    pub(super) const NONE: Self = Self { selection: TableSelection::None, column: None };
+
+    pub(super) fn new(selection: TableSelection, columns: &Columns, names: &[String]) -> Self {
+        let column = match selection {
+            TableSelection::Cell(_, place) | TableSelection::Column(place) => columns.at(place).and_then(|c| names.get(c)).cloned(),
+            TableSelection::Row(_) | TableSelection::None => None,
+        };
+        Self { selection, column }
+    }
+
+    /// The selection among `columns`, called `names`; nothing if its column is gone or hidden.
+    pub(super) fn again(&self, columns: &Columns, names: &[String]) -> TableSelection {
+        map_column(self.selection, |_| columns.place_of(names.iter().position(|n| Some(n) == self.column.as_ref())?))
+    }
 }
 
 /// Selects the same columns again after they moved, `to` giving their new places.
@@ -201,6 +238,36 @@ fn item(label: impl Into<SharedString>, change: Arrange, on_arrange: &OnArrange)
 }
 
 impl Grid {
+    /// Keeps the arrangement of the result shown, before another takes its place.
+    pub(super) fn keep_arrangement(&mut self) {
+        if !self.rs.columns.is_empty() {
+            self.arranged.insert(self.shown, (self.rs.columns.clone(), self.columns.clone()));
+        }
+    }
+
+    /// Arranges the columns of the result just shown, and gives what stays
+    /// selected of `selection`. A browsed table has its `saved` layout; another
+    /// result has the arrangement it had, in this run or the one before, if it
+    /// still gives the same columns. Only the same result run again keeps a selection.
+    fn lay_out(&mut self, saved: Option<&TableLayout>, selection: TableSelection) -> TableSelection {
+        let names = &self.rs.columns;
+        let before = self.arranged.get(&self.shown);
+        self.columns = match (saved, before) {
+            (Some(layout), _) => Columns::laid_out(names, layout),
+            (None, Some((old, columns))) if old == names => columns.clone(),
+            (None, _) => Columns::all(names.len()),
+        };
+        match before {
+            Some((old, columns)) if self.rerun.take() == Some(self.shown) => {
+                map_column(selection, |place| self.columns.place_of(same_column(old, names, columns.at(place)?)?))
+            }
+            _ => {
+                self.rerun = None;
+                TableSelection::None
+            }
+        }
+    }
+
     /// A column's header: its name, and a menu to pin or hide it, which shows
     /// under the mouse, or as a pin on a pinned column.
     pub(super) fn render_heading(&self, place: usize, cx: &App) -> Div {
@@ -264,27 +331,14 @@ impl QueryView {
         cx.notify();
     }
 
-    /// Lays out a result just put in the grid. A browsed table has its saved
-    /// layout; SQL run again keeps the one it had, if it gives the same columns.
-    pub(super) fn lay_out(&mut self, saved: &TableLayout, cx: &mut Context<Self>) {
-        let browsing = self.browsing.is_some();
+    /// Lays out the result just put in the grid; `saved` is a browsed table's layout.
+    pub(super) fn lay_out(&mut self, saved: Option<&TableLayout>, cx: &mut Context<Self>) {
         self.table.update(cx, |t, cx| {
-            let grid = t.delegate_mut();
-            let names = &grid.rs.columns;
-            let last = grid.last.take();
-            grid.columns = match &last {
-                Some((before, columns)) if !browsing && before == names => columns.clone(),
-                _ => Columns::laid_out(names, saved),
-            };
-            let Some((before, old)) = last else { return t.refresh(cx) };
-            let (names, columns) = (names.clone(), grid.columns.clone());
+            let selection = t.selection();
+            let kept = t.delegate_mut().lay_out(saved, selection);
             t.refresh(cx);
-            let to = |place| {
-                let col = old.at(place)?;
-                columns.place_of(if before == names { col } else { names.iter().position(|n| *n == before[col])? })
-            };
-            if map_column(t.selection(), to) != t.selection() {
-                reselect(t, to, cx);
+            if kept != selection {
+                t.set_selection(kept, cx);
             }
         });
     }
@@ -311,7 +365,9 @@ impl QueryView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arrange, Columns, Moved, TableLayout, TableSelection, map_column, move_cell, title};
+    use yadbc_core::Event;
+
+    use super::{Arc, Arrange, Columns, Execution, Grid, Moved, ResultSet, Selected, TableLayout, TableSelection, map_column, move_cell, same_column, title};
 
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
@@ -398,10 +454,125 @@ mod tests {
         assert_eq!(after(&[Arrange::Pin(4)], 3, Some(1..=3)), range(2, 4));
         assert_eq!(after(&[Arrange::Pin(4)], 1, Some(1..=3)), range(4, 2));
         assert_eq!(after(&[Arrange::Hide(2)], 3, Some(1..=3)), range(1, 2), "what's left is still a block");
-        assert_eq!(after(&[Arrange::Hide(3)], 3, Some(1..=3)), range(1, 2), "its corner went: the next one");
+        assert_eq!(after(&[Arrange::Hide(3)], 3, Some(1..=3)), None, "never on to another column");
+        assert_eq!(after(&[Arrange::Hide(1)], 3, Some(1..=3)), range(1, 2), "the other end went");
         assert_eq!(after(&[Arrange::Pin(2)], 3, Some(1..=3)), cell(3), "no longer side by side");
         assert_eq!(after(&[Arrange::Pin(2)], 2, Some(2..=2)), range(0, 0), "several rows of one column");
         assert_eq!(map_column(TableSelection::Row(7), |_| None), TableSelection::Row(7));
         assert_eq!(map_column(TableSelection::Column(1), |_| None), TableSelection::None);
+    }
+
+    /// Every order of `cols`.
+    fn orders(cols: &[usize]) -> Vec<Vec<usize>> {
+        if cols.is_empty() {
+            return vec![vec![]];
+        }
+        let rest = |c: usize| cols.iter().copied().filter(|&o| o != c).collect::<Vec<_>>();
+        cols.iter().flat_map(|&c| orders(&rest(c)).into_iter().map(move |o| [vec![c], o].concat())).collect()
+    }
+
+    /// Set NULL, paste and typing go to the selected cell, so whatever the
+    /// arrangement it's the same column or none.
+    #[test]
+    fn the_selected_cell_never_changes_column() {
+        const COLS: usize = 4;
+        let old = Columns::all(COLS);
+        for order in orders(&[0, 1, 2, 3]) {
+            for hidden in 0..1 << COLS {
+                let new = Columns::arranged(COLS, order.clone(), (0..COLS).filter(|c| hidden & (1 << c) != 0).collect());
+                for (start, end) in (0..COLS).flat_map(|s| (s..COLS).map(move |e| (s, e))) {
+                    for cell in [start, end] {
+                        let moved = move_cell(cell, Some(start..=end), |p| new.place_of(old.at(p)?));
+                        let case = format!("{start}..={end} from {cell}, now {:?}", new.order);
+                        assert_eq!(moved.as_ref().and_then(|m| new.at(m.place)), new.place_of(cell).map(|_| cell), "{case}");
+                        let Some(Moved { place, anchor: Some(anchor) }) = moved else { continue };
+                        let mut cols: Vec<_> = (place.min(anchor)..=place.max(anchor)).filter_map(|p| new.at(p)).collect();
+                        cols.sort_unstable();
+                        let shown: Vec<_> = (start..=end).filter(|&c| new.place_of(c).is_some()).collect();
+                        assert_eq!(cols, shown, "the range has the same columns: {case}");
+                    }
+                }
+            }
+        }
+        // C selected, extended to A, then B pinned: B, A, C.
+        let pinned = arrange(Columns::all(3), &[Arrange::Pin(1)]);
+        assert_eq!(move_cell(0, Some(0..=2), |p| pinned.place_of(p)), Some(Moved { place: 1, anchor: None }));
+    }
+
+    #[test]
+    fn same_names_match_in_turn() {
+        let before = names(&["id", "name", "id"]);
+        assert_eq!([0, 1, 2].map(|c| same_column(&before, &before, c)), [Some(0), Some(1), Some(2)]);
+        let more = names(&["name", "id", "note", "id"]);
+        assert_eq!([0, 1, 2].map(|c| same_column(&before, &more, c)), [Some(1), Some(0), Some(3)]);
+        assert_eq!([0, 1, 2].map(|c| same_column(&before, &names(&["id", "name"]), c)), [None, Some(1), None], "which id is left?");
+    }
+
+    #[test]
+    fn back_selects_the_column_by_name() {
+        let before = names(&["id", "name", "note"]);
+        let columns = arrange(Columns::all(3), &[Arrange::Pin(2)]);
+        let left = Selected::new(TableSelection::Cell(4, 0), &columns, &before);
+        assert_eq!(left.again(&columns, &before), TableSelection::Cell(4, 0));
+        let after = names(&["note", "age", "id"]);
+        assert_eq!(left.again(&Columns::all(3), &after), TableSelection::Cell(4, 0));
+        assert_eq!(left.again(&arrange(Columns::all(3), &[Arrange::Pin(2)]), &after), TableSelection::Cell(4, 1));
+        assert_eq!(left.again(&arrange(Columns::all(3), &[Arrange::Hide(0)]), &after), TableSelection::None);
+        assert_eq!(left.again(&Columns::all(2), &names(&["id", "name"])), TableSelection::None, "gone");
+        let row = Selected::new(TableSelection::Row(4), &columns, &before);
+        assert_eq!(row.again(&Columns::all(2), &names(&["id", "name"])), TableSelection::Row(4));
+    }
+
+    /// Runs statements giving `results`, by column names, and shows the first.
+    fn run(grid: &mut Grid, results: &[&[&str]]) -> Execution {
+        let mut exec = Execution::default();
+        for result in results {
+            exec.apply(Event::Columns(ResultSet::new(names(result), vec![])));
+        }
+        grid.keep_arrangement();
+        grid.rerun = Some(grid.shown);
+        (grid.rs, grid.columns) = (Arc::default(), Columns::default());
+        assert!(grid.show(&mut exec, 0));
+        exec
+    }
+
+    #[test]
+    fn each_result_keeps_its_arrangement_not_the_others_selection() {
+        let mut grid = Grid::default();
+        let both: [&[&str]; 2] = [&["a", "b", "c"], &["x", "y"]];
+        let mut exec = run(&mut grid, &both);
+        assert_eq!(grid.lay_out(None, TableSelection::None), TableSelection::None);
+        let first = arrange(grid.columns.clone(), &[Arrange::Pin(2), Arrange::Hide(0)]);
+        grid.columns = first.clone();
+        assert!(grid.show(&mut exec, 1));
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 0)), TableSelection::None);
+        assert_eq!(grid.columns, Columns::all(2));
+        let second = arrange(grid.columns.clone(), &[Arrange::Hide(0)]);
+        grid.columns = second.clone();
+        assert!(grid.show(&mut exec, 0));
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 0)), TableSelection::None);
+        assert_eq!(grid.columns, first);
+        // Run again: both are still arranged, and the first keeps its selection.
+        let mut exec = run(&mut grid, &both);
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(3, 1)), TableSelection::Cell(3, 1));
+        assert_eq!(grid.columns, first);
+        assert!(grid.show(&mut exec, 1));
+        grid.lay_out(None, TableSelection::None);
+        assert_eq!(grid.columns, second);
+    }
+
+    #[test]
+    fn a_rerun_keeps_the_selection_on_its_column() {
+        let mut grid = Grid::default();
+        run(&mut grid, &[&["id", "name", "id"]]);
+        grid.lay_out(None, TableSelection::None);
+        // The second id, though other columns came before it.
+        run(&mut grid, &[&["name", "id", "note", "id"]]);
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 2)), TableSelection::Cell(0, 3));
+        run(&mut grid, &[&["name", "id"]]);
+        assert_eq!(grid.lay_out(None, TableSelection::Cell(0, 3)), TableSelection::None);
+        // A browsed table's layout changed in another tab.
+        run(&mut grid, &[&["name", "id"]]);
+        assert_eq!(grid.lay_out(Some(&layout(&["id"], &[])), TableSelection::Column(0)), TableSelection::Column(1));
     }
 }

@@ -16,8 +16,12 @@ pub(super) struct Grid {
     pub(super) rs: Arc<ResultSet>,
     /// Which of its columns are shown, and where.
     pub(super) columns: Columns,
-    /// The names and layout of the result before, until the next one arrives.
-    pub(super) last: Option<(Vec<String>, Columns)>,
+    /// Which of the run's results `rs` is.
+    pub(super) shown: usize,
+    /// The names and arrangement of the results that were shown, by result.
+    pub(super) arranged: BTreeMap<usize, (Vec<String>, Columns)>,
+    /// The result shown when the SQL ran again, until the next one arrives.
+    pub(super) rerun: Option<usize>,
     pub(super) on_arrange: Option<OnArrange>,
     /// By the result's column, shown or not.
     pub(super) widths: Vec<Pixels>,
@@ -66,13 +70,14 @@ impl Grid {
         if !self.changes.is_empty() || self.editing.is_some() {
             return false;
         }
+        self.keep_arrangement();
         let (rs, swapped) = match exec.show(i, std::mem::take(&mut self.rs)) {
             Ok(rs) => (rs, true),
             Err(kept) => (kept, false),
         };
         self.rs = rs;
         if swapped {
-            self.columns = Columns::all(self.rs.columns.len());
+            (self.shown, self.columns) = (i, Columns::all(self.rs.columns.len()));
         }
         swapped
     }
