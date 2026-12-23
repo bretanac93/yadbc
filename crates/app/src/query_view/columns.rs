@@ -277,6 +277,11 @@ impl Grid {
         map_column(selection, |place| self.columns.place_of(same_column(old, names, columns.at(place)?)?))
     }
 
+    /// Whether the row of `selection` is there; one without a row lacks none.
+    pub(super) fn has_row_of(&self, selection: TableSelection) -> bool {
+        Self::selected_row(selection).is_none_or(|row| row < self.rs.rows() + self.changes.added.len())
+    }
+
     /// A column's header: its name, and a menu to pin or hide it, which shows
     /// under the mouse, or as a pin on a pinned column.
     pub(super) fn render_heading(&self, place: usize, cx: &App) -> Div {
@@ -621,6 +626,8 @@ mod tests {
         assert_eq!(grid.lay_out(None, TableSelection::None), TableSelection::Cell(4, 1));
         assert!(grid.show(&mut exec, 0));
         assert_eq!(grid.lay_out(None, TableSelection::Cell(4, 1)), TableSelection::None, "only once");
+        // Whether the row came back too shows only at the end.
+        assert!(!grid.has_row_of(TableSelection::Cell(4, 1)) && grid.has_row_of(TableSelection::Column(1)));
     }
 
     #[test]

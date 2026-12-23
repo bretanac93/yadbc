@@ -90,6 +90,18 @@ fn all_rows(rows: usize, paged: bool, partial: bool) -> String {
     }
 }
 
+/// What the inserts will hold: `count` rows, or the ones selected when the prompt
+/// opened, by the numbers the inspector gives them; `before` are on earlier pages.
+fn inserts_label(which: &Which, count: usize, before: usize) -> String {
+    match which {
+        Which::All => format!("Insert {} into", row_count(count as u64)),
+        Which::Selected(rows) => {
+            let (first, last) = (fmt_count((before + rows.start + 1) as u64), fmt_count((before + rows.end) as u64));
+            if rows.len() == 1 { format!("Insert row {first} into") } else { format!("Insert rows {first} to {last} into") }
+        }
+    }
+}
+
 impl QueryView {
     fn rows_to_export(&self, which: &Which, cx: &App) -> Option<Range<usize>> {
         let rs = &self.table.read(cx).delegate().rs;
@@ -248,11 +260,8 @@ impl QueryView {
         let Inserts { which, table, .. } = self.export.inserts.as_ref()?;
         let theme = cx.theme();
         let rows = self.rows_to_export(which, cx);
-        let count = row_count(rows.as_ref().map_or(0, |r| r.len()) as u64);
-        let what = match which {
-            Which::All => format!("Insert {count} into"),
-            Which::Selected(_) => format!("Insert the selected {count} into"),
-        };
+        let before = self.browsing.as_ref().map_or(0, |b| b.browse.page * Browse::PAGE_ROWS);
+        let what = inserts_label(which, rows.as_ref().map_or(0, |r| r.len()), before);
         let typed = table.read(cx).value();
         let name = export::table_name(&typed, self.session.dialect());
         let waits = self.export_waits();
@@ -326,7 +335,7 @@ fn formats(menu: PopupMenu, view: &Entity<QueryView>, which: &Which) -> PopupMen
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, Ordering, TableSelection, Task, UnderWay, all_rows, selected, waits};
+    use super::{Arc, AtomicBool, Ordering, TableSelection, Task, UnderWay, Which, all_rows, inserts_label, selected, waits};
 
     #[test]
     fn selected_rows_are_those_in_the_database() {
@@ -346,6 +355,13 @@ mod tests {
         assert_eq!(all_rows(1, false, false), "1 row");
         assert_eq!(all_rows(50_000, false, true), "50,000 rows loaded");
         assert_eq!(all_rows(1000, true, false), "1,000 rows on this page");
+    }
+
+    #[test]
+    fn the_prompt_names_the_rows_it_will_insert() {
+        assert_eq!(inserts_label(&Which::All, 1200, 0), "Insert 1,200 rows into");
+        assert_eq!(inserts_label(&Which::Selected(0..1), 1, 0), "Insert row 1 into");
+        assert_eq!(inserts_label(&Which::Selected(2..5), 3, 1000), "Insert rows 1,003 to 1,005 into");
     }
 
     #[test]

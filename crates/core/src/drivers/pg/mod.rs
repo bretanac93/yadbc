@@ -719,6 +719,24 @@ mod tests {
     use crate::Event;
 
     #[test]
+    fn types_of_skipped_results_arent_kept() {
+        let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
+        let pg = RT.block_on(Pg::connect_url(&url)).unwrap();
+        let query = pg.query("select generate_series(1, 1000000000000)".into());
+        while !matches!(query.events.recv_blocking().unwrap(), Event::Rows(_)) {}
+        assert!(pg.types.listens());
+        query.skip_rest();
+        // It goes on for hours, so this isn't the end of the run.
+        let stopped = (0..100).any(|_| {
+            while query.events.try_recv().is_ok() {}
+            std::thread::sleep(Duration::from_millis(50));
+            !pg.types.listens()
+        });
+        query.cancel();
+        assert!(stopped, "still noting types while the rows are dropped");
+    }
+
+    #[test]
     fn a_statement_canceled_while_tables_are_read_never_runs() {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
         let pg = RT.block_on(async { Pg::connect_url(&url).await.unwrap().with_masks(&mask::parse("email").unwrap()).await });

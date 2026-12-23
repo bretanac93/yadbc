@@ -907,8 +907,9 @@ impl QueryView {
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
         let Some(b) = &mut self.browsing else { return };
         let sort = b.sort(col, sort);
-        self.save_layout(|l| l.sort = sort);
         self.run(Run::Browse, window, cx);
+        // After the run, which clears what's said about the one before.
+        self.save_layout(|l| l.sort = sort);
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1044,7 +1045,7 @@ impl QueryView {
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
-        let mut stopped = false;
+        let (mut stopped, mut ended) = (false, false);
         for ev in batch {
             let timed_out = matches!(ev, Event::TimedOut { .. });
             match self.exec.apply(ev) {
@@ -1064,6 +1065,7 @@ impl QueryView {
                     })
                 }
                 Step::Ended { rows, error: None } => {
+                    ended = true;
                     stopped = rows.is_none();
                     self.restore_place(cx);
                     self.end_approved(rows, None, None);
@@ -1073,6 +1075,7 @@ impl QueryView {
                     }
                 }
                 Step::Ended { error: Some(failure), .. } => {
+                    ended = true;
                     stopped = true;
                     // An approved run's SQL isn't in the editor if that was edited since.
                     let edited = self.approved.as_ref().is_some_and(|a| a.sql() != self.sql(cx));
@@ -1095,6 +1098,16 @@ impl QueryView {
                     }
                 }
             }
+        }
+        // Only now is it known that a row selected before the run isn't there again.
+        if ended {
+            self.table.update(cx, |t, cx| {
+                if !t.delegate().has_row_of(t.selection()) {
+                    let grid = t.delegate_mut();
+                    (grid.anchor, grid.range) = (None, None);
+                    t.clear_selection(cx);
+                }
+            });
         }
         self.follow_transaction(stopped, cx);
         cx.notify();

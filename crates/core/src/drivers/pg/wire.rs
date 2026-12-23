@@ -50,6 +50,11 @@ impl Types {
         self.0.lock().expect("no panic while it's held").as_mut().and_then(VecDeque::pop_front).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(super) fn listens(&self) -> bool {
+        self.0.lock().expect("no panic while it's held").is_some()
+    }
+
     fn note(&self, fields: &[u8]) {
         if let Some(results) = &mut *self.0.lock().expect("no panic while it's held") {
             results.push_back(column_types(fields));
