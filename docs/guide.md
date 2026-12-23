@@ -28,6 +28,7 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 | Ctrl+Space | Autocomplete (it also pops up as you type; Up/Down or Ctrl+P/Ctrl+N move) |
 | Ctrl+C in the grid | Copy the selected cell, row or column |
 | Shift+Enter in the grid | Inspect the selected row, field by field; again to close |
+| Ctrl+F in the grid | Search the result |
 
 On macOS, use Cmd for these, except Ctrl+Space.
 
@@ -67,6 +68,12 @@ Double-click a table in the sidebar to browse it, 1,000 rows a page. The filter 
 **Selecting.** Shift+click or Shift+arrows select a range, copied as tab-separated rows that paste into a spreadsheet (values with tabs, line breaks or quotes are quoted).
 
 **Inspecting a row.** Shift+Enter in the grid opens the selected row beside it, one field under the other, whether or not the grid shows the column. JSON (indented and highlighted) and long text expand, and stay expanded from row to row. NULL, an empty text and a new row's DEFAULT each show as such. It follows the selection, staged edits and new rows. Find field narrows the list by name; Up and Down there change the row, and Esc goes back to the grid. Copy a single value, or the row as JSON: numbers, booleans and JSON columns keep their kind where the type is known, everything else is text, and fields left at their default are omitted. Types come from the schema for a browsed table and from the database for a query; where it doesn't say (an expression in SQLite, your own types in Postgres, the text and blob types in MySQL), none shows.
+
+**Searching a result.** Ctrl+F in the grid (Cmd+F on macOS) finds text in the rows already loaded, whatever its case, without running the query again. (Letters whose lower case takes another length, such as the Kelvin sign and the capital sharp s, match only themselves.) Matching cells are highlighted and counted; Enter goes to the next one, Shift+Enter to the one before, Esc closes the bar. It reads in the background, so you can keep working, and typing something else starts over at once.
+- Only loaded rows are searched, and the bar says so when there may be more: a paused or cancelled result, or one page of a table. Rows that load later are added to the matches; a new result starts the search again.
+- A cell matches on its whole value, also the part too long to show. Staged edits and new rows match as they're shown, not by the value they replace; rows marked for deletion still match.
+- NULL and a new row's DEFAULT are not text and never match: `null` finds only cells holding that word. Hidden columns are left out, and so are masked ones, whose values a match would give away.
+- It stops at a million matches and says how many rows that took.
 
 **CSV.** Export CSV writes the grid's rows to a file in the background: a header row, RFC 4180 quoting, NULL as an empty field and the empty string as `""`. It never reruns the query; for a paused result, Load all first. Import CSV, on a browsed table, reads such a file back: the header names the columns, and the rows go in as one transaction (all or none).
 

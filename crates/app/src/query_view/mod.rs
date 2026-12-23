@@ -42,6 +42,7 @@ mod preview;
 mod relations;
 mod render;
 mod review;
+mod search;
 mod structure;
 mod transaction;
 
@@ -52,6 +53,7 @@ use confirm::{Act, Import, Pending};
 pub use confirm::Safety;
 use execution::{Failure, Execution, Step};
 use grid::Grid;
+use search::{Search, SearchBar};
 use crate::vim::VimCursor;
 pub use params::ParamStore;
 
@@ -62,7 +64,7 @@ const ROW_CAP: usize = 50_000;
 actions!(
     yadbc,
     [
-        StopFromGrid, CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward,
+        StopFromGrid, CopySelection, ExtendUp, ExtendDown, ExtendLeft, ExtendRight, FormatSql, ExplainSql, PreviewCell, FollowReference, GoBack, GoForward, SearchResults,
         RunStatement, RunAll, BeginTransaction, CommitTransaction, RollbackTransaction
     ]
 );
@@ -167,6 +169,7 @@ pub struct QueryView {
     vim: VimCursor,
     /// The selected row, field by field, beside the grid; `None` while closed.
     preview: Option<preview::Inspector>,
+    search: Option<SearchBar>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -323,6 +326,7 @@ impl QueryView {
             _reader: None,
             vim,
             preview: None,
+            search: None,
             _subscriptions: vec![
                 follow_cursor,
                 {
@@ -724,6 +728,7 @@ impl QueryView {
             grid.columns = Columns::default();
             t.refresh(cx);
         });
+        self.follow_search(cx);
         self.read(Some(ROW_CAP), window, cx);
     }
 
@@ -1048,6 +1053,8 @@ impl QueryView {
         }
         if self.table.read(cx).delegate().editing.is_some() {
             self.finish_edit(false, window, cx);
+        } else if self.is_searching(window, cx) {
+            self.close_search(window, cx);
         } else if self.running() {
             self.cancel();
         } else if self.confirm.is_some() && !self.editor.read(cx).completion_menu_state().open {
@@ -1084,7 +1091,7 @@ impl QueryView {
                     let saved = if first { self.saved_layout().widths } else { Default::default() };
                     self.table.update(cx, |t, cx| {
                     let grid = t.delegate_mut();
-                    // Copies only if an export is still reading the rows.
+                    // Copies only the list of blocks, if an export still reads the rows.
                     Arc::make_mut(&mut grid.rs).append(chunk);
                     if first {
                         grid.fit_widths(&saved, crate::fonts::table_size(cx));
@@ -1163,6 +1170,7 @@ impl QueryView {
         if shown {
             self.lay_out(self.browsing.is_some().then_some(&saved), cx);
         }
+        self.follow_search(cx);
         cx.notify();
     }
 

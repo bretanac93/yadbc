@@ -994,6 +994,7 @@ fn main() {
             KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
             KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
             KeyBinding::new("alt-enter", query_view::FollowReference, Some("DataTable")),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" }, query_view::SearchResults, Some("DataTable")),
         ]);
         let (back, forward) = if cfg!(target_os = "macos") { ("cmd-[", "cmd-]") } else { ("alt-left", "alt-right") };
         cx.bind_keys([
