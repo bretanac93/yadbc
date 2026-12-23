@@ -76,6 +76,8 @@ pub struct ResultSet {
     pub columns: Vec<String>,
     /// Whether each column's values are hidden, see [`crate::mask`].
     masked: Vec<bool>,
+    /// What the database calls each column's type, where it said.
+    types: Vec<Option<String>>,
     chunks: Vec<Chunk>,
     /// First row index of each chunk, for binary search.
     starts: Vec<usize>,
@@ -86,6 +88,16 @@ impl ResultSet {
     /// `masked` says which of `columns` are; ones past its end aren't.
     pub fn new(columns: Vec<String>, masked: Vec<bool>) -> Self {
         Self { columns, masked, ..Default::default() }
+    }
+
+    /// The same result with its columns' types; ones past its end aren't known.
+    pub fn with_types(self, types: Vec<Option<String>>) -> Self {
+        Self { types, ..self }
+    }
+
+    /// Column `col`'s type as the database names it; `None` when it didn't say.
+    pub fn data_type(&self, col: usize) -> Option<&str> {
+        self.types.get(col)?.as_deref()
     }
 
     /// Whether column `col`'s values must not be shown, copied or exported.

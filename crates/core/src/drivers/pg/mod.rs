@@ -69,6 +69,8 @@ pub struct Pg {
     /// The task that reads and writes for the connection; it closes without it.
     link: AbortHandle,
     pub(crate) tx: Tracker,
+    /// The types of a running query's columns, which `client` drops.
+    types: wire::Types,
     /// Set once nobody holds the session, see [`Owner`]; None in its own threads.
     gone: Arc<AtomicBool>,
     owner: Option<Arc<Owner>>,
@@ -329,21 +331,21 @@ impl Pg {
 
     async fn connect_with(config: Arc<tokio_postgres::Config>, tls: Tls, tunnel: Option<Arc<ssh::Tunnel>>) -> Result<Pg, String> {
         let task = RT.spawn(async move {
-            let tx = Tracker::default();
+            let notes = wire::Notes::default();
             #[cfg(unix)]
             if let Some(path) = wire::unix_socket(&config) {
                 if config.get_ssl_mode() == tokio_postgres::config::SslMode::Require {
                     return Err("error performing TLS handshake: server does not support TLS over a Unix socket".into());
                 }
-                let stream = wire::connect_unix(&path, tx.clone()).await.map_err(|e| format!("error connecting to server: {e}"))?;
+                let stream = wire::connect_unix(&path, notes.clone()).await.map_err(|e| format!("error connecting to server: {e}"))?;
                 let mut plain = (*config).clone();
                 plain.ssl_mode(tokio_postgres::config::SslMode::Disable);
                 let (client, conn) = plain.connect_raw(stream, tokio_postgres::NoTls).await.map_err(pg_err)?;
-                return Ok(Pg::new(client, drive(conn), tls, config, tunnel, tx));
+                return Ok(Pg::new(client, drive(conn), tls, config, tunnel, notes));
             }
-            let connector = wire::Connector::new(tls.clone(), &config, tx.clone());
+            let connector = wire::Connector::new(tls.clone(), &config, notes.clone());
             let (client, conn) = wire::config(&config).connect(connector).await.map_err(pg_err)?;
-            Ok(Pg::new(client, drive(conn), tls, config, tunnel, tx))
+            Ok(Pg::new(client, drive(conn), tls, config, tunnel, notes))
         });
         task.await.map_err(|e| e.to_string())?
     }
@@ -354,7 +356,7 @@ impl Pg {
         tls: Tls,
         config: Arc<tokio_postgres::Config>,
         tunnel: Option<Arc<ssh::Tunnel>>,
-        tx: Tracker,
+        notes: wire::Notes,
     ) -> Pg {
         let (gone, turn) = (Arc::<AtomicBool>::default(), Arc::<tokio::sync::Mutex<()>>::default());
         let mut pg = Pg {
@@ -366,7 +368,8 @@ impl Pg {
             turn,
             limit: None,
             link,
-            tx,
+            tx: notes.tx,
+            types: notes.types,
             gone,
             owner: None,
             masks: Masks::default(),
@@ -532,6 +535,8 @@ impl Pg {
                     if sink.too_late(&this.gone) {
                         return Ok(0);
                     }
+                    // Not before: preparing describes columns too.
+                    this.types.listen(true);
                     let stream = client.simple_query_raw(&sql).await?;
                     futures_util::pin_mut!(stream);
                     let (mut rows, mut affected, mut has_columns) = (0u64, 0u64, false);
@@ -552,7 +557,7 @@ impl Pg {
                                     let columns: Vec<_> = cols.iter().enumerate().map(|(i, c)| (c.name().to_owned(), m.origins.get(i).copied().flatten())).collect();
                                     mask::masked(m.known.as_deref(), &m.read, &columns)
                                 });
-                                if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect(), masked) {
+                                if !sink.columns(cols.iter().map(|c| c.name().to_owned()).collect(), masked, this.types.next()) {
                                     break;
                                 }
                             }
@@ -581,6 +586,7 @@ impl Pg {
                     Ok::<_, tokio_postgres::Error>(if has_columns { rows } else { affected })
                 }
                 .await;
+                this.types.listen(false);
                 drop(watch);
                 this_turn.end().await;
                 if began && this_turn.clock.clean_up(this.limit, client.batch_execute("rollback")).await.is_none() {
@@ -618,7 +624,7 @@ impl Canceler {
 
     pub(crate) fn cancel(&self) -> tokio::task::JoinHandle<()> {
         let (token, config, tunnel) = (self.token.clone(), self.config.clone(), self.tunnel.clone());
-        let connector = wire::Connector::new(self.tls.clone(), &config, Tracker::default());
+        let connector = wire::Connector::new(self.tls.clone(), &config, wire::Notes::default());
         RT.spawn(async move {
             let _tunnel = tunnel;
             #[cfg(unix)]

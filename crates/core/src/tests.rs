@@ -119,6 +119,19 @@ fn sqlite_types() {
     assert_eq!(rs.get(1, 2), Some(""));
 }
 
+fn data_types(rs: &ResultSet) -> Vec<Option<&str>> {
+    (0..rs.columns.len()).map(|c| rs.data_type(c)).collect()
+}
+
+#[test]
+fn sqlite_tells_declared_types() {
+    let sql = "create temp table t (id integer, price decimal(10,2), any); select id, price, any, id + 1 from t; select price from t";
+    let (results, error) = all_results(&sqlite(":memory:".into(), sql.into()));
+    assert_eq!(error, None);
+    assert_eq!(data_types(&results[0]), [Some("INTEGER"), Some("decimal(10,2)"), None, None], "none declared, and an expression");
+    assert_eq!(data_types(&results[1]), [Some("decimal(10,2)")]);
+}
+
 #[test]
 fn sqlite_missing_file_is_an_error_not_a_new_db() {
     let path = std::env::temp_dir().join("yadbc-does-not-exist.db");
@@ -269,6 +282,26 @@ fn pg_streams_and_reuses_connection() {
     assert_eq!(done_rows(&pg.query("select * from t".into())), 5);
 }
 
+#[test]
+fn pg_tells_each_results_types() {
+    let Some(pg) = pg() else { return };
+    let sql = "create type pg_temp.mood as enum ('ok'); select 1 as i, 'x'::text as t, array[1.5] as a, 'ok'::pg_temp.mood as m;
+               select; select now() as d, '{}'::jsonb as j where false";
+    let plain = Session::Pg(pg);
+    // With masks a query is prepared first, which describes its columns too.
+    for session in [plain.clone(), with_masks(&plain, "secret")] {
+        for _ in 0..2 {
+            let (results, error) = all_results(&session.query(sql.into()));
+            assert_eq!(error, None);
+            let types: Vec<_> = results.iter().map(data_types).collect();
+            assert_eq!(types, [vec![Some("int4"), Some("text"), Some("numeric[]"), None], vec![], vec![Some("timestamptz"), Some("jsonb")]]);
+            collect(&session.query("drop type pg_temp.mood".into())).unwrap_or_default();
+        }
+        let (results, _) = all_results(&session.query("select 2::int8".into()));
+        assert_eq!(data_types(&results[0]), [Some("int8")]);
+    }
+}
+
 /// YADBC_TEST_PG_SELF_SIGNED=postgres://... pointing at a server with a self-signed cert.
 #[test]
 fn pg_tls_rejects_untrusted_cert() {
@@ -315,6 +348,19 @@ fn mysql_streams_and_reuses_connection() {
     let rs = collect(&my.query(sql.into())).unwrap();
     let row: Vec<_> = (0..8).map(|c| rs.get(0, c)).collect();
     assert_eq!(row, [Some("1"), Some("2.5"), Some("x"), None, Some("<blob 2 bytes>"), Some("5"), Some("é"), Some("1")]);
+}
+
+#[test]
+fn mysql_tells_types_it_is_sure_of() {
+    let Some(my) = mysql() else { return };
+    let sql = "create temporary table kinds (id bigint unsigned, ok bool, price decimal(10,2), code char(2), name varchar(9), day year,
+                   size enum('s', 'l'), tags set('a'), doc json, body longtext, raw varbinary(4));
+               select * from kinds";
+    let (results, error) = all_results(&my.query(sql.into()));
+    assert_eq!(error, None);
+    let sure = ["bigint unsigned", "tinyint", "decimal", "char", "varchar", "year", "enum", "set", "json"].map(Some);
+    // `text` and `longtext` look the same.
+    assert_eq!(data_types(&results[0]), [&sure[..], &[None, Some("varbinary")]].concat());
 }
 
 #[test]
