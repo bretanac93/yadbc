@@ -200,7 +200,7 @@ fn replace(rs: &ResultSet, rows: Range<usize>, format: &Format, path: &Path, sto
     let file = temporary(dir, old.is_some())?;
     let notes = write(rs, rows, format, file.as_file(), stop)?;
     if let Some(old) = old {
-        file.as_file().set_permissions(old.permissions())?;
+        take_access(file.as_file(), &old)?;
     }
     // On the disk before it takes the old one's place, also if the power fails.
     file.as_file().sync_all()?;
@@ -226,6 +226,27 @@ fn temporary(dir: &Path, replaces: bool) -> io::Result<tempfile::NamedTempFile> 
     #[cfg(not(unix))]
     let _ = replaces;
     temp.tempfile_in(dir)
+}
+
+/// Lets those read and write `file` who could `old`, which it's about to replace.
+fn take_access(file: &std::fs::File, old: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    let permissions = {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt, fchown};
+        // A new file has its directory's group, which the old one's mode isn't about.
+        let same_group = fchown(file, None, Some(old.gid())).is_ok();
+        PermissionsExt::from_mode(mode_for(old.permissions().mode(), same_group))
+    };
+    #[cfg(not(unix))]
+    let permissions = old.permissions();
+    file.set_permissions(permissions)
+}
+
+/// The old file's `mode`, without what it lets its group do if the new file is
+/// another group's.
+#[cfg(unix)]
+fn mode_for(mode: u32, same_group: bool) -> u32 {
+    if same_group { mode } else { mode & !0o070 }
 }
 
 /// Fails the next write once `stop` is set.
@@ -869,6 +890,27 @@ mod tests {
         let plain = dir.path().join("plain");
         std::fs::write(&plain, "").unwrap();
         assert_eq!(mode(temporary(dir.path(), false).unwrap().path()), mode(&plain));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_stays_with_its_group() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, chown};
+        assert_eq!([0o640, 0o664, 0o600].map(|mode| mode_for(mode, true)), [0o640, 0o664, 0o600]);
+        assert_eq!([0o640, 0o664, 0o600].map(|mode| mode_for(mode, false)), [0o600, 0o604, 0o600]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.csv");
+        std::fs::write(&path, "old").unwrap();
+        // One that a new file here wouldn't get, if this user is in several.
+        let ids = std::process::Command::new("id").arg("-G").output().unwrap().stdout;
+        let ids = String::from_utf8(ids).unwrap();
+        let usual = std::fs::metadata(&path).unwrap().gid();
+        let other = ids.split_whitespace().map(|id| id.parse().unwrap()).find(|&id| id != usual && chown(&path, None, Some(id)).is_ok());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        save(&result(&["a"], &[Some("1")]), 0..1, &Format::Csv, &path, &GO).unwrap();
+        let new = std::fs::metadata(&path).unwrap();
+        assert_eq!((new.gid(), new.permissions().mode() & 0o777), (other.unwrap_or(usual), 0o640));
     }
 
     #[cfg(unix)]
