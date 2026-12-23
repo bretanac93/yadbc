@@ -86,9 +86,11 @@ fn is_json(s: &str) -> bool {
 fn json_value(value: &str, data_type: Option<&str>) -> String {
     let data_type = data_type.unwrap_or_default().to_lowercase();
     let name = data_type.split('(').next().unwrap_or_default().trim_end_matches(" unsigned").trim();
+    // Around a typed number a space means nothing.
+    let trimmed = value.trim();
     let as_is = match name {
         "smallint" | "integer" | "int" | "bigint" | "tinyint" | "mediumint" | "int2" | "int4" | "int8" | "numeric" | "decimal" | "real" | "float"
-        | "float4" | "float8" | "double" | "double precision" => value.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && is_json(value),
+        | "float4" | "float8" | "double" | "double precision" => trimmed.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && is_json(trimmed),
         "json" | "jsonb" => is_json(value),
         // Postgres sends `t` and `f`; SQLite keeps 1 and 0.
         "bool" | "boolean" => match value {
@@ -99,7 +101,7 @@ fn json_value(value: &str, data_type: Option<&str>) -> String {
         _ => false,
     };
     // Its own digits: a parsed number could lose some.
-    if as_is { value.into() } else { serde_json::Value::from(value).to_string() }
+    if as_is { trimmed.into() } else { serde_json::Value::from(value).to_string() }
 }
 
 /// A row as a JSON object, from each field's name, type and value. A new row's
@@ -592,6 +594,8 @@ mod tests {
             assert_eq!(json_value(value, Some(t)), value);
         }
         assert_eq!(["t", "0", "2"].map(|v| json_value(v, Some("boolean"))), ["true", "false", "\"2\""]);
+        assert_eq!(json_value(" 42 ", Some("int4")), "42", "typed with spaces");
+        assert_eq!(json_value(" 42", Some("text")), r#"" 42""#);
         // A type the value doesn't keep to: SQLite allows it, and Postgres has NaN.
         for (value, t) in [("NaN", "numeric"), ("007", "INTEGER"), ("{1,2}", "integer[]"), ("{1,2}", "numeric(10,2)[]"), ("{oops", "json")] {
             assert_eq!(json_value(value, Some(t)), format!("{value:?}"));
