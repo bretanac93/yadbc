@@ -235,7 +235,12 @@ impl QueryView {
                     this.notice = Some(Err(refusal.into()));
                     return cx.notify();
                 }
-                b.browse = browse;
+                if this.stays_put(cx) {
+                    return;
+                }
+                if let Some(b) = &mut this.browsing {
+                    b.browse = browse;
+                }
                 this.run(Run::Browse, window, cx);
             }
         });
@@ -904,7 +909,17 @@ impl QueryView {
         self.read((!all).then_some(self.exec.loaded() + ROW_CAP), window, cx);
     }
 
+    /// Whether another page, sort or filter would be refused. To ask before
+    /// changing any: the rows stay, and are numbered by the page.
+    fn stays_put(&mut self, cx: &mut Context<Self>) -> bool {
+        // While the connection is busy it's loaded after, see `run_confirmed`.
+        (self.tx.busy.is_none() || self.has_changes(cx)) && self.unsaved(cx)
+    }
+
     fn sort_by(&mut self, col: String, sort: ColumnSort, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stays_put(cx) {
+            return;
+        }
         let Some(b) = &mut self.browsing else { return };
         let sort = b.sort(col, sort);
         self.run(Run::Browse, window, cx);
@@ -913,8 +928,7 @@ impl QueryView {
     }
 
     fn turn_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        // The run would refuse, with the page already counted on.
-        if self.unsaved(cx) {
+        if self.stays_put(cx) {
             return;
         }
         let Some(b) = &mut self.browsing else { return };

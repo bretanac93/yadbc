@@ -90,7 +90,8 @@ impl Grid {
         let (rows, cols) = (self.rs.rows() + self.changes.added.len(), self.columns.len());
         let cell = |r, place| self.columns.at(place).and_then(|c| self.value(r, c).flatten()).unwrap_or("").to_string();
         Some(match (selection, &self.range) {
-            (TableSelection::Cell(..), Some((rows, places))) => tsv(rows.clone(), places.clone(), cell),
+            // A range from a cell of the run before can reach past what's loaded.
+            (TableSelection::Cell(..), Some((block, places))) => tsv(*block.start()..=(*block.end()).min(rows.saturating_sub(1)), places.clone(), cell),
             (TableSelection::Cell(r, place), None) => cell(r, place),
             (TableSelection::Row(r), _) => tsv(r..=r, 0..=cols.saturating_sub(1), cell),
             (TableSelection::Column(place), _) => tsv(0..=rows.saturating_sub(1), place..=place, cell),
@@ -299,6 +300,8 @@ mod tests {
         assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "2");
         grid.range = Some((0..=1, 0..=1));
         assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "c1\t1\nc2\t2");
+        grid.range = Some((0..=9, 0..=1));
+        assert_eq!(grid.copied(TableSelection::Cell(1, 1)).unwrap(), "c1\t1\nc2\t2", "only rows there are");
         let col = grid.columns.at(0).unwrap();
         grid.changes.set(&grid.rs, 0, col, Some("new".into()));
         let key = vec![("id".to_string(), Some("1".to_string()))];
