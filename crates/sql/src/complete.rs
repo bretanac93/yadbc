@@ -208,7 +208,8 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
     let offset = offset.min(text.len());
     let word_start = text[..offset].rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
     let word_end = text[offset..].find(|c: char| !is_ident(c)).map_or(text.len(), |i| offset + i);
-    if word_start == word_end || text[word_start..].starts_with(|c: char| c.is_ascii_digit()) {
+    // Just after a word is also where pointing at the space past a line's end lands.
+    if offset == word_end || text[word_start..].starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let word = sql_name(&text[word_start..word_end]);
@@ -658,6 +659,8 @@ mod tests {
         assert!(hover("select em|ail from users").unwrap().1.contains("in `public.users`"));
         assert!(hover(&format!("{cte}select r.amo|unt from recent r")).unwrap().1.starts_with("**amount** int4\n\nfrom `recent`"));
         assert!(hover("select 1|0").is_none());
+        assert!(hover("select * from |users").is_some(), "its first letter");
+        assert!(hover("select * from users|").is_none(), "the space after it");
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas, Dialect::POSTGRES).items.is_empty());
     }

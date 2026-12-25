@@ -47,7 +47,20 @@ impl Browsing {
             ColumnSort::Descending => Some((col, true)),
         };
         self.browse.page = 0;
+        self.start_at_top();
         self.browse.order.clone()
+    }
+
+    /// Moves `delta` pages on, or back if negative.
+    pub fn turn_page(&mut self, delta: isize) {
+        self.browse.page = self.browse.page.saturating_add_signed(delta);
+        self.start_at_top();
+    }
+
+    /// Other rows are coming: they start at the first, not where the last ones
+    /// were scrolled to. A reload of the same rows keeps its place instead.
+    pub fn start_at_top(&mut self) {
+        self.restore = Some((0, Selected::NONE));
     }
 
     /// Why `sql`, this page's query, can't run: the rows shown would be another
@@ -110,12 +123,22 @@ mod tests {
         b.browse.page = 3;
         assert_eq!(b.sort("name".into(), ColumnSort::Descending), Some(("name".into(), true)));
         assert_eq!(b.browse.page, 0);
+        assert_eq!(b.restore.take(), Some((0, Selected::NONE)), "from the top");
         assert_eq!(b.sort("name".into(), ColumnSort::Default), None);
         assert!(b.filter_applies(true, "a > 1"));
         assert!(!b.filter_applies(false, "a > 1"), "typing doesn't run");
         assert!(!b.filter_applies(false, ""), "nothing to clear");
         b.browse.filter = "a > 1".into();
         assert!(b.filter_applies(false, ""), "clearing runs");
+    }
+
+    #[test]
+    fn another_page_starts_at_its_first_row() {
+        let mut b = Browsing::new("s", "t", None, 0);
+        for (delta, page) in [(1, 1), (1, 2), (-1, 1), (-1, 0), (-1, 0)] {
+            b.turn_page(delta);
+            assert_eq!((b.browse.page, b.restore.take()), (page, Some((0, Selected::NONE))));
+        }
     }
 
     #[test]

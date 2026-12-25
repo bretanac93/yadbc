@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use mysql_async::prelude::Queryable as _;
+use mysql_async::prelude::{FromRow, Queryable as _};
 use mysql_async::{ClientIdentity, Conn, Opts, OptsBuilder, SslOpts, Value};
 use tokio::sync::Mutex;
 
@@ -426,11 +426,10 @@ impl Mysql {
         .map_err(|e| other(e.to_string()))?
     }
 
-    /// The first column of each row of `sql`'s last result, inside a transaction
+    /// The rows of `sql`'s first result, read inside a transaction
     /// that is always rolled back: for EXPLAIN ANALYZE, which runs the statement.
-    pub(crate) async fn rolled_back(&self, sql: String, stopper: &Stopper) -> Result<Vec<String>, String> {
-        let rows = self.within(|conn| conn.query::<Option<String>, _>(sql), self.tx.get(), false, stopper.turn.clone()).await?;
-        Ok(rows.into_iter().flatten().collect())
+    pub(crate) async fn rolled_back<T: FromRow + Send + 'static>(&self, sql: String, stopper: &Stopper) -> Result<Vec<T>, String> {
+        self.within(|conn| conn.query::<T, _>(sql), self.tx.get(), false, stopper.turn.clone()).await
     }
 
     /// Streams `sql`'s results as text.

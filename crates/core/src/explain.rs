@@ -95,8 +95,17 @@ mod tests {
         assert!(plan.roots[0].title.contains("join"), "{plan:?}");
         let plan = RT.block_on(explain(&session, "insert into yadbc_explain values (1)")).unwrap();
         assert_eq!(plan.execution_ms, None);
-        let plan = RT.block_on(explain(&session, "update yadbc_explain set x = 2 where x = 1")).unwrap();
-        assert!(!plan.roots.is_empty(), "{plan:?}");
+        for (sql, title) in [
+            ("update yadbc_explain set x = 2 where x = 1", "Update: table scan on yadbc_explain"),
+            ("delete from yadbc_explain where x = 1", "Delete: table scan on yadbc_explain"),
+        ] {
+            let plan = RT.block_on(explain(&session, sql)).unwrap();
+            assert_eq!(plan.roots[0].title, title, "MySQL has no tree for it: {plan:?}");
+            assert!(plan.roots[0].estimated_rows.is_some(), "{plan:?}");
+            assert_eq!(plan.execution_ms, None);
+        }
+        let plan = RT.block_on(explain(&session, "update yadbc_explain set x = 2 where 1 = 0")).unwrap();
+        assert_eq!((plan.roots[0].title.as_str(), plan.roots[0].details.as_slice()), ("Update", &["Impossible WHERE".to_string()][..]));
         assert_eq!(count().get(0, 0), Some("0"));
         assert!(RT.block_on(explain(&session, "select * from nope")).is_err());
         assert_eq!(count().get(0, 0), Some("0"));
