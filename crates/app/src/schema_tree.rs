@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::list::ListItem;
-use gpui_kit::component::tree::{TreeItem, TreeState, tree};
+use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use yadbc_core::Session;
@@ -19,6 +19,28 @@ use crate::history_panel::OpenSql;
 pub struct OpenTable {
     pub schema: String,
     pub table: String,
+}
+
+/// The catalog, or whether it's current, changed.
+pub struct CatalogChanged;
+
+/// How the latest read of the catalog is going. What the tree shows meanwhile, or
+/// after a failure, is the last one that was read.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    /// The tables shown, if any, may be out of date.
+    Tables,
+    Done,
+    Failed(String),
+}
+
+/// Ends a read of the catalog: `shown` is what's on screen, `read` what came.
+fn finish(shown: &mut Option<Result<Vec<Schema>, String>>, read: Result<Vec<Schema>, String>) -> Reading {
+    let failure = read.as_ref().err().cloned();
+    if failure.is_none() || !matches!(shown, Some(Ok(_))) {
+        *shown = Some(read);
+    }
+    failure.map_or(Reading::Done, Reading::Failed)
 }
 
 /// What a tree row stands for, looked up by the row's id while drawing it.
@@ -37,6 +59,7 @@ fn group(
     label: &str,
     icon: &'static str,
     objects: &[Object],
+    open: impl Fn(&SharedString, bool) -> bool,
     nodes: &mut HashMap<SharedString, Node>,
 ) -> Option<TreeItem> {
     if objects.is_empty() {
@@ -52,14 +75,18 @@ fn group(
         })
         .collect();
     nodes.insert(id.clone(), Node::Group);
-    Some(TreeItem::new(id, label.to_string()).children(children))
+    Some(TreeItem::new(id.clone(), label.to_string()).expanded(open(&id, false)).children(children))
 }
 
 pub struct SchemaTree {
     session: Session,
-    /// `None` while loading.
+    /// `None` until first loaded. Kept while it's read again, so it can be out of
+    /// date: ask [`SchemaTree::is_current`] before relying on it for a write.
     pub(crate) schemas: Option<Result<Vec<Schema>, String>>,
+    reading: Reading,
     tree: Entity<TreeState>,
+    /// The rows opened or closed since the filter last changed, by id.
+    toggled: HashMap<SharedString, bool>,
     nodes: Rc<HashMap<SharedString, Node>>,
     filter: Entity<InputState>,
     _load: Option<Task<()>>,
@@ -68,38 +95,68 @@ pub struct SchemaTree {
 
 impl EventEmitter<OpenTable> for SchemaTree {}
 impl EventEmitter<OpenSql> for SchemaTree {}
+impl EventEmitter<CatalogChanged> for SchemaTree {}
 
 impl SchemaTree {
     pub fn new(session: Session, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables"));
         let refilter = cx.subscribe(&filter, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.toggled.clear();
                 this.rebuild(cx);
             }
+        });
+        let tree = cx.new(|cx| TreeState::new(cx));
+        let toggle = cx.subscribe(&tree, |this: &mut Self, _, event: &TreeEvent, _| {
+            let (id, open) = match event {
+                TreeEvent::Expanded(id) => (id, true),
+                TreeEvent::Collapsed(id) => (id, false),
+            };
+            this.toggled.insert(id.clone(), open);
         });
         let mut this = Self {
             session,
             schemas: None,
-            tree: cx.new(|cx| TreeState::new(cx)),
+            reading: Reading::Tables,
+            tree,
+            toggled: HashMap::new(),
             nodes: Rc::default(),
             filter,
             _load: None,
-            _subscriptions: vec![refilter],
+            _subscriptions: vec![refilter, toggle],
         };
         this.reload(cx);
         this
     }
 
+    /// Whether the tables shown are the database's, as far as we know: not while
+    /// they're read again, as after a change to the schema, nor once that failed.
+    pub fn is_current(&self) -> bool {
+        self.reading == Reading::Done
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.reading == Reading::Tables
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.schemas = None;
+        self.reading = Reading::Tables;
+        // Only a catalog is worth keeping on screen, not an error.
+        self.schemas.take_if(|s| s.is_err());
+        // Replacing the task drops a read under way, which may predate the change.
         let session = self.session.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
             let result = session.schema().await;
             let _ = this.update(cx, |this, cx| {
-                this.schemas = Some(result);
-                this.rebuild(cx);
+                this.reading = finish(&mut this.schemas, result);
+                if this.is_current() {
+                    this.rebuild(cx);
+                }
+                cx.emit(CatalogChanged);
+                cx.notify();
             });
         }));
+        cx.emit(CatalogChanged);
         cx.notify();
     }
 
@@ -127,12 +184,15 @@ impl SchemaTree {
         });
     }
 
-    /// Rebuilds the tree from the loaded schemas and the filter text.
+    /// Rebuilds the tree from the loaded schemas and the filter text, keeping the
+    /// selection and the rows that were open.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let Some(Ok(schemas)) = &self.schemas else {
             self.tree.update(cx, |t, cx| t.set_items(vec![], cx));
             return cx.notify();
         };
+        let toggled = &self.toggled;
+        let open = |id: &SharedString, default| toggled.get(id).copied().unwrap_or(default);
         let needle = self.filter.read(cx).value().trim().to_lowercase();
         let mut nodes = HashMap::new();
         // One schema (SQLite's "main", or only "public") needs no level of its own.
@@ -154,10 +214,10 @@ impl SchemaTree {
                         TreeItem::new(col_id, c.name.clone())
                     });
                     let mut children: Vec<TreeItem> = columns.collect();
-                    children.extend(group(&id, "Indexes", "list", &t.indexes, &mut nodes));
-                    children.extend(group(&id, "Foreign keys", "link", &t.foreign_keys, &mut nodes));
-                    children.extend(group(&id, "Triggers", "zap", &t.triggers, &mut nodes));
-                    let item = TreeItem::new(id.clone(), t.name.clone()).children(children);
+                    children.extend(group(&id, "Indexes", "list", &t.indexes, open, &mut nodes));
+                    children.extend(group(&id, "Foreign keys", "link", &t.foreign_keys, open, &mut nodes));
+                    children.extend(group(&id, "Triggers", "zap", &t.triggers, open, &mut nodes));
+                    let item = TreeItem::new(id.clone(), t.name.clone()).expanded(open(&id, false)).children(children);
                     nodes.insert(id, Node::Table { schema: schema.name.clone(), table: t.name.clone(), kind: t.kind });
                     item
                 })
@@ -165,30 +225,37 @@ impl SchemaTree {
             let functions: Vec<Object> =
                 schema.functions.iter().filter(|f| needle.is_empty() || f.name.to_lowercase().contains(&needle)).cloned().collect();
             let mut tables = tables;
-            tables.extend(group(&format!("s\u{1f}{}", schema.name), "Functions", "square-function", &functions, &mut nodes));
+            tables.extend(group(&format!("s\u{1f}{}", schema.name), "Functions", "square-function", &functions, open, &mut nodes));
             if flat {
                 top = tables;
             } else if !tables.is_empty() {
                 let id = SharedString::from(format!("s\u{1f}{}", schema.name));
                 nodes.insert(id.clone(), Node::Schema);
                 // Expand "public", and everything while filtering.
-                let expanded = !needle.is_empty() || schema.name == "public";
+                let expanded = open(&id, !needle.is_empty() || schema.name == "public");
                 top.push(TreeItem::new(id, schema.name.clone()).expanded(expanded).children(tables));
             }
         }
         self.nodes = Rc::new(nodes);
-        self.tree.update(cx, |t, cx| t.set_items(top, cx));
+        self.tree.update(cx, |t, cx| {
+            let selected = t.selected_item().map(|item| item.id.clone());
+            t.set_items(top, cx);
+            t.set_selected_index(selected.and_then(|id| t.index_of(&id)), cx);
+        });
         cx.notify();
     }
 }
 
 impl Render for SchemaTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
         let header = h_flex()
             .gap_1()
             .px_2()
             .h(px(30.))
             .child(div().flex_1().child(Input::new(&self.filter).small().appearance(false).aria_label("Filter tables").cleanable(true)))
+            // Next to a tree that's still there; without one, the tree's place says it.
+            .children((self.is_loading() && self.schemas.is_some()).then(|| div().flex_shrink_0().text_xs().text_color(muted).child("Refreshing…")))
             .child(
                 Button::new("reload-schema")
                     .ghost()
@@ -196,10 +263,13 @@ impl Render for SchemaTree {
                     .icon(IconName::RefreshCw)
                     .tooltip("Reload")
                     .accessibility_label("Reload schema")
-                    .disabled(self.schemas.is_none())
+                    .disabled(self.is_loading())
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             );
-        let muted = cx.theme().muted_foreground;
+        let failure = match (&self.reading, &self.schemas) {
+            (Reading::Failed(e), Some(Ok(_))) => Some(format!("Couldn't refresh the schema, so this may be out of date: {e}")),
+            _ => None,
+        };
         let body = match &self.schemas {
             None => div().p_3().text_color(muted).child("Loading…").into_any_element(),
             Some(Err(e)) => div().p_3().text_color(cx.theme().danger).child(format!("Couldn't load the schema: {e}")).into_any_element(),
@@ -268,6 +338,29 @@ impl Render for SchemaTree {
                 .into_any_element()
             }
         };
-        v_flex().size_full().text_sm().child(header).child(div().pt_1().flex_1().min_h_0().child(body))
+        v_flex().size_full().text_sm().child(header)
+            .children(failure.map(|e| div().px_3().py_1().text_xs().text_color(cx.theme().danger).child(e)))
+            .child(div().pt_1().flex_1().min_h_0().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Reading, Schema, finish};
+
+    fn catalog(schema: &str) -> Vec<Schema> {
+        vec![Schema { name: schema.into(), tables: vec![], functions: vec![] }]
+    }
+
+    #[test]
+    fn a_failed_reload_keeps_the_catalog_and_says_so() {
+        let mut shown = None;
+        assert_eq!(finish(&mut shown, Err("no route".into())), Reading::Failed("no route".into()));
+        assert_eq!(shown, Some(Err("no route".into())), "nothing better to show");
+        assert_eq!(finish(&mut shown, Ok(catalog("old"))), Reading::Done);
+        assert_eq!(finish(&mut shown, Err("dropped".into())), Reading::Failed("dropped".into()));
+        assert_eq!(shown, Some(Ok(catalog("old"))));
+        assert_eq!(finish(&mut shown, Ok(catalog("new"))), Reading::Done);
+        assert_eq!(shown, Some(Ok(catalog("new"))));
     }
 }

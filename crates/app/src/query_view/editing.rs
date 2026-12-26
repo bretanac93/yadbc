@@ -12,12 +12,48 @@ pub(super) struct Staged {
 }
 
 impl QueryView {
-    /// The primary key of a plain table, from the sidebar's schema; `None` if it has none.
+    /// The primary key of a plain table, from the sidebar's schema; `None` if it has
+    /// none, or while that may be out of date: an edit saved by a key that's no
+    /// longer one could change other rows too.
     pub(super) fn primary_key(&self, schema: &str, table: &str, cx: &App) -> Option<Vec<String>> {
-        let schemas = self.sidebar.read(cx).schemas.as_ref()?.as_ref().ok()?;
+        let sidebar = self.sidebar.read(cx);
+        let schemas = sidebar.schemas.as_ref().filter(|_| sidebar.is_current())?.as_ref().ok()?;
         let t = schemas.iter().find(|s| s.name == schema)?.tables.iter().find(|t| t.name == table)?;
         let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
         (t.kind == TableKind::Table && !pk.is_empty()).then_some(pk)
+    }
+
+    /// Why the browsed table, which has no primary key to edit by, is read-only.
+    pub(super) fn why_read_only(&self, cx: &App) -> &'static str {
+        let sidebar = self.sidebar.read(cx);
+        if self.session.is_read_only() {
+            "Read-only connection"
+        } else if sidebar.is_loading() {
+            "Checking for a primary key…"
+        } else if !sidebar.is_current() {
+            "Read-only: couldn't check for a primary key"
+        } else {
+            "Read-only: no primary key"
+        }
+    }
+
+    /// Takes the browsed table's keys anew once the sidebar has read them again.
+    pub(super) fn follow_catalog(&mut self, cx: &mut Context<Self>) {
+        cx.notify(); // whether it's current shows too
+        let Some(Browse { schema, table, .. }) = self.browsing.as_ref().map(|b| b.browse.clone()) else { return };
+        if !self.sidebar.read(cx).is_current() {
+            return;
+        }
+        let pk = if self.session.is_read_only() { None } else { self.primary_key(&schema, &table, cx) };
+        let key_columns = self.key_columns(&schema, &table, cx);
+        if let Some(b) = self.browsing.as_mut().filter(|b| b.pk != pk) {
+            // The SQL under review finds rows by the old key.
+            (b.pk, b.review) = (pk, None);
+        }
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().key_columns = key_columns;
+            cx.notify();
+        });
     }
 
     pub(super) fn has_changes(&self, cx: &App) -> bool {
@@ -144,7 +180,13 @@ impl QueryView {
     /// are none, or with a note in the status bar if they can't be saved.
     pub(super) fn staged(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Staged> {
         self.keep_open_edit(window, cx);
-        let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else { return None };
+        let Some(Browsing { browse, pk: Some(pk), .. }) = &self.browsing else {
+            if self.has_changes(cx) {
+                self.notice = Some(Err("Can't save: the table no longer has a primary key to find the rows by.".into()));
+                cx.notify();
+            }
+            return None;
+        };
         let grid = self.table.read(cx).delegate();
         match grid.changes.to_changes(&grid.rs, pk) {
             Ok(changes) if changes.is_empty() => None,
@@ -167,6 +209,12 @@ impl QueryView {
         self.confirm = None;
         if self.tx.busy.is_some() || self.must_wait(cx) {
             return;
+        }
+        // The change that has the catalog read again may be to this table's key.
+        let sidebar = self.sidebar.read(cx);
+        if sidebar.is_loading() && !sidebar.is_current() {
+            self.notice = Some(Err("The schema is being refreshed. Save again once it's done.".into()));
+            return cx.notify();
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
         if self.table.read(cx).delegate().changes.is_saving() {
