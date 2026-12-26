@@ -430,7 +430,7 @@ impl Pg {
             let step = Step::new();
             let result = this.limited(&turn, Some(&step.begin()), &sql).await;
             let end = if keep && result.is_ok() { step.release() } else { format!("{}; {}", step.undo(), step.release()) };
-            match turn.clock.clean_up(this.limit, client.batch_execute(&end)).await {
+            match turn.clock.clean_up(this.limit, &this.interrupt(), client.batch_execute(&end)).await {
                 Some(ended) => result.and_then(|messages| ended.map(|()| messages).map_err(pg_err)),
                 None => Err(turn.failure(close(client, &this.link).await, false)),
             }
@@ -591,7 +591,7 @@ impl Pg {
                 this.types.listen(false);
                 drop(watch);
                 this_turn.end().await;
-                if began && this_turn.clock.clean_up(this.limit, client.batch_execute("rollback")).await.is_none() {
+                if began && this_turn.clock.clean_up(this.limit, &this.interrupt(), client.batch_execute("rollback")).await.is_none() {
                     close(client, &this.link).await;
                 }
                 if masking.is_some_and(|m| m.pending || m.read.changes_schema()) {

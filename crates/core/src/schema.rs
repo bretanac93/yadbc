@@ -95,6 +95,22 @@ impl Session {
         }
         Ok(schemas)
     }
+
+    /// Like [`Session::schema`], on a new connection if this one turns out to be
+    /// closed. Returns the session to use from then on.
+    pub async fn schema_again(self) -> (Session, Result<Vec<Schema>, String>) {
+        let result = self.schema().await;
+        if result.is_ok() || !self.is_closed() {
+            return (self, result);
+        }
+        match self.fork().await {
+            Ok(new) => {
+                let result = new.schema().await;
+                (new, result)
+            }
+            Err(e) => (self, Err(e)),
+        }
+    }
 }
 
 /// Runs a query to the end and keeps every row.
@@ -388,6 +404,24 @@ mod tests {
         let fk = lines.foreign_keys[0].definition.clone();
         RT.block_on(collect(session.query(format!("alter table yadbc_m.lines drop foreign key lines_ibfk_1; {fk}")))).unwrap();
         RT.block_on(collect(session.query("drop database yadbc_m".into()))).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_connection_is_replaced() {
+        let check = |session: Session, id: &str, kill: &str| {
+            let other = RT.block_on(session.fork()).unwrap();
+            let pid = RT.block_on(collect(session.query(id.into()))).unwrap().get(0, 0).unwrap().to_string();
+            RT.block_on(collect(other.query(kill.replace("{}", &pid)))).unwrap();
+            let (session, schemas) = RT.block_on(session.schema_again());
+            assert!(schemas.is_ok(), "{:?}", schemas.err());
+            assert!(!session.is_closed());
+        };
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            check(Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap()), "select pg_backend_pid()", "select pg_terminate_backend({})");
+        }
+        if let Some(my) = crate::tests::mysql() {
+            check(Session::Mysql(my), "select connection_id()", "kill {}");
+        }
     }
 
     #[test]
