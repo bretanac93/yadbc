@@ -12,8 +12,23 @@ use crate::query::{Interrupt, RT, Turn};
 /// How often a run that's over its limit is told to stop: an interrupt that
 /// comes between two statements stops neither.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 1000 });
-/// How many times, before the connection is given up on.
-const TRIES: u32 = if cfg!(test) { 5 } else { 30 };
+/// How many times, before the connection is given up on. Longer than reading the
+/// masked tables again takes, which a canceled run waits for.
+const TRIES: u32 = if cfg!(test) { 15 } else { 30 };
+
+/// How long one address of a server may take to accept a connection: enough for
+/// several lost packets on a slow VPN.
+pub(crate) const REACH_WITHIN: Duration = Duration::from_secs(15);
+/// How long a connection may be silent before the server's computer is asked if
+/// it's still there. It answers by itself, however long a query takes, and the
+/// question also keeps NATs and firewalls from forgetting the connection.
+pub(crate) const PROBE_AFTER: Duration = Duration::from_secs(30);
+/// How long that computer may leave data or questions unanswered before the
+/// connection is dead. Long enough for a VPN or Wi-Fi to come back, since an
+/// open transaction is lost with it. It never cuts off a running query, only one
+/// too big for the network's buffers that nobody reads for that long: Postgres
+/// reads it all first, but a pooler without a free connection may not.
+pub(crate) const DEAD_AFTER: Duration = Duration::from_secs(60);
 
 /// The time a run has waited for the database.
 #[derive(Default)]
@@ -89,12 +104,24 @@ impl Clock {
 
     /// Waits for `work`, which undoes a run or asks what it left. None if the
     /// database doesn't answer: then close the connection. Without a limit on
-    /// runs there's none here either.
-    pub(crate) async fn clean_up<T>(&self, limit: Option<Duration>, work: impl Future<Output = T>) -> Option<T> {
-        if limit.is_none() {
-            return Some(work.await);
-        }
-        let result = tokio::time::timeout(AGAIN * TRIES, work).await.ok();
+    /// runs there's none here either, until the person cancels.
+    pub(crate) async fn clean_up<T>(&self, limit: Option<Duration>, interrupt: &Interrupt, work: impl Future<Output = T>) -> Option<T> {
+        use futures_util::future::{Either, select};
+        let too_long = async {
+            if limit.is_none() {
+                while !self.time().canceled {
+                    self.canceled.notified().await;
+                }
+            }
+            tokio::time::sleep(AGAIN * TRIES).await;
+            if limit.is_none() {
+                interrupt.finished().await;
+            }
+        };
+        let result = match select(pin!(work), pin!(too_long)).await {
+            Either::Left((result, _)) => Some(result),
+            Either::Right(_) => None,
+        };
         if result.is_none() {
             let mut time = self.time();
             time.late = Some(match time.late {
@@ -141,16 +168,16 @@ impl Drop for Watch {
 
 /// Starts the clock of the run that has its `turn` now, and stops the run once
 /// it has waited for `limit`, or was canceled: if the database doesn't stop,
-/// its connection is closed.
-pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<Duration>) -> Option<Watch> {
-    let limit = limit?;
+/// its connection is closed. Without a limit, a canceled run that the database
+/// says it's still undoing gets the time it needs.
+pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<Duration>) -> Watch {
     let (turn, interrupt) = (turn.clone(), interrupt.clone());
     turn.clock.time().since = Some(Instant::now());
-    Some(Watch(RT.spawn(async move {
+    Watch(RT.spawn(async move {
         let canceled = loop {
             let (left, runs, canceled) = {
                 let time = turn.clock.time();
-                (limit.saturating_sub(time.used(Instant::now())), time.runs(), time.canceled)
+                (limit.map_or(Duration::MAX, |limit| limit.saturating_sub(time.used(Instant::now()))), time.runs(), time.canceled)
             };
             let wait = match left.is_zero() {
                 _ if canceled => break true,
@@ -164,7 +191,8 @@ pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<
             };
             let _ = tokio::time::timeout(wait, turn.clock.canceled.notified()).await;
         };
-        if !canceled {
+        let limit_passed = limit.filter(|_| !canceled);
+        if let Some(limit) = limit_passed {
             turn.clock.time().late = Some(Late::Stopped(limit));
         }
         for tries in 1.. {
@@ -174,10 +202,13 @@ pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<
                 break;
             }
         }
-        turn.clock.time().late = Some(Late::GivenUp((!canceled).then_some(limit)));
+        if limit.is_none() {
+            interrupt.finished().await;
+        }
+        turn.clock.time().late = Some(Late::GivenUp(limit_passed));
         interrupt.give_up();
         turn.clock.given_up.notify_one();
-    })))
+    }))
 }
 
 /// Stops a late run the way a cancel does. It isn't marked as canceled, so the
@@ -214,11 +245,11 @@ mod tests {
 
     /// A run that nothing answers: `during` gets its turn, and the end is why it
     /// was given up on, or None if it wasn't within `wait`.
-    fn unanswered(limit: Duration, wait: Duration, during: impl FnOnce(&Turn)) -> Option<Late> {
+    fn unanswered(limit: Option<Duration>, wait: Duration, during: impl FnOnce(&Turn)) -> Option<Late> {
         RT.block_on(async {
             let turn = Arc::<Turn>::default();
             let _held = turn.wait(&Arc::new(tokio::sync::Mutex::new(()))).await.unwrap();
-            let _watch = watch(&turn, &Arc::new(Interrupt::None), Some(limit));
+            let _watch = watch(&turn, &Arc::new(Interrupt::None), limit);
             during(&turn);
             let run = turn.clock.unless_given_up(std::future::pending::<()>());
             tokio::time::timeout(wait, run).await.ok().and_then(|_| turn.clock.late(false))
@@ -227,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_cancel_that_gets_nowhere_ends_too() {
-        let (long, soon) = (Duration::from_secs(600), Duration::from_millis(100));
+        let (long, soon) = (Some(Duration::from_secs(600)), Some(Duration::from_millis(100)));
         let (short, enough) = (Duration::from_millis(500), AGAIN * (TRIES + 2));
         let cancel = |turn: &Turn| {
             turn.stop();
@@ -240,7 +271,10 @@ mod tests {
         };
         std::thread::scope(|s| {
             s.spawn(|| assert_eq!(unanswered(long, enough, cancel), Some(Late::GivenUp(None)), "without waiting for the limit"));
-            s.spawn(|| assert_eq!(unanswered(soon, enough, |_| {}), Some(Late::GivenUp(Some(soon)))));
+            s.spawn(|| assert_eq!(unanswered(None, enough, cancel), Some(Late::GivenUp(None)), "without a limit too"));
+            s.spawn(|| assert_eq!(unanswered(None, enough, |_| {}), None, "nobody asked for it to end"));
+            s.spawn(|| assert_eq!(unanswered(None, enough, Turn::stop), None, "nor here"));
+            s.spawn(|| assert_eq!(unanswered(soon, enough, |_| {}), Some(Late::GivenUp(soon))));
             // Left to finish on purpose, until it's canceled after all.
             s.spawn(|| assert_eq!(unanswered(soon, enough, Turn::stop), None));
             s.spawn(|| assert_eq!(unanswered(soon, enough, later), Some(Late::GivenUp(None))));
@@ -529,6 +563,8 @@ mod tests {
         enum During {
             Query,
             Canceled,
+            /// Without a time limit.
+            CanceledFree,
             Save,
             /// Before its savepoint.
             SaveStart,
@@ -538,12 +574,16 @@ mod tests {
             Check,
         }
         let mysql = matches!(direct, Session::Mysql(_));
-        let all = [During::Query, During::Canceled, During::Save, During::SaveStart, During::Undo, During::Check];
+        let all = [During::Query, During::Canceled, During::CanceledFree, During::Save, During::SaveStart, During::Undo, During::Check];
         let ends = &|id: usize, during: During| {
             let proxy = Proxy::to(url);
             // Only a cancel ends it before the limit.
-            let limit = if during == During::Canceled { Duration::from_secs(600) } else { LIMIT };
-            let session = proxy.connect(direct).with_timeout(Some(limit));
+            let limit = match during {
+                During::Canceled => Some(Duration::from_secs(600)),
+                During::CanceledFree => None,
+                _ => Some(LIMIT),
+            };
+            let session = proxy.connect(direct).with_timeout(limit);
             run(&session, &format!("begin; insert into {t} (id) values ({id})")).unwrap();
             let freeze = || proxy.frozen.store(true, Ordering::Relaxed);
             *proxy.freeze_at.lock().unwrap() = match during {
@@ -555,11 +595,11 @@ mod tests {
             let error = match during {
                 During::Check => RT.block_on(collect(session.query(slow.into()))).err(),
                 During::Undo => RT.block_on(session.apply(vec![slow.into()])).err(),
-                During::Query | During::Canceled => {
+                During::Query | During::Canceled | During::CanceledFree => {
                     let query = session.query(slow.into());
                     std::thread::sleep(LIMIT / 2);
                     freeze();
-                    if during == During::Canceled {
+                    if during != During::Query {
                         query.cancel();
                     }
                     RT.block_on(collect(query)).err()
@@ -592,7 +632,7 @@ mod tests {
             }
         };
         std::thread::scope(|s| {
-            for (id, during) in all.into_iter().take(if mysql { 6 } else { 5 }).enumerate() {
+            for (id, during) in all.into_iter().take(if mysql { 7 } else { 6 }).enumerate() {
                 s.spawn(move || ends(id, during));
             }
         });

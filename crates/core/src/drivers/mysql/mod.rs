@@ -4,6 +4,7 @@ pub(crate) mod explain;
 pub(crate) mod schema;
 pub(crate) mod structure;
 
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -17,6 +18,7 @@ use crate::check::CheckError;
 use crate::connections::{ServerSettings, SslMode};
 use crate::mask::{self, Catalog, Known, Masks, Name, Rule, Statement};
 use crate::query::{Interrupt, Owner, Query, RT, Sink, Stopper, Turn};
+use crate::timeout::{PROBE_AFTER, REACH_WITHIN};
 use crate::tls::Trust;
 use crate::transaction::{CANCELED, Step, Tracker, Transaction, TxState};
 use crate::{auth, ssh, timeout};
@@ -169,7 +171,7 @@ impl Mysql {
 
     async fn connect(opts: Opts, tunnel: Option<Arc<ssh::Tunnel>>) -> Result<Mysql, String> {
         let task = RT.spawn(async move {
-            let conn = Conn::new(opts.clone()).await.map_err(err)?;
+            let conn = log_in(&opts).await.map_err(err)?;
             let tx = Tracker::default();
             // The server may start connections with auto-commit off.
             track(&tx, &conn);
@@ -383,7 +385,7 @@ impl Mysql {
                 ended
             };
             // A commit has no limit.
-            let ended = if keep && !joins { Some(finish.await) } else { turn.clock.clean_up(this.limit, finish).await };
+            let ended = if keep && !joins { Some(finish.await) } else { turn.clock.clean_up(this.limit, &this.interrupt(), finish).await };
             let Some(ended) = ended else {
                 this.close(&mut slot);
                 return Err(failure(gone()));
@@ -563,7 +565,7 @@ impl Mysql {
                         track(&this.tx, conn);
                     }
                 };
-                let answered = this_turn.clock.clean_up(this.limit, clean_up).await.is_some();
+                let answered = this_turn.clock.clean_up(this.limit, &this.interrupt(), clean_up).await.is_some();
                 if !answered {
                     this.close(&mut slot);
                 }
@@ -716,11 +718,56 @@ pub(crate) fn cancel(opts: Opts, id: u32) -> tokio::task::JoinHandle<()> {
     tell(opts, format!("kill query {id}"), None)
 }
 
+/// Whether the server is still at what connection `id` ran, which it has been
+/// told to stop. No if it can't say: the connection is as good as lost then.
+pub(crate) async fn is_busy(opts: &Opts, id: u32) -> bool {
+    const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+    let ask = async {
+        let mut conn = log_in(opts).await?;
+        let command: Option<String> = conn.query_first(format!("select command from information_schema.processlist where id = {id}")).await?;
+        conn.disconnect().await?;
+        Ok::<_, mysql_async::Error>(command.is_some_and(|c| c != "Sleep"))
+    };
+    matches!(tokio::time::timeout(ANSWER_WITHIN, ask).await, Ok(Ok(true)))
+}
+
+/// Connects, trying the host's addresses in turn. mysql_async has no connect
+/// timeout, and a login may rightly take long (a name lookup on the server, a
+/// second factor), so an address is only given up on if it doesn't even accept
+/// connections.
+async fn log_in(opts: &Opts) -> mysql_async::Result<Conn> {
+    use futures_util::future::{Either, select};
+    const LONG: Duration = Duration::from_secs(5);
+    // The rest of the keepalive settings are the system's.
+    let keepalive = opts.tcp_keepalive().unwrap_or(PROBE_AFTER);
+    let options = || OptsBuilder::from_opts(opts.clone()).tcp_keepalive(Some(keepalive));
+    if opts.socket().is_some() {
+        return Conn::new(options()).await;
+    }
+    let addresses: Vec<_> = tokio::net::lookup_host((opts.ip_or_hostname(), opts.tcp_port())).await?.collect();
+    let mut failed = gone();
+    for address in &addresses {
+        let options = if addresses.len() > 1 { options().resolved_ips(Some(vec![address.ip()])) } else { options() };
+        let unreachable = async {
+            tokio::time::sleep(LONG).await;
+            if let Ok(Ok(_)) = tokio::time::timeout(REACH_WITHIN - LONG, tokio::net::TcpStream::connect(address)).await {
+                std::future::pending::<()>().await;
+            }
+        };
+        failed = match select(Conn::new(options), pin!(unreachable)).await {
+            Either::Left((Err(e @ mysql_async::Error::Io(_)), _)) => e,
+            Either::Left((result, _)) => return result,
+            Either::Right(_) => std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out").into(),
+        };
+    }
+    Err(failed)
+}
+
 /// Runs `sql` on a connection of its own, keeping `tunnel` open until it has.
 fn tell(opts: Opts, sql: String, tunnel: Option<Arc<ssh::Tunnel>>) -> tokio::task::JoinHandle<()> {
     RT.spawn(async move {
         let _tunnel = tunnel;
-        if let Ok(mut conn) = Conn::new(opts).await {
+        if let Ok(mut conn) = log_in(&opts).await {
             let _ = conn.query_drop(sql).await;
             let _ = conn.disconnect().await;
         }
@@ -810,6 +857,21 @@ mod tests {
         let rs = RT.block_on(crate::schema::collect(my.query("select count(*) from yadbc_stop".into()))).unwrap();
         assert_eq!(rs.get(0, 0), Some("0"));
         RT.block_on(my.execute_atomically("drop table yadbc_stop".into(), Transaction::default())).unwrap();
+    }
+
+    #[test]
+    fn a_server_still_at_it_is_busy() {
+        let Some(my) = crate::tests::mysql() else { return };
+        let busy = || RT.block_on(is_busy(&my.opts, my.id));
+        assert!(!busy(), "idle");
+        let query = my.query("select sleep(3)".into());
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(busy());
+        assert!(!RT.block_on(is_busy(&my.opts, u32::MAX)), "no such connection");
+        RT.block_on(crate::schema::collect(query)).unwrap();
+        // Nothing listens there.
+        let nowhere = OptsBuilder::from_opts(my.opts.clone()).tcp_port(1).into();
+        assert!(!RT.block_on(is_busy(&nowhere, my.id)));
     }
 
     #[test]
