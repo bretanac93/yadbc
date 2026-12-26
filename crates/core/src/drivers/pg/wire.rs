@@ -17,6 +17,7 @@ use tokio_postgres::config::{SslMode, SslNegotiation};
 use tokio_postgres::types::{Kind, Type};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
 
+use crate::timeout::{DEAD_AFTER, PROBE_AFTER, REACH_WITHIN};
 use crate::tls::Tls;
 use crate::transaction::{Tracker, TxState};
 
@@ -219,7 +220,10 @@ impl Connector {
     }
 }
 
-/// `config`, set to leave TLS to a [`Connector`].
+/// `config`, set to leave TLS to a [`Connector`], and to notice a server that
+/// can't be reached, now or later, unless it already says how. The connect
+/// timeout is for each address. Only Linux has the user timeout; elsewhere the
+/// system decides how long sent data may go unanswered.
 pub(super) fn config(config: &tokio_postgres::Config) -> tokio_postgres::Config {
     let mut config = config.clone();
     if config.get_hosts().is_empty() {
@@ -227,6 +231,16 @@ pub(super) fn config(config: &tokio_postgres::Config) -> tokio_postgres::Config 
         for addr in config.get_hostaddrs().to_vec() {
             config.host(addr.to_string());
         }
+    }
+    if config.get_connect_timeout().is_none() {
+        config.connect_timeout(REACH_WITHIN);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(DEAD_AFTER);
+    }
+    if config.get_keepalives_interval().is_none() && config.get_keepalives_retries().is_none() {
+        // The probes fill the rest of `DEAD_AFTER`.
+        config.keepalives_idle(PROBE_AFTER).keepalives_interval((DEAD_AFTER - PROBE_AFTER) / 3).keepalives_retries(3);
     }
     config.ssl_mode(SslMode::Require).ssl_negotiation(SslNegotiation::Direct);
     config
@@ -301,6 +315,8 @@ pub(super) async fn connect_unix(path: &std::path::Path, notes: Notes) -> io::Re
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn message(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -316,6 +332,17 @@ mod tests {
         assert!(!connect(&format!("{socket} sslmode=prefer")).contains("TLS"), "it tries the socket");
         assert!(unix_socket(&socket.parse().unwrap()).is_some());
         assert!(unix_socket(&format!("{socket} hostaddr=127.0.0.1").parse().unwrap()).is_none(), "the address wins");
+    }
+
+    #[test]
+    fn a_url_keeps_its_own_timeouts() {
+        let of = |url: &str| {
+            let c = config(&url.parse().unwrap());
+            (c.get_connect_timeout().copied(), c.get_tcp_user_timeout().copied(), c.get_keepalives_idle())
+        };
+        let s = Duration::from_secs;
+        assert_eq!(of("host=x connect_timeout=3 tcp_user_timeout=4000 keepalives_idle=5 keepalives_interval=6"), (Some(s(3)), Some(s(4)), s(5)));
+        assert_eq!(of("host=x"), (Some(REACH_WITHIN), Some(DEAD_AFTER), PROBE_AFTER));
     }
 
     #[test]
