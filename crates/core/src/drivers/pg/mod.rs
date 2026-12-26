@@ -61,6 +61,8 @@ pub struct Pg {
     config: Arc<tokio_postgres::Config>,
     /// The SSH forwarding the connections go through, kept open while any use it.
     tunnel: Option<Arc<ssh::Tunnel>>,
+    /// Run for the password of each later connection (new tabs): tokens such as
+    /// cloud IAM ones expire, so the first one can't be reused.
     password_command: Option<String>,
     /// Held by whatever is using the connection, so nothing runs in between.
     turn: Arc<tokio::sync::Mutex<()>>,
@@ -148,11 +150,7 @@ impl Pg {
             config.options(READ_ONLY);
         }
         let password = match &s.password_command {
-            Some(command) => {
-                let command = command.clone();
-                let run = crate::query::RT.spawn_blocking(move || crate::auth::run_password_command(&command));
-                Some(run.await.map_err(|e| e.to_string())??)
-            }
+            Some(command) => Some(auth::password_from(command).await?),
             None => password.or_else(|| {
                 let database = if s.database.is_empty() { &s.user } else { &s.database };
                 crate::auth::pgpass(&crate::auth::pgpass_path(), &s.host, s.port, database, &s.user)
@@ -169,19 +167,20 @@ impl Pg {
             }
             None => Pg::connect_tls(config.port(s.port).clone(), &s.trust, client).await,
         };
-        let pg = pg.map_err(|e| match e.contains("password missing") {
+        let mut pg = pg.map_err(|e| match e.contains("password missing") {
             true => format!("The server wants a password. Enter it, or add a line for it to {} (readable only by you).", crate::auth::pgpass_path().display()),
             false => e,
         })?;
-        Ok(pg.with_password_command(s.password_command.clone()))
+        pg.password_command = s.password_command.clone();
+        Ok(pg)
     }
 
-    /// Whether the server refuses this connection's writes, see [`Pg::open`].
     /// The database connected to; Postgres defaults it to the user's name.
     pub fn database(&self) -> String {
         self.config.get_dbname().or(self.config.get_user()).unwrap_or("postgres").to_string()
     }
 
+    /// Whether the server refuses this connection's writes, see [`Pg::open`].
     pub fn is_read_only(&self) -> bool {
         self.config.get_options() == Some(READ_ONLY)
     }
@@ -195,13 +194,6 @@ impl Pg {
     /// Like [`Pg::connect`], presenting `client` when the server asks for a certificate.
     pub async fn connect_tls(config: tokio_postgres::Config, trust: &Trust, client: Option<&ClientCert>) -> Result<Pg, String> {
         Self::connect_with(Arc::new(config), tls(trust, client)?, None).await
-    }
-
-    /// Runs `command` for the password of each later connection (new tabs): tokens
-    /// such as cloud IAM ones expire, so the first one can't be reused.
-    pub fn with_password_command(mut self, command: Option<String>) -> Self {
-        self.password_command = command;
-        self
     }
 
     /// Marks the columns `rules` cover as masked in every result, here and on
@@ -303,9 +295,7 @@ impl Pg {
     async fn connect_again(&self, database: Option<&str>) -> Result<Pg, String> {
         let mut config = (*self.config).clone();
         if let Some(command) = &self.password_command {
-            let command = command.clone();
-            let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
-            config.password(password);
+            config.password(auth::password_from(command).await?);
         }
         if let Some(database) = database {
             config.dbname(database);

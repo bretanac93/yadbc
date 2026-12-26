@@ -43,10 +43,6 @@ pub async fn structure(session: &Session, schema: &str, table: &str) -> Result<S
     }
 }
 
-pub(crate) fn lit(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 /// Every row of `sql`'s result, NULL as `None`.
 pub(crate) async fn rows(session: &Session, sql: String) -> Result<Vec<Vec<Option<String>>>, String> {
     let rs = collect(session.query(sql)).await?;
@@ -104,8 +100,7 @@ mod tests {
         assert!(RT.block_on(structure(&session, "main", "nope")).is_err());
     }
 
-    /// YADBC_TEST_PG: the DDL recreates the table as it was.
-    /// YADBC_TEST_MYSQL.
+    /// YADBC_TEST_MYSQL: the DDL recreates the table as it was.
     #[test]
     fn mysql_structure_round_trips() {
         let Some(my) = crate::tests::mysql() else { return };

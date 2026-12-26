@@ -1,6 +1,6 @@
 //! Vim keys for the SQL editor. [`Vim`] is only the logic: keys in, an [`Action`]
 //! on plain text and byte offsets out, so it's testable without a window. The
-//! query view applies the actions; the on/off setting is at the end.
+//! query view applies the actions; the on/off setting is in `app.rs`.
 //!
 //! Covered: normal, insert, visual and visual line modes; counts; h j k l w b e
 //! 0 ^ $ gg G f t F T; d c y with motions, iw aw and quote/bracket text objects;
@@ -595,6 +595,5 @@ mod tests {
         assert_eq!(run("|İİ É abc", "/ é enter"), "İİ |É abc");
         assert_eq!(run("|ab ab", "/ x escape"), "|ab ab");
         assert_eq!(run("|ab xb", "/ x y backspace enter"), "ab |xb");
-        assert_eq!(Vim::default().key("ctrl-enter", "ab", 0), Action::Pass);
     }
 }

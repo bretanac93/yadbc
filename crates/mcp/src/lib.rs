@@ -269,7 +269,8 @@ impl Server {
         let state = if handoff::app_running(&inbox) {
             "It's pending in yadbc under Proposals"
         } else {
-            match handoff::app_program().map(|app| start(&app)) {
+            // On its own, so it outlives this server and the client that started it.
+            match handoff::app_program().map(|app| yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))) {
                 Some(Ok(())) => {
                     handoff::mark_alive(&inbox);
                     "yadbc started. The SQL is pending under Proposals"
@@ -548,12 +549,6 @@ fn client_label(name: &str) -> String {
         other => return one_line(other, 64),
     }
     .to_string()
-}
-
-/// Starts the app on its own, so it outlives this server and the client
-/// that started it.
-fn start(app: &std::path::Path) -> std::io::Result<()> {
-    yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))
 }
 
 /// Sent once, when the client connects, so it can't say what each connection

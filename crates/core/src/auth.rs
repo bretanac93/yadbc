@@ -15,11 +15,17 @@ type Run = OnceLock<Result<String, String>>;
 /// The commands running now. Weak, so a password lasts only as long as someone waits for it.
 static RUNNING: LazyLock<Mutex<HashMap<String, Weak<Run>>>> = LazyLock::new(Mutex::default);
 
+/// The password `command` gives, see [`run_password_command`]. Awaitable from any executor.
+pub(crate) async fn password_from(command: &str) -> Result<String, String> {
+    let command = command.to_string();
+    crate::query::RT.spawn_blocking(move || run_password_command(&command)).await.map_err(|e| e.to_string())?
+}
+
 /// Runs `command` in the shell; its standard output, without the trailing newline, is the password.
 /// Callers that ask while it runs share that run: tabs connecting together ask for one
 /// browser login, not one each. A later call runs it again, as tokens expire.
 /// Blocking: call off the UI thread.
-pub fn run_password_command(command: &str) -> Result<String, String> {
+fn run_password_command(command: &str) -> Result<String, String> {
     let run = {
         let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
         running.retain(|_, run| run.strong_count() > 0);

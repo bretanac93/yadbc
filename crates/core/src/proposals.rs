@@ -231,15 +231,8 @@ impl Proposals {
         Ok(added == 1)
     }
 
-    /// Pending ones first, then the decided, each newest first.
-    ///
-    /// # Errors
-    /// When the file can't be read.
-    pub fn list(&self) -> rusqlite::Result<Vec<Proposal>> {
-        list(&self.db.lock().unwrap())
-    }
-
     /// The list and its version, unless it's still the version `seen`.
+    /// Pending ones first, then the decided, each newest first.
     ///
     /// # Errors
     /// When the file can't be read.
@@ -316,6 +309,10 @@ mod tests {
         dir
     }
 
+    fn list(store: &Proposals) -> Vec<Proposal> {
+        store.changed(None).unwrap().unwrap().1
+    }
+
     fn shop() -> Connection {
         let server = ServerSettings { host: "db".into(), user: "app".into(), ..ServerSettings::default() };
         Connection { id: "c1".into(), read_only: true, ..Connection::new("shop".into(), Kind::Postgres(server)) }
@@ -333,7 +330,7 @@ mod tests {
         let store = Proposals::open(&path).unwrap();
         assert!(store.add("1", &note("delete from t")).unwrap());
         assert!(!store.add("1", &note("delete from t")).unwrap(), "the same note again");
-        let p = store.list().unwrap().remove(0);
+        let p = list(&store).remove(0);
 
         // Eight windows at once: one gets it.
         let won = std::thread::scope(|s| {
@@ -345,14 +342,14 @@ mod tests {
         drop(store);
         let store = Proposals::open(&path).unwrap();
         store.interrupt_unfinished().unwrap();
-        assert_eq!(store.list().unwrap()[0].state, State::Interrupted);
+        assert_eq!(list(&store)[0].state, State::Interrupted);
         for next in [State::Approved, State::Declined, State::Opened] {
             assert!(!store.advance(&p, next, None).unwrap(), "{next:?}");
         }
         // The window that was running it reports after all.
         assert!(store.advance(&p, State::Failed, Some("connection lost")).unwrap());
         assert!(!store.advance(&p, State::Approved, None).unwrap());
-        let got = store.list().unwrap().remove(0);
+        let got = list(&store).remove(0);
         assert_eq!((got.state, got.detail.as_deref(), got.sql.as_str()), (State::Failed, Some("connection lost"), "delete from t"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -363,7 +360,7 @@ mod tests {
         let store = Proposals::open(&dir.join("proposals.db")).unwrap();
         for (key, decision) in [("1", State::Declined), ("2", State::Opened)] {
             store.add(key, &note("select 1")).unwrap();
-            let p = store.list().unwrap().remove(0);
+            let p = list(&store).remove(0);
             assert!(!store.advance(&p, State::Succeeded, None).unwrap(), "a result needs an approval");
             assert!(store.advance(&p, decision, None).unwrap());
             assert!(!store.advance(&p, State::Approved, None).unwrap(), "{decision:?}");
@@ -378,12 +375,12 @@ mod tests {
         store.add("waiting", &note("select 'waiting'")).unwrap();
         for i in 0..KEEP + 5 {
             store.add(&i.to_string(), &note("select 1")).unwrap();
-            let p = store.list().unwrap().remove(0);
+            let p = list(&store).remove(0);
             store.advance(&p, State::Declined, None).unwrap();
         }
         // An older server's note has only its text.
         store.add("old", &Note { proposal: None, ..note("select 2") }).unwrap();
-        let all = store.list().unwrap();
+        let all = list(&store);
         assert_eq!(all.len() as i64, KEEP + 2);
         assert_eq!((all[0].sql.as_str(), &all[0].target), ("-- Codex\nselect 2", &None));
         assert_eq!(all[1].sql, "select 'waiting'");
@@ -397,11 +394,11 @@ mod tests {
         let path = dir.join("proposals.db");
         let store = Proposals::open(&path).unwrap();
         store.add("1", &note("select 1")).unwrap();
-        let shown = store.list().unwrap().remove(0);
+        let shown = list(&store).remove(0);
         // Another program with the file open.
         rusqlite::Connection::open(&path).unwrap().execute("update proposals set sql = 'drop table t'", []).unwrap();
         assert!(!store.advance(&shown, State::Approved, None).unwrap());
-        let now = store.list().unwrap().remove(0);
+        let now = list(&store).remove(0);
         assert_eq!((now.state, now.sql.as_str()), (State::Pending, "drop table t"));
         assert!(store.advance(&now, State::Approved, None).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
@@ -438,7 +435,7 @@ mod tests {
         // The last place goes to a note the app hasn't taken in yet.
         handoff::send(&inbox, &note("select 1")).unwrap();
         assert!(room(&inbox, &path, "select 1").unwrap_err().contains("Ask the person"));
-        store.advance(&store.list().unwrap()[0], State::Declined, None).unwrap();
+        store.advance(&list(&store)[0], State::Declined, None).unwrap();
         assert_eq!(room(&inbox, &path, "select 1"), Ok(()));
         let _ = std::fs::remove_dir_all(&dir);
     }

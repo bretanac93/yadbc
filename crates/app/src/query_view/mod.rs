@@ -641,7 +641,7 @@ impl QueryView {
         let stopper = Arc::new(session.stopper());
         self.explaining = Some(stopper.clone());
         self.plan = Load::Loading(cx.spawn(async move |this, cx| {
-            let plan = yadbc_core::explain::explain_with(&session, &sql, &stopper).await;
+            let plan = yadbc_core::explain::explain(&session, &sql, &stopper).await;
             let _ = this.update(cx, |this, cx| {
                 this.plan = Load::Ready(plan);
                 cx.notify();
@@ -952,7 +952,6 @@ impl QueryView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// Underlines the word the error points at.
     /// Once typing pauses, has the database check the statement under the
     /// cursor and underlines what it finds wrong.
     fn schedule_check(&mut self, cx: &mut Context<Self>) {
@@ -995,6 +994,7 @@ impl QueryView {
         }));
     }
 
+    /// Underlines the word the error points at.
     fn mark_error(&mut self, at: usize, message: String, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| {
             let text = e.text().clone();

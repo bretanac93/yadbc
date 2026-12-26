@@ -194,7 +194,7 @@ impl ConnectionsView {
             _subscriptions: subscriptions,
         };
         match this.saved.connections.first().map(|c| c.id.clone()) {
-            Some(id) => this.select(id, window, cx),
+            Some(id) => this.load(id, false, window, cx),
             None => this.edit_new(None, window, cx),
         }
         this
@@ -257,10 +257,6 @@ impl ConnectionsView {
             input.set_value(imported.password, window, cx);
         });
         self.set_status(Ok("Review the imported connection before saving or connecting.".into()), cx);
-    }
-
-    fn select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.load(id, false, window, cx);
     }
 
     /// Selects a saved connection and connects to it, unless one is already connecting.
@@ -552,13 +548,12 @@ impl ConnectionsView {
 
     fn render_connection(&self, conn: &Connection, cx: &mut Context<Self>) -> AnyElement {
         let id = conn.id.clone();
-        let detail = match (&conn.kind, conn.kind.server()) {
-            (_, Some(s)) => match &s.ssh {
+        let detail = match &conn.kind {
+            Kind::Postgres(s) | Kind::Mysql(s) => match &s.ssh {
                 Some(ssh) => format!("{} · {}:{} via {}", conn.kind.label(), s.host, s.port, ssh.host),
                 None => format!("{} · {}:{}", conn.kind.label(), s.host, s.port),
             },
-            (Kind::Sqlite { path }, None) => format!("SQLite · {path}"),
-            (_, None) => conn.kind.label().to_string(),
+            Kind::Sqlite { path } => format!("SQLite · {path}"),
         };
         // The group is in the name people hear, so "local" in two projects can be told apart.
         let label = match self.saved.group_of(conn) {
@@ -568,7 +563,7 @@ impl ConnectionsView {
         ListItem::new(SharedString::from(format!("conn-{}", conn.id)))
             .accessibility_label(label)
             .selected(self.selected.as_deref() == Some(conn.id.as_str()))
-            .on_click(cx.listener(move |this, _, window, cx| this.select(id.clone(), window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.load(id.clone(), false, window, cx)))
             .child(
                 v_flex()
                     .overflow_hidden()

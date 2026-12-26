@@ -159,16 +159,8 @@ pub(super) fn column(t: &str, i: usize) -> usize {
 
 /// The same column `n` lines down (or on the last line).
 pub(super) fn down(t: &str, i: usize, n: usize) -> usize {
-    let col = column(t, i);
-    let mut ls = line_start(t, i);
-    for _ in 0..n {
-        let end = line_end(t, ls);
-        if end == t.len() {
-            break;
-        }
-        ls = end + 1;
-    }
-    at_column(t, ls, col)
+    let ls = line_start(t, i);
+    at_column(t, ls + nth_line(&t[ls..], n + 1), column(t, i))
 }
 
 pub(super) fn up(t: &str, i: usize, n: usize) -> usize {

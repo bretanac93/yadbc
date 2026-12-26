@@ -52,7 +52,7 @@ impl Session {
         Some(pg.databases().await.map(|names| (pg.database(), names)))
     }
 
-    /// The Postgres database connected to; None for SQLite.
+    /// The Postgres database connected to; None for other drivers.
     pub fn database(&self) -> Option<String> {
         match self {
             Session::Pg(pg) => Some(pg.database()),
@@ -136,7 +136,7 @@ impl Session {
     }
 
     /// Something to cancel one operation with, such as
-    /// [`explain_with`](crate::explain::explain_with).
+    /// [`explain`](crate::explain::explain).
     pub fn stopper(&self) -> crate::Stopper {
         crate::Stopper::new(match self {
             Session::Pg(pg) => pg.interrupt(),
@@ -258,8 +258,6 @@ mod tests {
         dir.join("connections.toml")
     }
 
-    /// A read-only connection refuses writes and edits, scripts of reads still run,
-    /// and for Postgres a forked session (a new tab) is read-only too.
     /// YADBC_TEST_PG: lists the server's databases and switches to another,
     /// keeping the connection's settings (read-only here).
     #[test]
@@ -284,9 +282,10 @@ mod tests {
         RT.block_on(pg.apply(vec!["drop database yadbc_other".into()])).unwrap();
     }
 
+    /// A read-only connection refuses writes and edits, scripts of reads still run,
+    /// and for Postgres a forked session (a new tab) is read-only too.
     #[test]
     fn read_only_connections_refuse_writes() {
-        use crate::query::RT;
         use crate::schema::collect;
         let check = |session: &Session| {
             assert!(session.is_read_only());

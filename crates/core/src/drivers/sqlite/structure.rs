@@ -3,10 +3,10 @@
 use crate::Session;
 use crate::Dialect;
 use crate::schema::Object;
-use crate::structure::{Column, Structure, flag, lit, rows, text};
+use crate::structure::{Column, Structure, flag, rows, text};
 
 pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structure, String> {
-    let t = lit(table);
+    let t = Dialect::SQLITE.literal(table);
     let info = rows(session, format!("select type, sql from sqlite_master where name = {t} and type in ('table', 'view')")).await?;
     let info = info.first().ok_or_else(|| format!("No table {table}."))?;
     let columns: Vec<Column> = rows(session, format!("select name, type, not \"notnull\", pk > 0, dflt_value from pragma_table_info({t}, 'main') order by cid"))

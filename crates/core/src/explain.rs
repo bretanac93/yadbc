@@ -45,14 +45,9 @@ impl Node {
 
 /// Plans `sql`, one statement. Postgres runs it to measure it (EXPLAIN ANALYZE)
 /// and rolls back, so writes leave nothing behind; SQLite only plans it.
+/// `stopper`, one of the session's, cancels it; writes are undone all the same.
 /// Awaitable from any executor.
-pub async fn explain(session: &Session, sql: &str) -> Result<Plan, String> {
-    explain_with(session, sql, &session.stopper()).await
-}
-
-/// Like [`explain`], until `stopper`, one of the session's, cancels it. Writes
-/// are undone all the same.
-pub async fn explain_with(session: &Session, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
+pub async fn explain(session: &Session, sql: &str, stopper: &Stopper) -> Result<Plan, String> {
     let sql = sql.trim().trim_end_matches(';');
     match session {
         Session::Pg(pg) => pg::explain::explain(pg, sql, stopper).await,
@@ -75,11 +70,11 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (a int, b int); create table u (a int)").unwrap();
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
-        let plan = RT.block_on(explain(&session, "select * from t where a in (select a from u) order by b;")).unwrap();
+        let plan = RT.block_on(explain(&session, "select * from t where a in (select a from u) order by b;", &session.stopper())).unwrap();
         let titles: Vec<&str> = plan.roots.iter().map(|n| n.title.as_str()).collect();
         assert!(titles.iter().any(|t| t.starts_with("SCAN t")), "{titles:?}");
         assert!(plan.roots.iter().any(|n| !n.children.is_empty()), "the subquery nests: {plan:?}");
-        assert!(RT.block_on(explain(&session, "select * from nope")).unwrap_err().contains("nope"));
+        assert!(RT.block_on(explain(&session, "select * from nope", &session.stopper())).unwrap_err().contains("nope"));
     }
 
     /// YADBC_TEST_MYSQL: a query is measured; a write is only planned, and
@@ -90,24 +85,24 @@ mod tests {
         let session = Session::Mysql(my);
         let count = || RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_explain".into()))).unwrap();
         RT.block_on(session.apply(vec!["drop table if exists yadbc_explain".into(), "create table yadbc_explain (x int)".into()])).unwrap();
-        let plan = RT.block_on(explain(&session, "select * from yadbc_explain a join yadbc_explain b on a.x = b.x where a.x > 1")).unwrap();
+        let plan = RT.block_on(explain(&session, "select * from yadbc_explain a join yadbc_explain b on a.x = b.x where a.x > 1", &session.stopper())).unwrap();
         assert!(plan.execution_ms.is_some(), "{plan:?}");
         assert!(plan.roots[0].title.contains("join"), "{plan:?}");
-        let plan = RT.block_on(explain(&session, "insert into yadbc_explain values (1)")).unwrap();
+        let plan = RT.block_on(explain(&session, "insert into yadbc_explain values (1)", &session.stopper())).unwrap();
         assert_eq!(plan.execution_ms, None);
         for (sql, title) in [
             ("update yadbc_explain set x = 2 where x = 1", "Update: table scan on yadbc_explain"),
             ("delete from yadbc_explain where x = 1", "Delete: table scan on yadbc_explain"),
         ] {
-            let plan = RT.block_on(explain(&session, sql)).unwrap();
+            let plan = RT.block_on(explain(&session, sql, &session.stopper())).unwrap();
             assert_eq!(plan.roots[0].title, title, "MySQL has no tree for it: {plan:?}");
             assert!(plan.roots[0].estimated_rows.is_some(), "{plan:?}");
             assert_eq!(plan.execution_ms, None);
         }
-        let plan = RT.block_on(explain(&session, "update yadbc_explain set x = 2 where 1 = 0")).unwrap();
+        let plan = RT.block_on(explain(&session, "update yadbc_explain set x = 2 where 1 = 0", &session.stopper())).unwrap();
         assert_eq!((plan.roots[0].title.as_str(), plan.roots[0].details.as_slice()), ("Update", &["Impossible WHERE".to_string()][..]));
         assert_eq!(count().get(0, 0), Some("0"));
-        assert!(RT.block_on(explain(&session, "select * from nope")).is_err());
+        assert!(RT.block_on(explain(&session, "select * from nope", &session.stopper())).is_err());
         assert_eq!(count().get(0, 0), Some("0"));
         RT.block_on(session.apply(vec!["drop table yadbc_explain".into()])).unwrap();
     }
@@ -120,11 +115,11 @@ mod tests {
         let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
         let count = || RT.block_on(crate::schema::collect(session.query("select count(*) from yadbc_explain".into()))).unwrap();
         RT.block_on(session.apply(vec!["drop table if exists yadbc_explain".into(), "create table yadbc_explain (x int)".into()])).unwrap();
-        let plan = RT.block_on(explain(&session, "insert into yadbc_explain select generate_series(1, 100)")).unwrap();
+        let plan = RT.block_on(explain(&session, "insert into yadbc_explain select generate_series(1, 100)", &session.stopper())).unwrap();
         assert_eq!(plan.roots[0].title, "ModifyTable on yadbc_explain");
         assert!(plan.execution_ms.is_some());
         assert_eq!(count().get(0, 0), Some("0"));
-        assert!(RT.block_on(explain(&session, "select * from nope")).is_err());
+        assert!(RT.block_on(explain(&session, "select * from nope", &session.stopper())).is_err());
         assert_eq!(count().get(0, 0), Some("0"));
         RT.block_on(session.apply(vec!["drop table yadbc_explain".into()])).unwrap();
     }

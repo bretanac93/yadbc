@@ -75,16 +75,6 @@ pub struct Column {
 // referenced schema, table and column): one row per column, a constraint's rows
 // together and in order. A NULL referenced column means there's none to follow.
 impl Session {
-    /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
-    pub async fn schema(&self) -> Result<Vec<Schema>, String> {
-        let mut schemas = self.tables(None).await?;
-        // Tables are what matter most: give them even if the rest fails (permissions, an old server).
-        if let Some(e) = self.objects().await.attach(&mut schemas) {
-            eprintln!("couldn't load indexes, foreign keys, triggers and functions: {e}");
-        }
-        Ok(schemas)
-    }
-
     /// Like [`Session::tables`], on a new connection if this one turns out to be
     /// closed. Returns the session to use from then on.
     pub async fn tables_again(self) -> (Session, Result<Vec<Schema>, String>) {
@@ -212,7 +202,7 @@ fn attach(schemas: &mut Vec<Schema>, rs: &ResultSet) {
             continue;
         }
         // Not found: on a table that isn't listed, such as a partition.
-        let Some(t) = schemas.iter_mut().find(|s| s.name == schema).and_then(|s| s.tables.iter_mut().find(|t| t.name == table)) else {
+        let Some(t) = find_mut(schemas, schema, table) else {
             continue;
         };
         match kind {
@@ -326,6 +316,15 @@ mod tests {
     use super::*;
     use crate::query::RT;
 
+    /// The tables with everything else on them.
+    fn full(session: &Session) -> Vec<Schema> {
+        RT.block_on(async {
+            let mut schemas = session.tables(None).await.unwrap();
+            assert_eq!(session.objects().await.attach(&mut schemas), None);
+            schemas
+        })
+    }
+
     fn col(name: &str, data_type: &str, nullable: bool, primary_key: bool) -> Column {
         Column { name: name.into(), data_type: data_type.into(), nullable, primary_key }
     }
@@ -357,7 +356,7 @@ mod tests {
         .unwrap();
         drop(conn);
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
-        let schemas = RT.block_on(session.schema()).unwrap();
+        let schemas = full(&session);
         assert_eq!(schemas.len(), 1);
         // What shows first has every column and key already.
         let mut first = RT.block_on(session.tables(None)).unwrap();
@@ -440,7 +439,7 @@ mod tests {
             create procedure yadbc_m.noop(in n int, out m int) select 1;
             create table if not exists yadbc_test.yadbc_schema_here (x int);";
         RT.block_on(collect(session.query(setup.into()))).unwrap();
-        let schemas = RT.block_on(session.schema()).unwrap();
+        let schemas = full(&session);
         assert_eq!(schemas[0].name, "yadbc_test", "the connected database comes first");
         assert!(!schemas.iter().any(|s| ["mysql", "sys", "information_schema", "performance_schema"].contains(&s.name.as_str())));
         let s = schemas.iter().find(|s| s.name == "yadbc_m").expect("database listed");
@@ -517,7 +516,7 @@ mod tests {
             create trigger lines_touch before insert or update on yadbc_t.lines for each row execute function yadbc_t.touch();
             create procedure yadbc_t.noop(n int) language sql as $$ select 1 $$;";
         RT.block_on(collect(session.query(setup.into()))).unwrap();
-        let schemas = RT.block_on(session.schema()).unwrap();
+        let schemas = full(&session);
         let s = schemas.iter().find(|s| s.name == "yadbc_t").expect("schema listed");
         let names: Vec<_> = s.tables.iter().map(|t| (t.name.as_str(), t.kind)).collect();
         // The partition is left out; its parent stands for it.

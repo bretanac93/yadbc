@@ -212,8 +212,8 @@ mod tests {
         assert!(save(&["3", "1"]).is_err(), "1 is taken");
         assert_eq!((state(a), ids(a)), (TxState::Open, vec!["1".to_string(), "2".into()]));
         // So does measuring a plan, whether or not it works.
-        RT.block_on(crate::explain::explain(a, &format!("select * from {t}"))).unwrap();
-        assert!(RT.block_on(crate::explain::explain(a, "select * from nope")).is_err());
+        RT.block_on(crate::explain::explain(a, &format!("select * from {t}"), &a.stopper())).unwrap();
+        assert!(RT.block_on(crate::explain::explain(a, "select * from nope", &a.stopper())).is_err());
         assert_eq!((state(a), ids(a).len(), ids(&b).len()), (TxState::Open, 2, 1));
         transact(TxCommand::Rollback).unwrap();
         assert_eq!(ids(a), ["1"], "the save went with it");
@@ -322,7 +322,7 @@ mod tests {
         run(a, &format!("begin; insert into {t} (id) values (3); savepoint yadbc_step")).unwrap();
         save(&["4"]).unwrap();
         assert!(save(&["1"]).is_err());
-        RT.block_on(crate::explain::explain(a, &format!("select * from {t}"))).unwrap();
+        RT.block_on(crate::explain::explain(a, &format!("select * from {t}"), &a.stopper())).unwrap();
         run(a, "rollback to savepoint yadbc_step").unwrap();
         assert_eq!((state(a), ids(a).len()), (TxState::Open, 3));
         transact(TxCommand::Rollback).unwrap();
@@ -356,7 +356,7 @@ mod tests {
         let stopper = a.stopper();
         let started = Instant::now();
         std::thread::scope(|scope| {
-            let plan = scope.spawn(|| RT.block_on(crate::explain::explain_with(a, sql, &stopper)));
+            let plan = scope.spawn(|| RT.block_on(crate::explain::explain(a, sql, &stopper)));
             std::thread::sleep(Duration::from_millis(200));
             stopper.cancel();
             assert_eq!(plan.join().unwrap().unwrap_err(), CANCELED);
@@ -447,7 +447,7 @@ mod tests {
         // A plan nobody waits for still undoes what it measured, before the next query.
         run(&session, "begin").unwrap();
         let measured = "insert into yadbc_tx.t select 70 from pg_sleep(0.3)";
-        let gave_up = RT.block_on(async { tokio::time::timeout(Duration::from_millis(50), crate::explain::explain(&session, measured)).await });
+        let gave_up = RT.block_on(async { tokio::time::timeout(Duration::from_millis(50), crate::explain::explain(&session, measured, &session.stopper())).await });
         assert!(gave_up.is_err());
         assert_eq!(run(&session, "select * from yadbc_tx.t where id = 70").unwrap().rows(), 0);
         RT.block_on(session.transact(TxCommand::Commit)).unwrap();

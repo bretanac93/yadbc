@@ -321,14 +321,6 @@ fn connection_name(name: &str, connection: Option<&Connection>, saved: &Saved) -
     }
 }
 
-/// The database a saved connection opens: a file's name, or the server's database.
-fn database_of(connection: &Connection) -> String {
-    match &connection.kind {
-        connections::Kind::Sqlite { path } => std::path::Path::new(path).file_name().map_or(path.clone(), |f| f.to_string_lossy().into_owned()),
-        kind => kind.server().map_or(String::new(), |s| s.database.clone()),
-    }
-}
-
 impl Shell {
     pub(crate) fn open_palette(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         // Focus on something that's gone would leave commands nowhere to go.
@@ -409,7 +401,7 @@ impl Shell {
             let database = match open.database.as_ref().map(ToString::to_string).or(open.initial_database.clone()) {
                 Some(database) => database,
                 // MySQL's schemas already name the database.
-                None => open.saved.as_ref().filter(|c| c.kind.server().is_none()).map_or(String::new(), database_of),
+                None => open.saved.as_ref().filter(|c| c.kind.server().is_none()).and_then(|c| c.database(None)).unwrap_or_default(),
             };
             items.push(Item::new(Kind::Connection, name.clone(), &Place::new(&["Open", &database], None), Some(source), Target::Connection));
             let workspace = workspace.read(cx);
@@ -418,7 +410,7 @@ impl Shell {
         }
         let is_open = |c: &Connection| self.open.iter().any(|o| o.saved.as_ref().is_some_and(|s| s.id == c.id));
         items.extend(saved.connections.iter().filter(|c| !is_open(c)).map(|c| {
-            let place = Place::new(&[c.kind.label(), &database_of(c)], None);
+            let place = Place::new(&[c.kind.label(), &c.database(None).unwrap_or_default()], None);
             Item::new(Kind::Connection, connection_name(&c.name, Some(c), &saved), &place, None, Target::Saved(c.id.clone()))
         }));
         palette.update(cx, |p, cx| {

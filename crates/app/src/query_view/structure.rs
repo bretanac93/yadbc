@@ -99,23 +99,18 @@ impl QueryView {
                 .child(div().flex_1().min_w_0().font_family(mono.clone()).child(c.default.clone().unwrap_or_default()))
                 .child(div().flex_1().min_w_0().text_color(muted).child(c.comment.clone().unwrap_or_default()))
         });
-        let objects = |objects: &[Object]| {
-            objects
-                .iter()
-                .map(|o| {
-                    row()
-                        .child(
-                            cell(200.)
-                                .font_family(mono.clone())
-                                .child(if o.name.is_empty() { "—".to_string() } else { o.name.clone() })
-                                .when(!o.detail.is_empty(), |d| d.child(div().text_xs().text_color(muted).child(o.detail.clone()))),
-                        )
-                        .child(div().flex_1().min_w_0().font_family(mono.clone()).child(o.definition.clone()))
-                })
-                .collect::<Vec<_>>()
-        };
-        let section = |title: &str, objs: &[Object]| {
-            (!objs.is_empty()).then(|| v_flex().child(heading(title, objs.len())).children(objects(objs)))
+        let section = |title: &str, objects: &[Object]| {
+            let rows = objects.iter().map(|o| {
+                row()
+                    .child(
+                        cell(200.)
+                            .font_family(mono.clone())
+                            .child(if o.name.is_empty() { "—".to_string() } else { o.name.clone() })
+                            .when(!o.detail.is_empty(), |d| d.child(div().text_xs().text_color(muted).child(o.detail.clone()))),
+                    )
+                    .child(div().flex_1().min_w_0().font_family(mono.clone()).child(o.definition.clone()))
+            });
+            (!objects.is_empty()).then(|| v_flex().child(heading(title, objects.len())).children(rows))
         };
         v_flex()
             .id("structure")

@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use yadbc_core::Dialect;
-use yadbc_core::schema::Schema;
+use yadbc_core::schema::{Schema, Table};
 
 use crate::{Part, scan_all, statement_at, statements};
 
@@ -230,8 +230,7 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
     let relation = |name: &str| outer.iter().find(|r| r.alias.as_deref() == Some(name)).or_else(|| outer.iter().find(|r| r.alias.is_none() && r.name == name)).copied();
     let source = |r: &Relation| r.query.clone().or_else(|| ctes.iter().find(|c| c.name == r.name)?.query.clone());
     let mut column_of = |r: &Relation, name: &str| -> Option<String> {
-        if let Some(t) = table_of(r, schemas) {
-            let schema = schemas.iter().find(|s| s.tables.iter().any(|x| std::ptr::eq(x, t)))?;
+        if let Some((schema, t)) = table_of(r, schemas) {
             return t.columns.iter().find(|c| c.name.to_lowercase() == name).map(|c| describe_column(schema, t, c));
         }
         let columns = selects.columns(&source(r)?, 0);
@@ -253,8 +252,7 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
         }
         None => {
             if let Some(r) = outer.iter().find(|r| r.name == word || r.alias.as_deref() == Some(&word)) {
-                if let Some(t) = table_of(r, schemas) {
-                    let schema = schemas.iter().find(|s| s.tables.iter().any(|x| std::ptr::eq(x, t)))?;
+                if let Some((schema, t)) = table_of(r, schemas) {
                     return found(describe_table(schema, t));
                 }
                 if source(r).is_some() {
@@ -309,14 +307,14 @@ fn describe_column(schema: &Schema, t: &yadbc_core::schema::Table, c: &yadbc_cor
 }
 
 /// The tables of `schemas` a relation names: `search_path` order when unqualified.
-fn table_of<'a>(r: &Relation, schemas: &'a [Schema]) -> Option<&'a yadbc_core::schema::Table> {
+fn table_of<'a>(r: &Relation, schemas: &'a [Schema]) -> Option<(&'a Schema, &'a Table)> {
     if r.query.is_some() || r.cte {
         return None;
     }
     schemas
         .iter()
         .filter(|s| r.schema.as_ref().is_none_or(|n| *n == s.name.to_lowercase()))
-        .find_map(|s| s.tables.iter().find(|t| t.name.to_lowercase() == r.name))
+        .find_map(|s| s.tables.iter().find(|t| t.name.to_lowercase() == r.name).map(|t| (s, t)))
 }
 
 /// A column as offered: its name, and its type with what else matters.
@@ -365,7 +363,7 @@ fn output_columns(query: &str, selects: &mut Selects, depth: u8) -> Columns {
     let inner = relations(query);
     // A relation's columns: a table's, or a CTE's or subquery's.
     let mut columns_of = |r: &Relation| -> Rc<Columns> {
-        if let Some(t) = table_of(r, selects.schemas) {
+        if let Some((_, t)) = table_of(r, selects.schemas) {
             return Rc::new(t.columns.iter().map(|c| (c.name.clone(), column_detail(c))).collect());
         }
         let query = r.query.as_ref().or_else(|| selects.ctes.iter().find(|c| c.cte && c.name == r.name)?.query.as_ref());
