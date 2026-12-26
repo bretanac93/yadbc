@@ -364,7 +364,7 @@ impl Workspace {
             TabEvent::Abandon => {
                 // Rolling back was agreed to, not losing edits still to be saved.
                 if let Some(ix) = this.tabs.iter().position(|t| t == tab)
-                    && !tab.update(cx, |t, cx| t.unsaved(cx))
+                    && !tab.update(cx, |t, cx| t.unsaved(cx) || !t.flush_script(cx))
                 {
                     this.drop_tab(ix, window, cx);
                 }
@@ -483,8 +483,10 @@ impl Workspace {
             ScriptEvent::Rename(path, name) => {
                 // Write what's typed first, so the file that moves is current.
                 let tab = self.tab_with_script(path, cx).map(|i| self.tabs[i].clone());
-                if let Some(tab) = &tab {
-                    tab.update(cx, |t, cx| t.save_script(cx));
+                if let Some(tab) = &tab
+                    && !tab.update(cx, |t, cx| t.flush_script(cx))
+                {
+                    return self.activate(self.tab_with_script(path, cx).unwrap_or(self.active), window, cx);
                 }
                 match scripts::rename(path, name) {
                     Ok(new) => {
@@ -633,8 +635,9 @@ impl Workspace {
 
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else { return };
-        // A tab with unsaved edits or an open transaction stays open and says why.
-        if tab.update(cx, |t, cx| t.must_stay(cx) || t.unsaved(cx)) {
+        // A tab with unsaved edits, an open transaction or a script that can't be
+        // written stays open and says why.
+        if tab.update(cx, |t, cx| t.must_stay(cx) || t.unsaved(cx) || !t.flush_script(cx)) {
             return self.activate(ix, window, cx);
         }
         self.drop_tab(ix, window, cx);
@@ -644,7 +647,6 @@ impl Workspace {
         // Dropping the tab closes its connection. An empty script goes with it.
         let tab = self.tabs.remove(ix);
         tab.update(cx, |t, cx| {
-            t.save_script(cx);
             if t.sql(cx).trim().is_empty()
                 && let Some(path) = t.detach_script()
             {
@@ -806,7 +808,7 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext};
     use yadbc_core::{Session, scripts};
 
-    use super::{Hold, Opening, ScriptsPanel, Workspace, contents, quit_hold};
+    use super::{Hold, Opening, ScriptEvent, ScriptsPanel, Workspace, contents, quit_hold};
 
     #[gpui_kit::test]
     fn restored_tabs_open_and_stay_listed_before_they_connect(cx: &mut TestAppContext) {
@@ -833,6 +835,40 @@ mod tests {
         });
         cx.run_until_parked();
         workspace.update(cx, |w, cx| assert!(w.tabs.iter().all(|t| t.read(cx).ready())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn sql_that_cant_be_written_keeps_its_tab(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("yadbc-unwritable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let script = scripts::create(&dir).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::fonts::init(Default::default(), cx);
+            cx.set_global(crate::vim::Enabled(false));
+        });
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(Session::Synthetic { rows: 1, cols: 1 }, None, None, None, window, cx));
+        cx.run_until_parked();
+        workspace.update_in(cx, |w, window, cx| {
+            w.tabs.clear();
+            let panel = cx.new(|_| ScriptsPanel::new(dir.clone()));
+            w.scripts = Some((dir.clone(), panel.clone()));
+            w.open(vec![Opening::Script(script.clone())], window, cx);
+            // The last save left this in the tab, and a folder in the file's place refuses the next.
+            w.tabs[0].update(cx, |t, cx| t.attach_script(script.clone(), "older".into(), cx));
+            std::fs::remove_file(&script).unwrap();
+            std::fs::create_dir(&script).unwrap();
+            let tab = w.tabs[0].clone();
+            w.close(0, window, cx);
+            assert!(w.tabs == [tab.clone()], "still open");
+            w.on_script_event(&panel, &ScriptEvent::Rename(script.clone(), "renamed".into()), window, cx);
+            assert_eq!(tab.read(cx).script(), Some(script.as_path()));
+            assert!(!tab.update(cx, |t, cx| t.flush_script(cx)), "still unsaved");
+            std::fs::remove_dir(&script).unwrap();
+            w.close(0, window, cx);
+            assert!(w.tabs != [tab]);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 

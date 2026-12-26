@@ -173,11 +173,7 @@ impl Proposals {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        // Before SQLite makes it: the files it keeps beside this one get the same permissions.
-        let private = private::open(std::fs::OpenOptions::new().create(true).append(true), path).and_then(|_| {
-            ["-wal", "-shm"].into_iter().try_for_each(|end| private::restrict(Path::new(&format!("{}{end}", path.display()))))
-        });
-        private.map_err(|e| format!("{}: {e}", path.display()))?;
+        private::database(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Self::connect(path).map_err(|e| e.to_string())
     }
 

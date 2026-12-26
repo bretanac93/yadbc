@@ -28,7 +28,7 @@ The macOS app isn't notarized yet: the install script and the cask clear its qua
 
 ```sh
 git clone https://github.com/bretanac93/yadbc && cd yadbc
-cargo run --release
+cargo run --release --bin yadbc
 ```
 
 ## With Nix

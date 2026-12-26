@@ -1,6 +1,8 @@
 //! The connection form's values, apart from its widgets: filled from a saved
 //! connection, and checked and turned back into one.
 
+use std::path::Path;
+
 use yadbc_core::access::Access;
 use yadbc_core::connections::{COLORS, Confirm, Connection, Kind, ServerSettings, SslMode};
 use yadbc_core::mask;
@@ -238,10 +240,9 @@ impl ConnectionForm {
         };
         let name = match text(&self.name) {
             name if !name.is_empty() => name,
-            _ => match (&kind, kind.server()) {
-                (_, Some(s)) => format!("{}@{}", if s.database.is_empty() { &s.user } else { &s.database }, s.host),
-                (Kind::Sqlite { path }, None) => path.rsplit('/').next().unwrap_or(path).to_string(),
-                (_, None) => kind.label().to_string(),
+            _ => match &kind {
+                Kind::Postgres(s) | Kind::Mysql(s) => format!("{}@{}", if s.database.is_empty() { &s.user } else { &s.database }, s.host),
+                Kind::Sqlite { path } => Path::new(path).file_name().map_or(path.clone(), |f| f.to_string_lossy().into_owned()),
             },
         };
         let mut conn = Connection::new(name, kind);

@@ -15,6 +15,13 @@ pub(crate) fn open(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// Makes the SQLite database at `path` private before SQLite opens it: the
+/// files it keeps beside this one get the same permissions.
+pub(crate) fn database(path: &Path) -> io::Result<()> {
+    open(OpenOptions::new().create(true).append(true), path)?;
+    ["-wal", "-shm"].into_iter().try_for_each(|end| restrict(Path::new(&format!("{}{end}", path.display()))))
+}
+
 /// Replaces the file's contents.
 pub(crate) fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     open(OpenOptions::new().create(true).write(true).truncate(true), path)?.write_all(contents)

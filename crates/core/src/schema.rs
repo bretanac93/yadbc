@@ -272,15 +272,10 @@ pub fn referencing<'a>(schemas: &'a [Schema], schema: &'a str, table: &'a str) -
 
 /// "before update" from `CREATE TRIGGER x BEFORE UPDATE ON t …`.
 fn trigger_timing(definition: &str) -> String {
-    let upper = definition.to_ascii_uppercase();
-    [" BEFORE ", " AFTER ", " INSTEAD OF "]
-        .iter()
-        .find_map(|w| {
-            let start = upper.find(w)? + 1;
-            let end = start + upper[start..].find(" ON ")?;
-            Some(definition[start..end].to_lowercase())
-        })
-        .unwrap_or_default()
+    let words: Vec<String> = definition.split_whitespace().map(str::to_lowercase).take_while(|w| w != "on").collect();
+    let from = |starts: &[&str]| words.iter().position(|w| starts.contains(&w.as_str())).map(|i| words[i..].join(" "));
+    // SQLite's default is before.
+    from(&["before", "after", "instead"]).or_else(|| from(&["insert", "update", "delete"]).map(|event| format!("before {event}"))).unwrap_or_default()
 }
 
 /// One page of a table's rows, optionally filtered and sorted.
@@ -333,6 +328,13 @@ mod tests {
 
     fn col(name: &str, data_type: &str, nullable: bool, primary_key: bool) -> Column {
         Column { name: name.into(), data_type: data_type.into(), nullable, primary_key }
+    }
+
+    #[test]
+    fn trigger_timings_are_read_however_theyre_laid_out() {
+        assert_eq!(trigger_timing("create trigger t\nafter update of a, b\non users begin select 1; end"), "after update of a, b");
+        assert_eq!(trigger_timing("CREATE TRIGGER t INSTEAD OF DELETE ON v BEGIN SELECT 1; END"), "instead of delete");
+        assert_eq!(trigger_timing("create trigger t delete on users begin select 'after'; end"), "before delete");
     }
 
     #[test]

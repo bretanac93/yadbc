@@ -8,7 +8,7 @@ use std::rc::Rc;
 use yadbc_core::Dialect;
 use yadbc_core::schema::Schema;
 
-use crate::{statement_at, statements};
+use crate::{Part, scan_all, statement_at, statements};
 
 const KEYWORDS: &[&str] = &[
     "select", "from", "where", "and", "or", "not", "null", "is", "in", "exists", "between", "like",
@@ -59,8 +59,8 @@ enum Ctx {
 }
 
 /// The context, and the clause the cursor is in (the last of a few clause keywords, or "").
-fn context(stmt_before: &str) -> (Ctx, String) {
-    let tokens = tokens(stmt_before);
+fn context(stmt_before: &str, dialect: Dialect) -> (Ctx, String) {
+    let tokens = tokens(stmt_before, dialect);
     let clause = tokens
         .iter()
         .rev()
@@ -82,35 +82,36 @@ fn context(stmt_before: &str) -> (Ctx, String) {
 }
 
 /// Lowercased words, quoted names and strings as one token each, other characters alone. Skips comments.
-fn tokens(sql: &str) -> Vec<String> {
+fn tokens(sql: &str, dialect: Dialect) -> Vec<String> {
     let mut out = vec![];
-    let mut chars = sql.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '-' && sql[i..].starts_with("--") {
-            while chars.next_if(|&(_, c)| c != '\n').is_some() {}
-        } else if is_ident(c) {
-            let mut word = c.to_lowercase().to_string();
-            while let Some((_, c)) = chars.next_if(|&(_, c)| is_ident(c)) {
-                word.extend(c.to_lowercase());
+    scan_all(sql, dialect, |part| match part {
+        Part::Skipped(r) => {
+            if !sql[r.clone()].starts_with(['-', '#', '/']) {
+                out.push(sql[r.clone()].to_string());
             }
-            out.push(word);
-        } else if c == '"' || c == '`' || c == '\'' {
-            let mut tok = c.to_string();
-            for (_, d) in chars.by_ref() {
-                tok.push(d);
-                if d == c {
-                    break;
-                }
-            }
-            out.push(tok);
-        } else {
-            out.push(c.to_string());
+            r.end
         }
-    }
+        Part::Code(i) => {
+            let rest = &sql[i..];
+            let word = rest.len() - rest.trim_start_matches(is_ident).len();
+            let end = if word > 0 { word } else { rest.chars().next().map_or(1, char::len_utf8) };
+            if !rest[..end].trim().is_empty() {
+                out.push(rest[..end].to_lowercase());
+            }
+            i + end
+        }
+    });
     out
+}
+
+/// Where the name that ends `before` starts, and the `qualifier.` before it.
+fn name_before(before: &str) -> (usize, Option<String>) {
+    let start = before.trim_end_matches(is_ident).len();
+    let qualifier = before[..start].strip_suffix('.').map(|q| {
+        let name = q.trim_end_matches(|c: char| is_ident(c) || c == '"' || c == '`').len();
+        sql_name(&q[name..])
+    });
+    (start, qualifier)
 }
 
 /// A table a statement reads or writes, or a CTE it defines. Names are as SQL
@@ -207,17 +208,13 @@ fn with_schemas(relations: Vec<Relation>, schemas: &[Schema]) -> Vec<Relation> {
 /// Markdown description of the table or column it names.
 pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect) -> Option<(Range<usize>, String)> {
     let offset = offset.min(text.len());
-    let word_start = text[..offset].rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+    let (word_start, qualifier) = name_before(&text[..offset]);
     let word_end = text[offset..].find(|c: char| !is_ident(c)).map_or(text.len(), |i| offset + i);
     // Just after a word is also where pointing at the space past a line's end lands.
     if offset == word_end || text[word_start..].starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let word = sql_name(&text[word_start..word_end]);
-    let qualifier = text[..word_start].strip_suffix('.').map(|q| {
-        let start = q.rfind(|c: char| !is_ident(c) && c != '"' && c != '`').map_or(0, |i| i + 1);
-        sql_name(&q[start..])
-    });
     let stmt = statement_at(text, offset, dialect)?;
     let relations = with_schemas(relations(&text[stmt]), schemas);
     let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
@@ -463,14 +460,10 @@ const MAX_ITEMS: usize = 100;
 /// `dialect` quotes the names that need it.
 pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], dialect: Dialect) -> Completions {
     let before = &text[..offset.min(text.len())];
-    let prefix_start = before.rfind(|c: char| !is_ident(c)).map_or(0, |i| i + 1);
+    // `name.` narrows to that table's columns, or that schema's tables.
+    let (prefix_start, qualifier) = name_before(before);
     let replace = prefix_start..before.len();
     let prefix = before[prefix_start..].to_lowercase();
-    // `name.` narrows to that table's columns, or that schema's tables.
-    let qualifier = before[..prefix_start].strip_suffix('.').map(|q| {
-        let start = q.rfind(|c: char| !is_ident(c) && c != '"' && c != '`').map_or(0, |i| i + 1);
-        sql_name(&q[start..])
-    });
     if prefix.is_empty() && qualifier.is_none() && !invoked {
         return Completions { replace, items: vec![] };
     }
@@ -480,7 +473,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], di
         Some(r) if !before[r.end..].contains(';') => r.start,
         _ => before.rfind(';').map_or(0, |i| i + 1),
     };
-    let (ctx, clause) = context(&before[stmt_start.min(prefix_start)..prefix_start]);
+    let (ctx, clause) = context(&before[stmt_start.min(prefix_start)..prefix_start], dialect);
     // Parsed with a name typed at the cursor: `u.` and `select  from` alone confuse the parser.
     let at = before.len();
     let found_relations = statement_at(text, offset, dialect).map_or_else(Vec::new, |r| match r.start <= at {
@@ -620,7 +613,7 @@ mod tests {
             ("update ", Table),
             ("select 1 -- from\n", AfterName),
         ] {
-            assert_eq!(context(sql).0, want, "{sql:?}");
+            assert_eq!(context(sql, Dialect::POSTGRES).0, want, "{sql:?}");
         }
     }
 
@@ -697,6 +690,15 @@ mod tests {
         assert!(hover("select 1|0").is_none());
         assert!(hover("select * from |users").is_some(), "its first letter");
         assert!(hover("select * from users|").is_none(), "the space after it");
+        // Comments don't count.
+        assert_eq!(labels("select * from /* x */ u|", &schemas)[0], "users");
+        assert_eq!(labels("select * from -- from where\nu|", &schemas)[0], "users");
+        // Pasted text has quotes and spaces wider than a byte.
+        for sql in ["select “us|", "select\u{a0}us|", "select *\u{a0}from\u{a0}us|"] {
+            assert!(labels(sql, &schemas).contains(&"users".to_string()), "{sql}");
+            assert_eq!(hover(&sql.replace("us|", "nope|x")), None);
+        }
+        assert!(labels("select “u”.us|", &schemas).is_empty(), "no such table");
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas, Dialect::POSTGRES).items.is_empty());
     }

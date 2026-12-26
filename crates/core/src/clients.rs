@@ -141,12 +141,7 @@ impl Client {
             r => r.map_err(|e| format!("Couldn't read {}: {e}", path.display()))?,
         };
         let new = change(&text).map_err(|e| format!("Couldn't change {}: {e}. Add it by hand instead.", path.display()))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        // Write beside it, then swap: a crash never leaves half a config.
-        let tmp = path.with_extension("yadbc-tmp");
-        std::fs::write(&tmp, new).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+        crate::connections::replace_file(&path, &new).map_err(|e| format!("Couldn't write {e}"))
     }
 }
 
@@ -285,6 +280,18 @@ mod tests {
         assert_eq!(Client::Cursor.status(&at, program), Status::Elsewhere("/old".into()));
         Client::Cursor.install(&at, program).unwrap();
         assert_eq!(Client::Cursor.status(&at, program), Status::Installed);
+        #[cfg(unix)]
+        {
+            // It can hold keys, and be a link into a dotfiles folder.
+            let (config, kept) = (root.join(".cursor/mcp.json"), root.join("dotfiles.json"));
+            std::fs::rename(&config, &kept).unwrap();
+            std::os::unix::fs::symlink(&kept, &config).unwrap();
+            crate::private::restrict(&kept).unwrap();
+            Client::Cursor.install(&at, Path::new("/new")).unwrap();
+            assert!(config.is_symlink());
+            assert!(std::fs::read_to_string(&kept).unwrap().contains("/new"));
+            crate::private::assert_private(&kept);
+        }
         Client::Cursor.remove(&at).unwrap();
         assert_eq!(Client::Cursor.status(&at, program), Status::NotInstalled);
         let _ = std::fs::remove_dir_all(&root);

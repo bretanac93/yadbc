@@ -113,7 +113,8 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
         ddl += &format!("\n{};", trigger.definition);
     }
     if let Some(comment) = info[1].as_deref() {
-        ddl += &format!("\ncomment on {} {name} is {};", if kind == "view" { "view" } else { "table" }, lit(comment));
+        let kind = if kind == "partitioned table" { "table" } else { kind };
+        ddl += &format!("\ncomment on {kind} {name} is {};", lit(comment));
     }
     for c in columns.iter().filter(|c| c.comment.is_some()) {
         ddl += &format!("\ncomment on column {name}.{} is {};", Dialect::POSTGRES.ident(&c.name), lit(c.comment.as_deref().unwrap_or("")));
