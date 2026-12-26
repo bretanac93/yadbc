@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "7"
 keyring = "4"
-russh = "0.66"
+russh = "0.67.1"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 toml_edit = "0.25"
 sha2 = "0.10"

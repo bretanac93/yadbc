@@ -163,13 +163,11 @@ async fn open_with(
 async fn log_in(ssh: &SshSettings, secret: Option<&str>, known_hosts: &Path) -> Result<client::Handle<Client>, String> {
     let refused = Arc::new(Mutex::new(None));
     let handler = Client { host: ssh.host.clone(), port: ssh.port, known_hosts: known_hosts.into(), refused: refused.clone() };
-    let config = Arc::new(client::Config {
-        nodelay: true,
-        // Keeps idle tunnels alive through NAT and firewalls.
-        keepalive_interval: Some(Duration::from_secs(30)),
-        ..Default::default()
-    });
-    let connect = client::connect(config, (ssh.host.as_str(), ssh.port), handler);
+    let mut config = client::Config::default();
+    config.nodelay = true;
+    // Keeps idle tunnels alive through NAT and firewalls.
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    let connect = client::connect(Arc::new(config), (ssh.host.as_str(), ssh.port), handler);
     let mut handle = match tokio::time::timeout(Duration::from_secs(15), connect).await {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
@@ -299,6 +297,24 @@ pub(crate) mod tests {
         let canceled = std::iter::from_fn(|| slow.events.recv_blocking().ok()).any(|e| matches!(e, Event::Canceled | Event::Error { .. }));
         assert!(canceled);
         assert_eq!(one_value(&pg, "select 'still fine'").unwrap(), "still fine");
+
+        // A result nobody reads on, as a grid at its row cap leaves it, holds up only
+        // itself: far more rows than the SSH window and the sockets can hold.
+        let paused = other.query("select repeat('x', 1000) from generate_series(1, 60000)".into());
+        let read = |events: &mut dyn Iterator<Item = Event>| {
+            events.map(|ev| match ev { Event::Rows(chunk) => chunk.rows(), Event::Error { message, .. } => panic!("{message}"), _ => 0 }).sum::<usize>()
+        };
+        let first = read(&mut paused.events.recv_blocking().into_iter());
+        std::thread::sleep(Duration::from_secs(1));
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let open_tab = one_value(&pg, "select 'open tab'");
+            let new_tab = RT.block_on(pg.reconnect()).and_then(|pg| one_value(&pg, "select 'new tab'"));
+            let _ = answered.send((open_tab, new_tab));
+        });
+        let (open_tab, new_tab) = answer.recv_timeout(Duration::from_secs(10)).expect("a paused result blocked the other tabs");
+        assert_eq!((open_tab.unwrap().as_str(), new_tab.unwrap().as_str()), ("open tab", "new tab"));
+        assert_eq!(first + read(&mut std::iter::from_fn(|| paused.events.recv_blocking().ok())), 60000, "and none of its rows are lost");
 
         // The SSH session drops: here, a relay in front of the server hangs up.
         let relay = RT.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
