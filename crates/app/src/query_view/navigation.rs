@@ -41,7 +41,7 @@ impl QueryView {
     /// Whether a transaction command is still running, and says so. The rows
     /// couldn't load, so the last table's would stay under the next one's name.
     fn between_transactions(&mut self, cx: &mut Context<Self>) -> bool {
-        let busy = self.tx.busy.is_some();
+        let busy = self.held();
         if busy {
             self.notice = Some(Err("Wait for the transaction or connection to finish, then retry.".into()));
             cx.notify();
