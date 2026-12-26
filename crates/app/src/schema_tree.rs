@@ -149,7 +149,7 @@ impl SchemaTree {
         // Replacing the task drops a read under way, which may predate the change.
         let session = self.session.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let mut tables = match session.tables().await {
+            let mut tables = match session.tables(None).await {
                 Ok(tables) => Some(tables),
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {

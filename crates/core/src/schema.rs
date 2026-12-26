@@ -62,7 +62,7 @@ pub struct Column {
     pub primary_key: bool,
 }
 
-// Each driver's `schema::COLUMNS` query gives (schema, table, kind, column, type,
+// Each driver's query for columns gives (schema, table, kind, column, type,
 // nullable, primary key): one row per column (or per table with no columns),
 // sorted by schema (those on the session's search path first, in its order),
 // then table, then column position. Every value is text: `kind` is one of
@@ -77,7 +77,7 @@ pub struct Column {
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
-        let mut schemas = self.tables().await?;
+        let mut schemas = self.tables(None).await?;
         // Tables are what matter most: give them even if the rest fails (permissions, an old server).
         if let Some(e) = self.objects().await.attach(&mut schemas) {
             eprintln!("couldn't load indexes, foreign keys, triggers and functions: {e}");
@@ -86,15 +86,22 @@ impl Session {
     }
 
     /// Reads the database's tables and their columns, and nothing else yet:
-    /// [`Session::objects`] has the rest, which can take as long again.
-    pub async fn tables(&self) -> Result<Vec<Schema>, String> {
+    /// [`Session::objects`] has the rest, which can take as long again. Only those
+    /// of the schema named `only`, if given.
+    pub async fn tables(&self, only: Option<&str>) -> Result<Vec<Schema>, String> {
+        // Asking for less only saves time, so an odd name isn't put in the query:
+        // what a quote or backslash means there depends on the server's settings.
+        let plain = only.filter(|s| s.is_ascii() && !s.contains(['\'', '\\', '\0']));
         let sql = match self {
-            Session::Pg(_) => pg::schema::COLUMNS,
-            Session::Mysql(_) => mysql::schema::COLUMNS,
-            Session::Sqlite(_) => sqlite::schema::COLUMNS,
+            Session::Pg(_) => pg::schema::columns(plain),
+            Session::Mysql(_) => mysql::schema::columns(plain),
+            Session::Sqlite(_) => sqlite::schema::COLUMNS.to_string(),
             Session::Synthetic { .. } => return Ok(vec![]),
         };
-        Ok(build(&collect(self.query(sql.to_string())).await?))
+        let mut schemas = build(&collect(self.query(sql)).await?);
+        // The database may compare names more loosely, such as without case.
+        schemas.retain(|s| only.is_none_or(|only| only == s.name));
+        Ok(schemas)
     }
 
     /// Reads what [`Session::tables`] leaves out: indexes, foreign keys, triggers and functions.
@@ -335,7 +342,7 @@ mod tests {
         let schemas = RT.block_on(session.schema()).unwrap();
         assert_eq!(schemas.len(), 1);
         // What shows first has every column and key already.
-        let mut first = RT.block_on(session.tables()).unwrap();
+        let mut first = RT.block_on(session.tables(None)).unwrap();
         let columns = |s: &[Schema]| s[0].tables.iter().map(|t| (t.name.clone(), t.columns.clone())).collect::<Vec<_>>();
         assert_eq!(columns(&first), columns(&schemas));
         assert!(first[0].tables.iter().all(|t| t.indexes.is_empty() && t.references.is_empty()));
@@ -378,6 +385,26 @@ mod tests {
         b = Browse { filter: "id > 0 -- comment".into(), order: Some(("id".into(), true)), page: 2, ..Browse::new("main", "users") };
         assert_eq!(b.query(&session), "select * from \"main\".\"users\"\nwhere id > 0 -- comment\norder by \"id\" desc limit 1000 offset 2000");
         RT.block_on(collect(session.query(b.query(&session)))).unwrap();
+    }
+
+    /// One schema's tables are what the whole catalog has of it, whatever its name
+    /// and the server's quoting, and a name never runs as SQL.
+    /// `create` makes a schema of the name given, holding a table `t`.
+    fn only_one_schema(session: &Session, create: impl Fn(&str) -> String, drop: impl Fn(&str) -> String) {
+        const NAMES: [&str; 5] = ["yadbc only", "YADBC only", "yadbc'); drop table t; --", "yadbc\\' or 1=1 -- x", "yadbc é"];
+        let run = |sql: String| RT.block_on(collect(session.query(sql))).unwrap();
+        for name in NAMES {
+            run(create(&session.dialect().ident(name)));
+        }
+        let all = RT.block_on(session.tables(None)).unwrap();
+        for name in NAMES.into_iter().chain(["yadbc_nowhere", "yadbc%", "", "a\0b", "yadbc only "]) {
+            let expected: Vec<_> = all.iter().filter(|s| s.name == name).cloned().collect();
+            assert_eq!(expected.len(), usize::from(NAMES.contains(&name)), "{name:?}");
+            assert_eq!(RT.block_on(session.tables(Some(name))).unwrap(), expected, "{name:?}");
+        }
+        for name in NAMES {
+            run(drop(&session.dialect().ident(name)));
+        }
     }
 
     /// YADBC_TEST_MYSQL: databases are listed as schemas, the connected one first.
@@ -428,6 +455,13 @@ mod tests {
         let fk = lines.foreign_keys[0].definition.clone();
         RT.block_on(collect(session.query(format!("alter table yadbc_m.lines drop foreign key lines_ibfk_1; {fk}")))).unwrap();
         RT.block_on(collect(session.query("drop database yadbc_m".into()))).unwrap();
+
+        // Not a test of its own: the catalog queries fail on tables dropped meanwhile.
+        for mode in ["default", "'NO_BACKSLASH_ESCAPES,ANSI_QUOTES'"] {
+            RT.block_on(collect(session.query(format!("set sql_mode = {mode}")))).unwrap();
+            let create = |s: &str| format!("drop database if exists {s}; create database {s}; create table {s}.t (id int primary key)");
+            only_one_schema(&session, create, |s| format!("drop database {s}"));
+        }
     }
 
     #[test]
@@ -495,5 +529,12 @@ mod tests {
         assert_eq!(objs(&s.functions), [("noop(n integer)", "procedure"), ("touch()", "trigger")]);
         assert!(s.functions[1].definition.starts_with("CREATE OR REPLACE FUNCTION yadbc_t.touch()"));
         RT.block_on(collect(session.query("drop schema yadbc_t cascade".into()))).unwrap();
+
+        // Not a test of its own: the catalog queries fail on tables dropped meanwhile.
+        for mode in ["on", "off"] {
+            RT.block_on(collect(session.query(format!("set standard_conforming_strings = {mode}")))).unwrap();
+            let create = |s: &str| format!("drop schema if exists {s} cascade; create schema {s}; create table {s}.t (id int primary key)");
+            only_one_schema(&session, create, |s| format!("drop schema {s} cascade"));
+        }
     }
 }

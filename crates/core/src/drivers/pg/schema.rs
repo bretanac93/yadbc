@@ -1,6 +1,11 @@
 //! The catalog queries behind [`crate::schema`].
 
-pub(crate) const COLUMNS: &str = "
+use crate::Dialect;
+
+/// The tables' columns, of every schema or `only` one.
+pub(crate) fn columns(only: Option<&str>) -> String {
+    let and = only.map_or(String::new(), |s| format!("and n.nspname = {}", Dialect::POSTGRES.literal(s)));
+    format!("
 select n.nspname, c.relname,
        case c.relkind when 'v' then 'view' when 'm' then 'matview' when 'f' then 'foreign' else 'table' end,
        a.attname, format_type(a.atttypid, a.atttypmod),
@@ -12,8 +17,9 @@ left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisd
 left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary and a.attnum = any(pk.indkey)
 where c.relkind in ('r', 'p', 'v', 'm', 'f')
   and not c.relispartition
-  and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%'
-order by array_position(current_schemas(false), n.nspname) nulls last, n.nspname, c.relname, a.attnum";
+  and n.nspname <> 'information_schema' and n.nspname not like 'pg\\_%' {and}
+order by array_position(current_schemas(false), n.nspname) nulls last, n.nspname, c.relname, a.attnum")
+}
 
 pub(crate) const OBJECTS: &str = "
 select n.nspname, t.relname, 'index', i.relname,
