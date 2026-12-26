@@ -85,6 +85,22 @@ impl Session {
         Ok(schemas)
     }
 
+    /// Like [`Session::tables`], on a new connection if this one turns out to be
+    /// closed. Returns the session to use from then on.
+    pub async fn tables_again(self) -> (Session, Result<Vec<Schema>, String>) {
+        let result = self.tables(None).await;
+        if result.is_ok() || !self.is_closed() {
+            return (self, result);
+        }
+        match self.fork().await {
+            Ok(new) => {
+                let result = new.tables(None).await;
+                (new, result)
+            }
+            Err(e) => (self, Err(e)),
+        }
+    }
+
     /// Reads the database's tables and their columns, and nothing else yet:
     /// [`Session::objects`] has the rest, which can take as long again. Only those
     /// of the schema named `only`, if given.
@@ -461,6 +477,24 @@ mod tests {
             RT.block_on(collect(session.query(format!("set sql_mode = {mode}")))).unwrap();
             let create = |s: &str| format!("drop database if exists {s}; create database {s}; create table {s}.t (id int primary key)");
             only_one_schema(&session, create, |s| format!("drop database {s}"));
+        }
+    }
+
+    #[test]
+    fn a_dropped_connection_is_replaced() {
+        let check = |session: Session, id: &str, kill: &str| {
+            let other = RT.block_on(session.fork()).unwrap();
+            let pid = RT.block_on(collect(session.query(id.into()))).unwrap().get(0, 0).unwrap().to_string();
+            RT.block_on(collect(other.query(kill.replace("{}", &pid)))).unwrap();
+            let (session, schemas) = RT.block_on(session.tables_again());
+            assert!(schemas.is_ok(), "{:?}", schemas.err());
+            assert!(!session.is_closed());
+        };
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            check(Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap()), "select pg_backend_pid()", "select pg_terminate_backend({})");
+        }
+        if let Some(my) = crate::tests::mysql() {
+            check(Session::Mysql(my), "select connection_id()", "kill {}");
         }
     }
 

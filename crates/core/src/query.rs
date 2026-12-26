@@ -111,6 +111,18 @@ impl Interrupt {
         !matches!(self, Interrupt::Sqlite(_))
     }
 
+    /// Waits while the database says it's still busy with what the connection ran,
+    /// as MySQL can be for minutes undoing a stopped write. Closing the connection
+    /// then would lose the open transaction for nothing. Postgres isn't asked: it
+    /// undoes at once, and a cancel fails the transaction there anyway.
+    pub(crate) async fn finished(&self) {
+        if let Interrupt::Mysql(opts, id) = self {
+            while crate::drivers::mysql::is_busy(opts, *id).await {
+                tokio::time::sleep(ASK_AGAIN).await;
+            }
+        }
+    }
+
     /// Closes a connection that doesn't answer. MySQL's is closed by the run,
     /// which has it.
     ///
@@ -143,6 +155,8 @@ enum Stage {
     Over,
 }
 
+/// How often a database that's still busy after a cancel is asked again.
+const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// How long a turn waits for its interrupt to arrive, on a network that hangs.
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 

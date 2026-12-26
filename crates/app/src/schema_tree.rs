@@ -168,7 +168,8 @@ impl SchemaTree {
         // Replacing the task drops a read under way, which may predate the change.
         let session = self.session.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let mut tables = match session.tables(None).await {
+            let (session, tables) = session.tables_again().await;
+            let mut tables = match tables {
                 Ok(tables) => Some(tables),
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
@@ -181,6 +182,7 @@ impl SchemaTree {
             // In place of nothing, the tables show before the rest is in. In place of
             // a whole catalog they'd make its indexes and functions go and come back.
             let shown = this.update(cx, |this, cx| {
+                this.session = session.clone();
                 if this.schemas.is_none() {
                     this.schemas = tables.take().map(Ok);
                     this.now(Reading::Objects, cx);

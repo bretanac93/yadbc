@@ -1,8 +1,9 @@
 //! Autocomplete: what fits at the cursor, as plain suggestions an editor can show.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::rc::Rc;
 
 use yadbc_core::Dialect;
 use yadbc_core::schema::Schema;
@@ -221,6 +222,7 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
     let relations = with_schemas(relations(&text[stmt]), schemas);
     let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
     let outer: Vec<&Relation> = relations.iter().filter(|r| !r.cte).collect();
+    let mut selects = Selects::new(schemas, &ctes);
     let schema_named = |name: &str| schemas.iter().find(|s| s.name.to_lowercase() == name);
     fn table_in<'a>(schema: &'a Schema, name: &str) -> Option<(&'a Schema, &'a yadbc_core::schema::Table)> {
         schema.tables.iter().find(|t| t.name.to_lowercase() == name).map(|t| (schema, t))
@@ -230,12 +232,13 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
     // A relation by its alias or name: a table, a CTE or a subquery.
     let relation = |name: &str| outer.iter().find(|r| r.alias.as_deref() == Some(name)).or_else(|| outer.iter().find(|r| r.alias.is_none() && r.name == name)).copied();
     let source = |r: &Relation| r.query.clone().or_else(|| ctes.iter().find(|c| c.name == r.name)?.query.clone());
-    let column_of = |r: &Relation, name: &str| -> Option<String> {
+    let mut column_of = |r: &Relation, name: &str| -> Option<String> {
         if let Some(t) = table_of(r, schemas) {
             let schema = schemas.iter().find(|s| s.tables.iter().any(|x| std::ptr::eq(x, t)))?;
             return t.columns.iter().find(|c| c.name.to_lowercase() == name).map(|c| describe_column(schema, t, c));
         }
-        let (col, detail) = output_columns(&source(r)?, schemas, &ctes, 0).into_iter().find(|(c, _)| c.to_lowercase() == name)?;
+        let columns = selects.columns(&source(r)?, 0);
+        let (col, detail) = columns.iter().find(|(c, _)| c.to_lowercase() == name)?;
         Some(format!("**{col}** {detail}\n\nfrom `{}`", r.name))
     };
 
@@ -258,7 +261,7 @@ pub fn describe(text: &str, offset: usize, schemas: &[Schema], dialect: Dialect)
                     return found(describe_table(schema, t));
                 }
                 if source(r).is_some() {
-                    let cols = output_columns(&source(r)?, schemas, &ctes, 0);
+                    let cols = selects.columns(&source(r)?, 0);
                     let list: Vec<String> = cols.iter().map(|(c, d)| format!("- {c} {d}")).collect();
                     return found(format!("**{}** (subquery or CTE)\n\n{}", r.name, list.join("\n")));
                 }
@@ -328,21 +331,50 @@ fn column_detail(c: &yadbc_core::schema::Column) -> String {
     }
 }
 
-/// The columns a select returns, with what's known of their types: each term's
-/// alias or column name; `*` and `t.*` from its tables. `ctes` are the
-/// statement's, for a select that reads one.
-fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8) -> Vec<(String, String)> {
+/// Names, with what's known of their types.
+type Columns = Vec<(String, String)>;
+
+/// Works out what one statement's selects return, each select once: every column
+/// that reads a CTE asks for all of the CTE's, so chained CTEs would otherwise
+/// cost their column count to the power of the chain's length.
+struct Selects<'a> {
+    schemas: &'a [Schema],
+    /// The statement's, for a select that reads one.
+    ctes: &'a [Relation],
+    /// By select and depth: near the depth limit, the same select knows less.
+    known: HashMap<(String, u8), Rc<Columns>>,
+}
+
+impl<'a> Selects<'a> {
+    fn new(schemas: &'a [Schema], ctes: &'a [Relation]) -> Self {
+        Self { schemas, ctes, known: HashMap::new() }
+    }
+
+    fn columns(&mut self, query: &str, depth: u8) -> Rc<Columns> {
+        let key = (query.to_string(), depth);
+        if let Some(columns) = self.known.get(&key) {
+            return columns.clone();
+        }
+        let columns = Rc::new(output_columns(query, self, depth));
+        self.known.insert(key, columns.clone());
+        columns
+    }
+}
+
+/// The columns a select returns: each term's alias or column name; `*` and
+/// `t.*` from its tables. Ask [`Selects::columns`], which remembers them.
+fn output_columns(query: &str, selects: &mut Selects, depth: u8) -> Columns {
     let Some(tree) = PARSER.with_borrow_mut(|p| p.parse(query, None)) else { return vec![] };
     let inner = relations(query);
-    // A relation's columns: a table's, or a CTE's or subquery's, worked out again.
-    let columns_of = |r: &Relation| -> Vec<(String, String)> {
-        if let Some(t) = table_of(r, schemas) {
-            return t.columns.iter().map(|c| (c.name.clone(), column_detail(c))).collect();
+    // A relation's columns: a table's, or a CTE's or subquery's.
+    let mut columns_of = |r: &Relation| -> Rc<Columns> {
+        if let Some(t) = table_of(r, selects.schemas) {
+            return Rc::new(t.columns.iter().map(|c| (c.name.clone(), column_detail(c))).collect());
         }
-        let query = r.query.as_ref().or_else(|| ctes.iter().find(|c| c.cte && c.name == r.name)?.query.as_ref());
+        let query = r.query.as_ref().or_else(|| selects.ctes.iter().find(|c| c.cte && c.name == r.name)?.query.as_ref());
         match query {
-            Some(q) if depth < 4 => output_columns(q, schemas, ctes, depth + 1),
-            _ => vec![],
+            Some(q) if depth < 4 => selects.columns(q, depth + 1),
+            _ => Rc::default(),
         }
     };
     let top = inner.iter().filter(|r| !r.cte).collect::<Vec<_>>();
@@ -367,7 +399,7 @@ fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8)
                 Some(q) => by_name(&q).into_iter().collect(),
                 None => top.clone(),
             };
-            let detail = from.iter().flat_map(|r| columns_of(r)).find(|(c, _)| c.to_lowercase() == name).map(|(_, d)| d);
+            let detail = from.iter().find_map(|r| columns_of(r).iter().find(|(c, _)| c.to_lowercase() == name).map(|(_, d)| d.clone()));
             (name, detail.unwrap_or_default())
         });
         if let Some(alias) = text(term.child_by_field_name("alias")) {
@@ -379,7 +411,9 @@ fn output_columns(query: &str, schemas: &[Schema], ctes: &[Relation], depth: u8)
                 Some(q) => by_name(&q).into_iter().collect(),
                 None => top.clone(),
             };
-            out.extend(from.iter().flat_map(|r| columns_of(r)));
+            for r in from {
+                out.extend_from_slice(&columns_of(r));
+            }
         } else if let Some(v) = value.filter(|v| v.kind() == "invocation") {
             out.extend(text(v.named_child(0).and_then(|r| r.child_by_field_name("name"))).map(|f| (f, String::new())));
         }
@@ -482,47 +516,49 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], di
 
     // label -> ((rank, order), kind, detail); a map dedups columns shared by many tables.
     let mut found: BTreeMap<String, ((u8, u16), Kind, String)> = BTreeMap::new();
-    let mut add = |label: &str, rank: (u8, u16), kind, detail: &str| {
+    // `detail` is a function because most names don't match what's typed.
+    let mut add = |label: &str, rank: (u8, u16), kind, detail: &dyn Fn() -> String| {
         if label.to_lowercase().starts_with(&prefix) {
-            let entry = found.entry(label.to_string()).or_insert((rank, kind, detail.to_string()));
+            let entry = found.entry(label.to_string()).or_insert_with(|| (rank, kind, detail()));
             if rank < entry.0 {
-                *entry = (rank, kind, detail.to_string());
+                *entry = (rank, kind, detail());
             }
         }
     };
     if qualifier.is_none() {
         for cte in relations.iter().filter(|r| r.cte) {
-            add(&cte.name, (table_rank, 0), Kind::Table, "with");
+            add(&cte.name, (table_rank, 0), Kind::Table, &|| "with".into());
         }
     }
     // Columns of the CTEs and subqueries the statement reads: `r.` lists one's,
     // and in an expression they're the statement's own columns.
     let ctes: Vec<Relation> = relations.iter().filter(|r| r.cte).cloned().collect();
+    let mut selects = Selects::new(schemas, &ctes);
     for r in relations.iter().filter(|r| !r.cte) {
         let query = r.query.as_ref().or_else(|| ctes.iter().find(|c| c.name == r.name)?.query.as_ref());
         let Some(query) = query else { continue };
         let named = qualifier.is_some() && (alias == Some(r) || (alias.is_none() && qualifier.as_ref() == Some(&r.name)));
         if named || (qualifier.is_none() && ctx != Ctx::Table) {
-            for (name, detail) in output_columns(query, schemas, &ctes, 0) {
-                add(&name, (if named { 0 } else { mentioned_col_rank }, 0), Kind::Column, &detail);
+            for (name, detail) in selects.columns(query, 0).iter() {
+                add(name, (if named { 0 } else { mentioned_col_rank }, 0), Kind::Column, &|| detail.clone());
             }
         }
     }
     for schema in schemas {
         if qualifier.is_none() && schemas.len() > 1 {
-            add(&schema.name, (table_rank, 0), Kind::Schema, "schema");
+            add(&schema.name, (table_rank, 0), Kind::Schema, &|| "schema".into());
         }
         let in_schema = qualified_schema(&schema.name);
         for table in &schema.tables {
             if qualifier.is_none() || in_schema {
-                add(&table.name, (if in_schema { 0 } else { table_rank }, 0), Kind::Table, &schema.name);
+                add(&table.name, (if in_schema { 0 } else { table_rank }, 0), Kind::Table, &|| schema.name.clone());
             }
             let is_table = qualified_table(&schema.name, &table.name);
             // Where a table goes, only tables: columns there are noise.
             if (qualifier.is_none() && ctx != Ctx::Table) || is_table {
                 let rank = if is_table { 0 } else if mentions(&schema.name, &table.name) { mentioned_col_rank } else { other_col_rank };
                 for col in &table.columns {
-                    add(&col.name, (rank, 0), Kind::Column, &column_detail(col));
+                    add(&col.name, (rank, 0), Kind::Column, &|| column_detail(col));
                 }
             }
         }
@@ -532,7 +568,7 @@ pub fn complete(text: &str, offset: usize, invoked: bool, schemas: &[Schema], di
         let upper = before[prefix_start..].starts_with(|c: char| c.is_ascii_uppercase());
         for kw in KEYWORDS {
             let rank = keyword_rank(kw);
-            add(&if upper { kw.to_uppercase() } else { kw.to_string() }, rank, Kind::Keyword, "");
+            add(&if upper { kw.to_uppercase() } else { kw.to_string() }, rank, Kind::Keyword, &String::new);
         }
     }
 
@@ -663,5 +699,40 @@ mod tests {
         assert!(hover("select * from users|").is_none(), "the space after it");
         // Nothing typed and not asked: nothing.
         assert!(complete("select ", 7, false, &schemas, Dialect::POSTGRES).items.is_empty());
+    }
+
+    #[test]
+    fn chained_ctes_are_worked_out_once() {
+        // Once per column that reads them, this would be 60^4 selects and never finish.
+        let names: Vec<String> = (0..60).map(|i| format!("col_{i}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let schemas = [Schema { name: "public".into(), tables: vec![table("orders", &names)], functions: vec![] }];
+        let list = names.join(", ");
+        let mut sql = format!("with s0 as (select {list} from orders)");
+        for i in 1..5 {
+            sql += &format!(", s{i} as (select {list} from s{})", i - 1);
+        }
+        sql += " select x.col_7 from s4 x";
+        let at = sql.find("x.col_7").unwrap() + "x.col_7".len();
+        let found = complete(&sql, at, false, &schemas, Dialect::POSTGRES).items;
+        assert_eq!(found, [Suggestion { label: "col_7".into(), kind: Kind::Column, detail: "int4".into() }]);
+        let (_, hover) = describe(&sql, at - 1, &schemas, Dialect::POSTGRES).unwrap();
+        assert_eq!(hover, "**col_7** int4\n\nfrom `s4`");
+    }
+
+    #[test]
+    fn a_select_read_at_two_depths_keeps_both_answers() {
+        // `s5` reads `s1` at the depth limit, where its column's type is lost. That
+        // must not stand for `s1` read directly, which comes later.
+        let schemas = [Schema { name: "public".into(), tables: vec![table("orders", &["id"])], functions: vec![] }];
+        let mut sql = "with recursive ".to_string();
+        for i in (1..=6).rev() {
+            sql += &format!("s{i} as (select c{0} as c{i} from s{0}), ", i - 1);
+        }
+        sql += "s0 as (select id as c0 from orders) select c1";
+        let at = sql.len();
+        sql += " from s6";
+        let found = complete(&sql, at, false, &schemas, Dialect::POSTGRES).items;
+        assert_eq!(found, [Suggestion { label: "c1".into(), kind: Kind::Column, detail: "int4".into() }]);
     }
 }
