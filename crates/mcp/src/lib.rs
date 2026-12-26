@@ -215,10 +215,7 @@ impl Server {
         let mut target = self.target(args).map_err(Failure::ours)?;
         let session = self.session(&mut target)?;
         let mut out = String::new();
-        for schema in self.rt.block_on(session.schema()).map_err(|e| Failure::database(e, None))? {
-            if only.is_some_and(|s| s != schema.name) {
-                continue;
-            }
+        for schema in self.rt.block_on(session.tables(only)).map_err(|e| Failure::database(e, None))? {
             for table in schema.tables {
                 let kind = match table.kind {
                     TableKind::Table => "",

@@ -282,9 +282,10 @@ impl QueryView {
                 .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.filter).small().cleanable(true).aria_label("Filter rows")))
                 .children(self.related_button(cx))
                 .map(|bar| match &b.pk {
-                    None if finished => bar.child(div().text_color(cx.theme().muted_foreground).child(
-                        if self.session.is_read_only() { "Read-only connection" } else { "Read-only: no primary key" },
-                    )),
+                    None if finished => bar
+                        .child(div().text_color(cx.theme().muted_foreground).child(self.why_read_only(cx)))
+                        // Edits staged before the key was dropped.
+                        .children(self.save_buttons(cx)),
                     None => bar,
                     Some(_) => {
                         let grid = self.table.read(cx).delegate();

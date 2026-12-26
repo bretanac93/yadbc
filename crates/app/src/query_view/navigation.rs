@@ -83,6 +83,7 @@ impl QueryView {
         match outgoing.into_iter().find(|l| l.columns.contains(&name)) {
             Some(Link { target: Some(target), .. }) => self.follow(target, window, cx),
             Some(Link { label, .. }) => self.notice = Some(Err(format!("Nothing to open: {label}."))),
+            None if self.sidebar.read(cx).is_loading() => self.notice = Some(Err("Foreign keys are still loading. Try again in a moment.".into())),
             None => self.notice = Some(Err(format!("{name} isn't a foreign key. Use Related to see links."))),
         }
         cx.notify();

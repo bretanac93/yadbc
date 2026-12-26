@@ -26,7 +26,7 @@ use crate::changes::Changes;
 use crate::history_panel::Recorder;
 use crate::proposals::{Dispatch, Ended};
 use crate::completions::SqlCompletions;
-use crate::schema_tree::SchemaTree;
+use crate::schema_tree::{CatalogChanged, SchemaTree};
 
 mod browsing;
 mod checking;
@@ -291,6 +291,7 @@ impl QueryView {
         let vim = VimCursor::new(&editor, cx);
         // Cursor moves by mouse or arrows too, so follow every editor change.
         let follow_cursor = cx.observe(&editor, |this, _, cx| this.update_vim_block(cx));
+        let follow_catalog = cx.subscribe(&sidebar, |this, _, _: &CatalogChanged, cx| this.follow_catalog(cx));
         Self {
             session,
             recorder,
@@ -364,6 +365,7 @@ impl QueryView {
                     })
                 },
                 run_on_ctrl_enter,
+                follow_catalog,
                 apply_filter,
                 edit_on_double_click,
                 // Whatever typing hasn't been written yet, when the tab closes or the app quits.

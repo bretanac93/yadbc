@@ -1,6 +1,8 @@
 //! The catalog queries behind [`crate::schema`]. A MySQL "database" is listed
 //! as a schema: the one connected to first.
 
+use crate::Dialect;
+
 /// The system databases, left out.
 macro_rules! user_schemas {
     ($column:literal) => {
@@ -8,17 +10,24 @@ macro_rules! user_schemas {
     };
 }
 
-pub(crate) const COLUMNS: &str = concat!(
-    "
+/// The tables' columns, of every database or `only` one.
+pub(crate) fn columns(only: Option<&str>) -> String {
+    let and = only.map_or(String::new(), |s| format!("and t.table_schema = {}", Dialect::MYSQL.literal(s)));
+    format!(
+        concat!(
+            "
 select t.table_schema, t.table_name, if(t.table_type = 'VIEW', 'view', 'table'),
        c.column_name, c.column_type, c.is_nullable = 'YES', c.column_key = 'PRI'
 from information_schema.tables t
 left join information_schema.columns c on c.table_schema = t.table_schema and c.table_name = t.table_name
 where ",
-    user_schemas!("t.table_schema"),
-    "
+            user_schemas!("t.table_schema"),
+            " {}
 order by t.table_schema <> coalesce(database(), ''), t.table_schema, t.table_name, c.ordinal_position"
-);
+        ),
+        and
+    )
+}
 
 /// `` `name` ``, as SQL that builds it from a column.
 macro_rules! q {
@@ -27,6 +36,8 @@ macro_rules! q {
     };
 }
 
+// A foreign key's name is enough to find its rules, but without the table's too
+// MySQL may go through all the keys of the database for each one.
 pub(crate) const OBJECTS: &str = concat!(
     "
 select s.table_schema, s.table_name, 'index', s.index_name,
@@ -76,7 +87,7 @@ select k.table_schema, k.table_name, 'foreign key', k.constraint_name,
               if(max(r.delete_rule) in ('NO ACTION', 'RESTRICT'), '', concat(' on delete ', lower(max(r.delete_rule)))),
               if(max(r.update_rule) in ('NO ACTION', 'RESTRICT'), '', concat(' on update ', lower(max(r.update_rule)))), ';')
 from information_schema.key_column_usage k
-join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name
+join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name
 where k.referenced_table_name is not null and ",
     user_schemas!("k.table_schema"),
     "
