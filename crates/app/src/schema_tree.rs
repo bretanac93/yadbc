@@ -94,8 +94,9 @@ impl SchemaTree {
         self.schemas = None;
         let session = self.session.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let result = session.schema().await;
+            let (session, result) = session.schema_again().await;
             let _ = this.update(cx, |this, cx| {
+                this.session = session;
                 this.schemas = Some(result);
                 this.rebuild(cx);
             });
