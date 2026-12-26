@@ -501,7 +501,12 @@ mod tests {
     #[test]
     fn pg_schema() {
         let Ok(url) = std::env::var("YADBC_TEST_PG") else { return };
-        let session = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
+        let server = Session::Pg(RT.block_on(crate::Pg::connect_url(&url)).unwrap());
+        // A database of its own: reading the catalog fails if another test drops a table meanwhile.
+        for sql in ["drop database if exists yadbc_catalog with (force)", "create database yadbc_catalog"] {
+            RT.block_on(collect(server.query(sql.into()))).unwrap();
+        }
+        let session = RT.block_on(server.with_database("yadbc_catalog")).unwrap();
         let setup = "drop schema if exists yadbc_t cascade;
             create schema yadbc_t;
             create table yadbc_t.orders (id bigint, line int, note varchar(20), primary key (id, line));
@@ -564,11 +569,11 @@ mod tests {
         assert!(s.functions[1].definition.starts_with("CREATE OR REPLACE FUNCTION yadbc_t.touch()"));
         RT.block_on(collect(session.query("drop schema yadbc_t cascade".into()))).unwrap();
 
-        // Not a test of its own: the catalog queries fail on tables dropped meanwhile.
         for mode in ["on", "off"] {
             RT.block_on(collect(session.query(format!("set standard_conforming_strings = {mode}")))).unwrap();
             let create = |s: &str| format!("drop schema if exists {s} cascade; create schema {s}; create table {s}.t (id int primary key)");
             only_one_schema(&session, create, |s| format!("drop schema {s} cascade"));
         }
+        RT.block_on(collect(server.query("drop database yadbc_catalog with (force)".into()))).unwrap();
     }
 }

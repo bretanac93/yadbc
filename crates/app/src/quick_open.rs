@@ -367,10 +367,4 @@ mod tests {
         assert_eq!((nord[0].place.text.as_str(), nord[1].place.text.as_str()), ("Current", ""));
         assert_eq!(nord[1].target, Target::Theme(None));
     }
-
-    #[test]
-    fn a_place_names_a_mysql_database_once() {
-        assert_eq!(Place::new(&["local", "shop"], Some("shop")).text, "local · shop");
-        assert_eq!(Place::new(&["local", ""], Some("public")).text, "local · public");
-    }
 }

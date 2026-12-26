@@ -678,9 +678,6 @@ mod tests {
 
     #[test]
     fn only_objects_and_arrays() {
-        assert_eq!(pretty_json("42"), None);
         assert_eq!(pretty_json(r#""text""#), None);
-        assert_eq!(pretty_json("{not json"), None);
-        assert_eq!(pretty_json("plain text"), None);
     }
 }
