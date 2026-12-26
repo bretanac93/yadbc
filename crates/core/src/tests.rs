@@ -85,6 +85,105 @@ fn sqlite_runs_every_statement() {
     std::fs::remove_file(&path).unwrap();
 }
 
+/// A script runs with a NUL after it, which must not show: the same results and
+/// table, message and position as when SQLite is given the bare text.
+#[test]
+fn sqlite_scripts_run_as_their_bare_text_does() {
+    let dir = std::env::temp_dir().join(format!("yadbc-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fresh = |name: &str| {
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let table = |path: &str| -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("select quote(x) from t order by rowid").unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    // How many statements had columns, and the error with its position.
+    let bare = |path: &str, sql: &str| {
+        use rusqlite::fallible_iterator::FallibleIterator as _;
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let (mut batch, mut results) = (rusqlite::Batch::new(&conn, sql), 0);
+        let mut run = || -> rusqlite::Result<()> {
+            while let Some(mut stmt) = batch.next()? {
+                results += usize::from(stmt.column_count() > 0);
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+            }
+            Ok(())
+        };
+        let error = run().err().map(|e| {
+            let at = match &e {
+                rusqlite::Error::SqlInputError { offset, sql: rest, .. } => Some(sql.len() - rest.len() + usize::try_from(*offset).unwrap()),
+                _ => None,
+            };
+            (e.to_string(), at)
+        });
+        (results, error)
+    };
+    let trigger = "create trigger g after insert on t when new.x < 5 begin insert into t values (new.x + 5); select 1; end; insert into t values (1);";
+    let cases = [
+        // Nothing to run.
+        "", " \n", ";", ";;\n;", "-- only this", "/* only this */", "/* never closed", "\0", "\0\0",
+        // How a script can end.
+        "insert into t values (1)", "insert into t values (1);", "insert into t values (1);\n\n", "insert into t values (1); -- done",
+        "insert into t values (1) -- done", "insert into t values (1); /* done */", "insert into t values (1); /* never closed",
+        "insert into t values (1);;", "select 1; select 2",
+        // Errors in the first, a middle and the last statement, some without a position.
+        "selec 1; insert into t values (1);", "insert into t values (1); insert into nope values (2); insert into t values (3);",
+        "insert into t values (1); select nope from t; insert into t values (3)", "insert into t values (1);\nselect * frm t", "insert into t values (1); select nope",
+        "insert into t values (1); select nope;\n-- done", "insert into t values (1); select abs('a', 'b')", "insert into t values (1); select abs(-9223372036854775808); select 2",
+        // The last statement isn't finished.
+        "insert into t values (1); insert into t values (", "insert into t values (1); select", "insert into t values (1); insert into t values ('open",
+        "insert into t values (1); select \"open", "insert into t values (1); select x'0", "insert into t values (1); create trigger g after insert on t begin select 1;",
+        // Text of several bytes a character, before, at and after an error.
+        "insert into t values ('añ€🦀'); insert into t values ('é')", "insert into t values ('añ€🦀'); select ñandú from t; select '🦀'", "select '🦀' as 🦀; select * frm 🦀", "insert into t values ('é'); 🦀",
+        // Statements within a statement.
+        trigger, "create trigger g after insert on t begin select 1; selec 2; end; select 1",
+        // Text with a NUL of its own: SQLite reads no further.
+        "insert into t values (1);\0insert into t values (2);", "insert into t values (1)\0; insert into t values (2);", "insert into t values (1); insert into t values ('a\0b'); select 1",
+        "insert into t values (1); selec\0", "insert into t values (1);\0", "insert into t values (1);\0\0", "\0insert into t values (1);", "insert into t values (1); -- a\0b\ninsert into t values (2);",
+    ];
+    for sql in cases {
+        let (ours, theirs) = (fresh("ours.db"), fresh("theirs.db"));
+        let (results, error) = all_results(&sqlite(ours.clone(), sql.into()));
+        assert_eq!((results.len(), error), bare(&theirs, sql), "{sql:?}");
+        assert_eq!(table(&ours), table(&theirs), "{sql:?}");
+
+        // Saves and imports.
+        let (ours, theirs) = (fresh("ours.db"), fresh("theirs.db"));
+        let error = RT.block_on(Sqlite::new(&ours).execute_atomically(sql.into(), Transaction::default())).err();
+        let conn = rusqlite::Connection::open(&theirs).unwrap();
+        conn.execute_batch("begin").unwrap();
+        assert_eq!(error, conn.execute_batch(sql).err().map(|e| e.to_string()), "{sql:?}");
+        conn.execute_batch(if error.is_none() { "commit" } else { "rollback" }).unwrap();
+        assert_eq!(table(&ours), table(&theirs), "{sql:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Each statement must cost what it is long, not what's left of the script. Copying
+/// the rest for each of these adds up to 600 GB, minutes of it.
+#[test]
+fn sqlite_long_scripts_take_time_by_their_length() {
+    let path = std::env::temp_dir().join(format!("yadbc-long-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
+    let session = Session::Sqlite(Sqlite::new(path.to_string_lossy()));
+    let sql = "delete from t;".repeat(5_000) + "--" + &"x".repeat(60 << 20);
+    let started = Instant::now();
+    let (_, error) = all_results(&session.query(format!("begin;{sql}\n;commit")));
+    assert_eq!(error.map(|(message, _)| message), None);
+    RT.block_on(session.apply(vec![sql])).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    drop(session);
+    std::fs::remove_file(&path).unwrap();
+}
+
 #[test]
 fn chunk_roundtrip() {
     let mut c = Chunk::new(2);
