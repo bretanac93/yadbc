@@ -36,6 +36,8 @@ macro_rules! q {
     };
 }
 
+// A foreign key's name is enough to find its rules, but without the table's too
+// MySQL may go through all the keys of the database for each one.
 pub(crate) const OBJECTS: &str = concat!(
     "
 select s.table_schema, s.table_name, 'index', s.index_name,
@@ -85,7 +87,7 @@ select k.table_schema, k.table_name, 'foreign key', k.constraint_name,
               if(max(r.delete_rule) in ('NO ACTION', 'RESTRICT'), '', concat(' on delete ', lower(max(r.delete_rule)))),
               if(max(r.update_rule) in ('NO ACTION', 'RESTRICT'), '', concat(' on update ', lower(max(r.update_rule)))), ';')
 from information_schema.key_column_usage k
-join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name
+join information_schema.referential_constraints r on r.constraint_schema = k.constraint_schema and r.constraint_name = k.constraint_name and r.table_name = k.table_name
 where k.referenced_table_name is not null and ",
     user_schemas!("k.table_schema"),
     "
