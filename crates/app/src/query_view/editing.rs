@@ -28,12 +28,12 @@ impl QueryView {
         let sidebar = self.sidebar.read(cx);
         if self.session.is_read_only() {
             "Read-only connection"
+        } else if sidebar.is_current() {
+            "Read-only: no primary key"
         } else if sidebar.is_loading() {
             "Checking for a primary key…"
-        } else if !sidebar.is_current() {
-            "Read-only: couldn't check for a primary key"
         } else {
-            "Read-only: no primary key"
+            "Read-only: couldn't check for a primary key"
         }
     }
 

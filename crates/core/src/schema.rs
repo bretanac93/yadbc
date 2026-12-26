@@ -77,23 +77,53 @@ pub struct Column {
 impl Session {
     /// Reads the database's tables, their columns and other objects. Awaitable from any executor.
     pub async fn schema(&self) -> Result<Vec<Schema>, String> {
-        let (sql, objects, foreign_keys) = match self {
-            Session::Pg(_) => (pg::schema::COLUMNS, pg::schema::OBJECTS, pg::schema::FOREIGN_KEYS),
-            Session::Mysql(_) => (mysql::schema::COLUMNS, mysql::schema::OBJECTS, mysql::schema::FOREIGN_KEYS),
-            Session::Sqlite(_) => (sqlite::schema::COLUMNS, sqlite::schema::OBJECTS, sqlite::schema::FOREIGN_KEYS),
-            Session::Synthetic { .. } => return Ok(vec![]),
-        };
-        let mut schemas = build(&collect(self.query(sql.to_string())).await?);
-        // Tables are what matter most: show them even if this fails (permissions, an old server).
-        match collect(self.query(objects.to_string())).await {
-            Ok(rs) => attach(&mut schemas, &rs),
-            Err(e) => eprintln!("couldn't load indexes, triggers and functions: {e}"),
-        }
-        match collect(self.query(foreign_keys.to_string())).await {
-            Ok(rs) => attach_references(&mut schemas, &rs),
-            Err(e) => eprintln!("couldn't load foreign keys to follow: {e}"),
+        let mut schemas = self.tables().await?;
+        // Tables are what matter most: give them even if the rest fails (permissions, an old server).
+        if let Some(e) = self.objects().await.attach(&mut schemas) {
+            eprintln!("couldn't load indexes, foreign keys, triggers and functions: {e}");
         }
         Ok(schemas)
+    }
+
+    /// Reads the database's tables and their columns, and nothing else yet:
+    /// [`Session::objects`] has the rest, which can take as long again.
+    pub async fn tables(&self) -> Result<Vec<Schema>, String> {
+        let sql = match self {
+            Session::Pg(_) => pg::schema::COLUMNS,
+            Session::Mysql(_) => mysql::schema::COLUMNS,
+            Session::Sqlite(_) => sqlite::schema::COLUMNS,
+            Session::Synthetic { .. } => return Ok(vec![]),
+        };
+        Ok(build(&collect(self.query(sql.to_string())).await?))
+    }
+
+    /// Reads what [`Session::tables`] leaves out: indexes, foreign keys, triggers and functions.
+    pub async fn objects(&self) -> Objects {
+        let (objects, foreign_keys) = match self {
+            Session::Pg(_) => (pg::schema::OBJECTS, pg::schema::FOREIGN_KEYS),
+            Session::Mysql(_) => (mysql::schema::OBJECTS, mysql::schema::FOREIGN_KEYS),
+            Session::Sqlite(_) => (sqlite::schema::OBJECTS, sqlite::schema::FOREIGN_KEYS),
+            Session::Synthetic { .. } => return Objects { objects: Ok(ResultSet::default()), foreign_keys: Ok(ResultSet::default()) },
+        };
+        Objects {
+            objects: collect(self.query(objects.to_string())).await,
+            foreign_keys: collect(self.query(foreign_keys.to_string())).await,
+        }
+    }
+}
+
+/// A database's indexes, foreign keys, triggers and functions, as read.
+pub struct Objects {
+    objects: Result<ResultSet, String>,
+    foreign_keys: Result<ResultSet, String>,
+}
+
+impl Objects {
+    /// Puts each on its table or schema. Returns the error if some couldn't be read.
+    pub fn attach(self, schemas: &mut Vec<Schema>) -> Option<String> {
+        let objects = self.objects.map(|rs| attach(schemas, &rs));
+        let foreign_keys = self.foreign_keys.map(|rs| attach_references(schemas, &rs));
+        objects.and(foreign_keys).err()
     }
 }
 
@@ -304,6 +334,16 @@ mod tests {
         let session = Session::Sqlite(crate::Sqlite::new(path.to_string_lossy()));
         let schemas = RT.block_on(session.schema()).unwrap();
         assert_eq!(schemas.len(), 1);
+        // What shows first has every column and key already.
+        let mut first = RT.block_on(session.tables()).unwrap();
+        let columns = |s: &[Schema]| s[0].tables.iter().map(|t| (t.name.clone(), t.columns.clone())).collect::<Vec<_>>();
+        assert_eq!(columns(&first), columns(&schemas));
+        assert!(first[0].tables.iter().all(|t| t.indexes.is_empty() && t.references.is_empty()));
+        // One part failing doesn't lose the other.
+        let mut objects = RT.block_on(session.objects());
+        objects.objects = Err("denied".into());
+        assert_eq!(objects.attach(&mut first), Some("denied".into()));
+        assert_eq!(first[0].tables[3].references, schemas[0].tables[3].references);
         let tables = &schemas[0].tables;
         let names: Vec<_> = tables.iter().map(|t| (t.name.as_str(), t.kind)).collect();
         assert_eq!(

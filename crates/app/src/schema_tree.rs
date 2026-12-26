@@ -30,17 +30,20 @@ pub struct CatalogChanged;
 enum Reading {
     /// The tables shown, if any, may be out of date.
     Tables,
+    /// The tables and columns are in; their indexes, foreign keys and functions aren't.
+    Objects,
     Done,
+    /// The tables and columns are in, but some of the rest couldn't be read.
+    Partly(String),
     Failed(String),
 }
 
-/// Ends a read of the catalog: `shown` is what's on screen, `read` what came.
-fn finish(shown: &mut Option<Result<Vec<Schema>, String>>, read: Result<Vec<Schema>, String>) -> Reading {
-    let failure = read.as_ref().err().cloned();
-    if failure.is_none() || !matches!(shown, Some(Ok(_))) {
-        *shown = Some(read);
+/// Ends a read of the catalog that failed: `shown` is what's on screen.
+fn fail(shown: &mut Option<Result<Vec<Schema>, String>>, error: String) -> Reading {
+    if !matches!(shown, Some(Ok(_))) {
+        *shown = Some(Err(error.clone()));
     }
-    failure.map_or(Reading::Done, Reading::Failed)
+    Reading::Failed(error)
 }
 
 /// What a tree row stands for, looked up by the row's id while drawing it.
@@ -132,11 +135,11 @@ impl SchemaTree {
     /// Whether the tables shown are the database's, as far as we know: not while
     /// they're read again, as after a change to the schema, nor once that failed.
     pub fn is_current(&self) -> bool {
-        self.reading == Reading::Done
+        matches!(self.reading, Reading::Objects | Reading::Done | Reading::Partly(_))
     }
 
     pub fn is_loading(&self) -> bool {
-        self.reading == Reading::Tables
+        matches!(self.reading, Reading::Tables | Reading::Objects)
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -146,18 +149,46 @@ impl SchemaTree {
         // Replacing the task drops a read under way, which may predate the change.
         let session = self.session.clone();
         self._load = Some(cx.spawn(async move |this, cx| {
-            let result = session.schema().await;
-            let _ = this.update(cx, |this, cx| {
-                this.reading = finish(&mut this.schemas, result);
-                if this.is_current() {
-                    this.rebuild(cx);
+            let mut tables = match session.tables().await {
+                Ok(tables) => Some(tables),
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let reading = fail(&mut this.schemas, e);
+                        this.now(reading, cx);
+                    });
+                    return;
                 }
-                cx.emit(CatalogChanged);
-                cx.notify();
+            };
+            // In place of nothing, the tables show before the rest is in. In place of
+            // a whole catalog they'd make its indexes and functions go and come back.
+            let shown = this.update(cx, |this, cx| {
+                if this.schemas.is_none() {
+                    this.schemas = tables.take().map(Ok);
+                    this.now(Reading::Objects, cx);
+                }
+            });
+            if shown.is_err() {
+                return;
+            }
+            let objects = session.objects().await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(tables) = tables {
+                    this.schemas = Some(Ok(tables));
+                }
+                let Some(Ok(schemas)) = &mut this.schemas else { return };
+                let reading = objects.attach(schemas).map_or(Reading::Done, Reading::Partly);
+                this.now(reading, cx);
             });
         }));
         cx.emit(CatalogChanged);
         cx.notify();
+    }
+
+    /// The read of the catalog got to `reading`; `schemas` has what came of it.
+    fn now(&mut self, reading: Reading, cx: &mut Context<Self>) {
+        self.reading = reading;
+        self.rebuild(cx);
+        cx.emit(CatalogChanged);
     }
 
     /// Opens `schema` in the tree and selects it. A database's only schema has
@@ -249,13 +280,18 @@ impl SchemaTree {
 impl Render for SchemaTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
+        // Beside a tree that's there already; without one, its place says "Loading…".
+        let progress = match self.reading {
+            Reading::Tables if self.schemas.is_some() => Some("Refreshing…"),
+            Reading::Objects => Some("Loading…"),
+            _ => None,
+        };
         let header = h_flex()
             .gap_1()
             .px_2()
             .h(px(30.))
             .child(div().flex_1().child(Input::new(&self.filter).small().appearance(false).aria_label("Filter tables").cleanable(true)))
-            // Next to a tree that's still there; without one, the tree's place says it.
-            .children((self.is_loading() && self.schemas.is_some()).then(|| div().flex_shrink_0().text_xs().text_color(muted).child("Refreshing…")))
+            .children(progress.map(|text| div().flex_shrink_0().text_xs().text_color(muted).child(text)))
             .child(
                 Button::new("reload-schema")
                     .ghost()
@@ -268,6 +304,7 @@ impl Render for SchemaTree {
             );
         let failure = match (&self.reading, &self.schemas) {
             (Reading::Failed(e), Some(Ok(_))) => Some(format!("Couldn't refresh the schema, so this may be out of date: {e}")),
+            (Reading::Partly(e), _) => Some(format!("Couldn't load all indexes, foreign keys, triggers and functions: {e}")),
             _ => None,
         };
         let body = match &self.schemas {
@@ -346,7 +383,7 @@ impl Render for SchemaTree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reading, Schema, finish};
+    use super::{Reading, Schema, fail};
 
     fn catalog(schema: &str) -> Vec<Schema> {
         vec![Schema { name: schema.into(), tables: vec![], functions: vec![] }]
@@ -355,12 +392,10 @@ mod tests {
     #[test]
     fn a_failed_reload_keeps_the_catalog_and_says_so() {
         let mut shown = None;
-        assert_eq!(finish(&mut shown, Err("no route".into())), Reading::Failed("no route".into()));
+        assert_eq!(fail(&mut shown, "no route".into()), Reading::Failed("no route".into()));
         assert_eq!(shown, Some(Err("no route".into())), "nothing better to show");
-        assert_eq!(finish(&mut shown, Ok(catalog("old"))), Reading::Done);
-        assert_eq!(finish(&mut shown, Err("dropped".into())), Reading::Failed("dropped".into()));
+        shown = Some(Ok(catalog("old")));
+        assert_eq!(fail(&mut shown, "dropped".into()), Reading::Failed("dropped".into()));
         assert_eq!(shown, Some(Ok(catalog("old"))));
-        assert_eq!(finish(&mut shown, Ok(catalog("new"))), Reading::Done);
-        assert_eq!(shown, Some(Ok(catalog("new"))));
     }
 }
