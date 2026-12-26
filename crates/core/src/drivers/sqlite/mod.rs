@@ -111,6 +111,7 @@ impl Sqlite {
     }
 
     pub(crate) fn query(&self, sql: String) -> Query {
+        let sql = terminated(sql);
         let (mut sink, events, turn) = Sink::new();
         let (this, this_turn) = (Self { owner: None, ..self.clone() }, turn.clone());
         let handle = Arc::new(OnceLock::new());
@@ -146,7 +147,7 @@ impl Sqlite {
                 _ => None,
             };
             sink.interrupted = result.as_ref().is_err_and(interrupted);
-            sink.finish(result.map_err(|e| e.to_string()), at, code);
+            sink.finish(result.map_err(message), at, code);
         });
         Query { events, stopper: Stopper { turn, interrupt }, _owner: self.owner.clone() }
     }
@@ -181,6 +182,7 @@ impl Sqlite {
     /// Runs `sql`, several statements, all or none. Inside an open transaction
     /// they stay uncommitted with the rest of it.
     pub(crate) async fn execute_atomically(&self, sql: String, before: Transaction) -> Result<(), String> {
+        let sql = terminated(sql);
         let this = Self { owner: None, ..self.clone() };
         RT.spawn_blocking(move || {
             let turn = Arc::<Turn>::default();
@@ -206,7 +208,10 @@ impl Sqlite {
                 let _ = conn.execute_batch(&undo);
             }
             this.track(conn);
-            result.map_err(|e| turn.failure(e.to_string(), interrupted(&e)))
+            result.map_err(|e| {
+                let interrupted = interrupted(&e);
+                turn.failure(message(e), interrupted)
+            })
         })
         .await
         .map_err(|e| e.to_string())?
@@ -215,6 +220,23 @@ impl Sqlite {
     pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
         check(self.path.clone(), sql).await
     }
+}
+
+/// `sql` with a NUL at its end. SQLite reads a script in place if it has one, and
+/// otherwise copies all that's left of it for every statement.
+fn terminated(mut sql: String) -> String {
+    sql.push('\0');
+    sql
+}
+
+/// What `e` says, without the NUL that [`terminated`] added to the SQL it quotes.
+fn message(mut e: rusqlite::Error) -> String {
+    if let rusqlite::Error::SqlInputError { sql, .. } = &mut e
+        && sql.ends_with('\0')
+    {
+        sql.pop();
+    }
+    e.to_string()
 }
 
 /// Runs `work` waiting for another connection's lock only just longer than
@@ -261,7 +283,8 @@ pub fn sqlite(path: String, sql: String) -> Query {
     Sqlite::new(path).query(sql)
 }
 
-/// Each statement in turn; like Postgres, each one with columns starts a new result.
+/// Each statement of `sql`, [`terminated`], in turn; like Postgres, each one with
+/// columns starts a new result.
 /// `replaced`: the file is no longer the one at its path, so only a rollback may run.
 fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite, replaced: bool) -> rusqlite::Result<u64> {
     use rusqlite::fallible_iterator::FallibleIterator as _;
