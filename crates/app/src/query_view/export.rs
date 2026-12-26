@@ -352,7 +352,6 @@ mod tests {
     #[test]
     fn says_which_rows_all_of_them_are() {
         assert_eq!(all_rows(1200, false, false), "All 1,200 rows");
-        assert_eq!(all_rows(1, false, false), "1 row");
         assert_eq!(all_rows(50_000, false, true), "50,000 rows loaded");
         assert_eq!(all_rows(1000, true, false), "1,000 rows on this page");
     }

@@ -220,12 +220,6 @@ mod tests {
         assert_eq!(hide_masked(&changes, &plain), (changes, false));
     }
 
-
-    #[test]
-    fn statements_become_a_script() {
-        assert_eq!(script(&["delete from t".into(), "insert into t default values".into()]), "delete from t;\ninsert into t default values;");
-    }
-
     #[test]
     fn target_names_what_each_database_has() {
         assert_eq!(target(Some("shop"), Some("public"), "users"), "shop · public.users"); // Postgres

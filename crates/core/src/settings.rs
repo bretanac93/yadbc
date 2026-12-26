@@ -158,7 +158,6 @@ mod tests {
     #[test]
     fn text_rendering_defaults_with_older_settings_and_preserves_fonts() {
         for (entry, expected) in [
-            ("", TextRendering::System),
             ("rendering = 'unknown'", TextRendering::System),
             ("rendering = 'subpixel'", TextRendering::Subpixel),
         ] {

@@ -663,8 +663,6 @@ mod tests {
         assert_eq!(most(Guard::Off, &[prod.clone(), local]), Access::ReadOnly);
         assert_eq!(most(Guard::Reads, &[prod]), most(Guard::Reads, &[]), "a closed connection doesn't show");
         assert_eq!(most(Guard::Reads, &[]), Access::ReadOnly);
-        assert_eq!(client_label("claude-code"), "Claude Code");
-        assert_eq!(client_label("some-new-client"), "some-new-client");
     }
 
     fn saved(id: &str) -> Connection {

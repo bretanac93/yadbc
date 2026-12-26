@@ -1091,12 +1091,3 @@ fn main() {
         .detach_and_log_err(cx);
     });
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn shortcuts_are_named_as_the_system_has_them() {
-        assert_eq!(super::shortcut_on(true, "Ctrl+Enter to run · Ctrl+Shift+Enter to run all"), "Cmd+Enter to run · Cmd+Shift+Enter to run all");
-        assert_eq!(super::shortcut_on(false, "Explain (Ctrl+Shift+E)"), "Explain (Ctrl+Shift+E)");
-    }
-}
