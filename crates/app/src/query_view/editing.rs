@@ -165,7 +165,7 @@ impl QueryView {
     /// edits make any other now, it asks again.
     pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
-        if self.tx.busy.is_some() || self.must_wait(cx) {
+        if self.held() || self.must_wait(cx) {
             return;
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };

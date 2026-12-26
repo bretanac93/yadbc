@@ -1,16 +1,38 @@
 //! Where a Postgres password comes from, besides the keyring: a command (cloud IAM
 //! tokens, password managers) or `~/.pgpass`.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a password command may take; cloud CLIs can be slow on first use.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
+type Run = OnceLock<Result<String, String>>;
+
+/// The commands running now. Weak, so a password lasts only as long as someone waits for it.
+static RUNNING: LazyLock<Mutex<HashMap<String, Weak<Run>>>> = LazyLock::new(Mutex::default);
+
 /// Runs `command` in the shell; its standard output, without the trailing newline, is the password.
+/// Callers that ask while it runs share that run: tabs connecting together ask for one
+/// browser login, not one each. A later call runs it again, as tokens expire.
 /// Blocking: call off the UI thread.
 pub fn run_password_command(command: &str) -> Result<String, String> {
+    let run = {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        running.retain(|_, run| run.strong_count() > 0);
+        running.get(command).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let run = Arc::new(Run::new());
+            running.insert(command.to_string(), Arc::downgrade(&run));
+            run
+        })
+    };
+    run.get_or_init(|| run_now(command)).clone()
+}
+
+fn run_now(command: &str) -> Result<String, String> {
     let mut child = shell(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -115,6 +137,26 @@ mod tests {
         let failed = run_password_command("echo nope >&2; exit 3").unwrap_err();
         assert!(failed.contains("nope"), "{failed}");
         assert!(run_password_command("true").is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn callers_at_the_same_time_share_one_run() {
+        let log = std::env::temp_dir().join(format!("yadbc-password-runs-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log);
+        let command = format!("echo ran >> '{}'; sleep 1; echo token", log.display());
+        let runs = || std::fs::read_to_string(&log).unwrap().lines().count();
+        std::thread::scope(|s| {
+            let callers: Vec<_> = (0..10).map(|_| s.spawn(|| run_password_command(&command))).collect();
+            for caller in callers {
+                assert_eq!(caller.join().unwrap().unwrap(), "token");
+            }
+        });
+        assert_eq!(runs(), 1);
+        // Tokens expire, so a later connection asks again.
+        run_password_command(&command).unwrap();
+        assert_eq!(runs(), 2);
+        let _ = std::fs::remove_file(&log);
     }
 
     #[test]
