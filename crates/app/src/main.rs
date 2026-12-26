@@ -81,7 +81,9 @@ impl AssetSource for Assets {
 
 actions!(yadbc, [OpenSettings, ReviewProposals]);
 // ⌘1…9 (Alt+1…9 elsewhere): switch to that open connection.
-actions!(yadbc, [Connection1, Connection2, Connection3, Connection4, Connection5, Connection6, Connection7, Connection8, Connection9]);
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = yadbc, no_json)]
+struct SwitchConnection(usize);
 
 /// An error the user should be able to find later: printed, and kept in the
 /// app log that Settings shows.
@@ -131,9 +133,9 @@ struct Open {
     _subscriptions: [Subscription; 3],
 }
 
-/// Holds the open connections and whichever screen is showing.
 const CLOSED: &str = "the connection was closed.";
 
+/// Holds the open connections and whichever screen is showing.
 struct Shell {
     screen: Screen,
     /// Every open connection, in the strip's order. Each keeps its tabs while another shows.
@@ -573,9 +575,6 @@ impl Shell {
     /// Closes the open connection at `ix`, dropping its tabs and their
     /// connections. The workspace has already checked for unsaved edits.
     fn close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if ix >= self.open.len() {
-            return;
-        }
         self.open.remove(ix);
         match open_connections::after_close(self.active, ix, self.open.len()) {
             Some(next) if matches!(self.screen, Screen::Query) => self.activate(next, window, cx),
@@ -646,7 +645,7 @@ impl Render for Shell {
             .children(notice)
             .children(self.render_quit_held(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .map(|el| on_connection_keys(el, cx))
+            .on_action(cx.listener(|this, to: &SwitchConnection, window, cx| this.activate(to.0, window, cx)))
     }
 }
 
@@ -662,18 +661,6 @@ fn shortcut(text: &str) -> String {
 
 fn shortcut_on(mac: bool, text: &str) -> String {
     if mac { text.replace("Ctrl+", "Cmd+") } else { text.into() }
-}
-
-fn on_connection_keys(el: Div, cx: &mut Context<Shell>) -> Div {
-    el.on_action(cx.listener(|this, _: &Connection1, window, cx| this.activate(0, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection2, window, cx| this.activate(1, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection3, window, cx| this.activate(2, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection4, window, cx| this.activate(3, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection5, window, cx| this.activate(4, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection6, window, cx| this.activate(5, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection7, window, cx| this.activate(6, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection8, window, cx| this.activate(7, window, cx)))
-        .on_action(cx.listener(|this, _: &Connection9, window, cx| this.activate(8, window, cx)))
 }
 
 impl Shell {
@@ -708,8 +695,6 @@ impl Shell {
         )
     }
 
-    /// One chip per open connection, then + to open another. Chips that don't
-    /// fit shrink to initials, then go to a "more" menu (see `open_connections::fit`).
     /// The bar across the top: the connection strip, except while Settings
     /// shows. On macOS it is the window's title bar, beside the traffic lights.
     fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -722,6 +707,8 @@ impl Shell {
         }
     }
 
+    /// One chip per open connection, then + to open another. Chips that don't
+    /// fit shrink to initials, then go to a "more" menu (see `open_connections::fit`).
     fn render_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
         use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -957,17 +944,7 @@ fn main() {
         } else {
             ["alt-1", "alt-2", "alt-3", "alt-4", "alt-5", "alt-6", "alt-7", "alt-8", "alt-9"]
         };
-        cx.bind_keys([
-            KeyBinding::new(switch[0], Connection1, None),
-            KeyBinding::new(switch[1], Connection2, None),
-            KeyBinding::new(switch[2], Connection3, None),
-            KeyBinding::new(switch[3], Connection4, None),
-            KeyBinding::new(switch[4], Connection5, None),
-            KeyBinding::new(switch[5], Connection6, None),
-            KeyBinding::new(switch[6], Connection7, None),
-            KeyBinding::new(switch[7], Connection8, None),
-            KeyBinding::new(switch[8], Connection9, None),
-        ]);
+        cx.bind_keys(switch.into_iter().enumerate().map(|(ix, key)| KeyBinding::new(key, SwitchConnection(ix), None)));
         theme::init(cx);
         vim::init(cx);
         // Ctrl+Enter runs the statement under the cursor; this runs everything.
@@ -976,7 +953,6 @@ fn main() {
             gpui_kit::component::input::Enter { secondary: true, shift: true },
             Some("Input"),
         )]);
-        // The editor has no default shortcut for suggestions.
         workspace::bind_keys(cx);
         palette::bind_keys(cx);
         cx.bind_keys([KeyBinding::new(
@@ -989,6 +965,7 @@ fn main() {
             query_view::FormatSql,
             Some("Input && mode == editor"),
         )]);
+        // The editor has no default shortcut for suggestions.
         cx.bind_keys([KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor"))]);
         cx.bind_keys([KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },

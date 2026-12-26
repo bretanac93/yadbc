@@ -297,32 +297,18 @@ impl SettingsView {
                 }
             },
         );
-        let vim = SettingField::switch(
-            {
-                let view = view.clone();
-                move |cx| view.read(cx).draft.vim
-            },
-            {
-                let view = view.clone();
-                move |on, cx| view.update(cx, |v, cx| {
-                    v.draft.vim = on;
+        let switch = |get: fn(&Prefs) -> bool, set: fn(&mut Prefs, bool)| {
+            let (shown, changed) = (view.clone(), view.clone());
+            SettingField::switch(
+                move |cx| get(&shown.read(cx).draft),
+                move |on, cx| changed.update(cx, |v, cx| {
+                    set(&mut v.draft, on);
                     cx.notify();
-                })
-            },
-        );
-        let updates = SettingField::switch(
-            {
-                let view = view.clone();
-                move |cx| view.read(cx).draft.check_updates
-            },
-            {
-                let view = view.clone();
-                move |on, cx| view.update(cx, |v, cx| {
-                    v.draft.check_updates = on;
-                    cx.notify();
-                })
-            },
-        );
+                }),
+            )
+        };
+        let vim = switch(|p| p.vim, |p, on| p.vim = on);
+        let updates = switch(|p| p.check_updates, |p, on| p.check_updates = on);
         let preview = {
             let view = view.clone();
             SettingItem::render(move |_, _, cx| view.read(cx).render_preview(cx))

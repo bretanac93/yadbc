@@ -43,10 +43,6 @@ pub async fn structure(session: &Session, schema: &str, table: &str) -> Result<S
     }
 }
 
-pub(crate) fn lit(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 /// Every row of `sql`'s result, NULL as `None`.
 pub(crate) async fn rows(session: &Session, sql: String) -> Result<Vec<Vec<Option<String>>>, String> {
     let rs = collect(session.query(sql)).await?;
@@ -94,13 +90,17 @@ mod tests {
         assert_eq!(s.triggers[0].name, "orders_touch");
         assert!(s.ddl.starts_with("CREATE TABLE orders") || s.ddl.starts_with("create table orders"), "{}", s.ddl);
         assert!(s.ddl.to_lowercase().contains("create index orders_user on orders(user_id);"), "{}", s.ddl);
+        RT.block_on(session.apply(vec!["create table notes (order_id references orders, \"it's\" int references users(id))".into()])).unwrap();
+        let notes = RT.block_on(structure(&session, "main", "notes")).unwrap();
+        let mut defs: Vec<&str> = notes.constraints.iter().map(|c| c.definition.as_str()).collect();
+        defs.sort_unstable();
+        assert_eq!(defs, ["FOREIGN KEY (\"it's\") REFERENCES \"users\"(\"id\")", "FOREIGN KEY (\"order_id\") REFERENCES \"orders\""]);
         let users = RT.block_on(structure(&session, "main", "users")).unwrap();
         assert_eq!((users.indexes[0].detail.as_str(), users.indexes[0].definition.as_str()), ("unique", "-- made by SQLite for a unique constraint"));
         assert!(RT.block_on(structure(&session, "main", "nope")).is_err());
     }
 
-    /// YADBC_TEST_PG: the DDL recreates the table as it was.
-    /// YADBC_TEST_MYSQL.
+    /// YADBC_TEST_MYSQL: the DDL recreates the table as it was.
     #[test]
     fn mysql_structure_round_trips() {
         let Some(my) = crate::tests::mysql() else { return };
@@ -174,6 +174,12 @@ mod tests {
         run(&before.ddl);
         let after = RT.block_on(structure(&session, "yadbc_s", "Orders")).unwrap();
         assert_eq!(after, before, "DDL:\n{}", before.ddl);
+
+        run("create materialized view yadbc_s.totals as select 1 as n; comment on materialized view yadbc_s.totals is 'sums'");
+        let before = RT.block_on(structure(&session, "yadbc_s", "totals")).unwrap();
+        run("drop materialized view yadbc_s.totals");
+        run(&before.ddl);
+        assert_eq!(RT.block_on(structure(&session, "yadbc_s", "totals")).unwrap(), before);
         run("drop schema yadbc_s cascade");
     }
 }

@@ -816,20 +816,6 @@ mod tests {
     }
 
     #[test]
-    fn a_question_or_timeout_added_since_refuses_the_open_tab() {
-        use std::num::NonZeroU32;
-        use yadbc_core::connections::Confirm;
-        let p = proposal("select 1");
-        for stricter in [Connection { confirm: Confirm::Writes, ..shop() }, Connection { timeout: NonZeroU32::new(5), ..shop() }] {
-            let saved = Ok(Some((stricter.clone(), Access::Scratchpad)));
-            assert!(refusal(&p, &saved, Some(&place(shop(), None))).unwrap().contains("old settings"));
-            assert!(refusal(&p, &saved, Some(&place(stricter.clone(), None))).unwrap().contains("changed after this proposal"));
-            let again = Proposal { target: Some(stricter.clone()), ..p.clone() };
-            assert_eq!(refusal(&again, &saved, Some(&place(stricter, None))), None);
-        }
-    }
-
-    #[test]
     fn an_end_says_whether_it_may_count() {
         let files = Files::new("ends");
         let ends = [

@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::private;
+
 /// `~/.local/share/yadbc/params/<connection id>.toml` on Linux.
 pub fn path(connection: &str) -> PathBuf {
     dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("yadbc").join("params").join(format!("{connection}.toml"))
@@ -18,7 +20,7 @@ pub fn save(path: &Path, values: &BTreeMap<String, String>) -> Result<(), String
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let text = toml::to_string(values).map_err(|e| e.to_string())?;
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    private::write(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -32,6 +34,8 @@ mod tests {
         let values = BTreeMap::from([("category".to_string(), "'magnets'".to_string()), ("é".to_string(), "\"x\"\n".to_string())]);
         save(&path, &values).unwrap();
         assert_eq!(load(&path), values);
+        #[cfg(unix)]
+        private::assert_private(&path);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

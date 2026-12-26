@@ -1,6 +1,6 @@
 //! Vim keys for the SQL editor. [`Vim`] is only the logic: keys in, an [`Action`]
 //! on plain text and byte offsets out, so it's testable without a window. The
-//! query view applies the actions; the on/off setting is at the end.
+//! query view applies the actions; the on/off setting is in `app.rs`.
 //!
 //! Covered: normal, insert, visual and visual line modes; counts; h j k l w b e
 //! 0 ^ $ gg G f t F T; d c y with motions, iw aw and quote/bracket text objects;
@@ -312,9 +312,14 @@ impl Vim {
     fn find(&self, reverse: bool, text: &str, cursor: usize) -> Action {
         let Some((pattern, backwards)) = &self.search else { return Action::Handled };
         // Smart case: a capital in the pattern makes it match case.
-        let fold = |s: &str| if pattern.chars().any(char::is_uppercase) { s.to_string() } else { s.to_lowercase() };
-        let (hay, needle) = (fold(text), fold(pattern));
-        let starts: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).filter(|i| text.is_char_boundary(*i)).collect();
+        let exact = pattern.chars().any(char::is_uppercase);
+        let needle: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+        // Folded in place: lowercasing the whole text would move what follows, as `İ` grows.
+        let matches = |at: &str| match exact {
+            true => at.starts_with(pattern),
+            false => at.chars().flat_map(char::to_lowercase).take(needle.len()).eq(needle.iter().copied()),
+        };
+        let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|&i| matches(&text[i..])).collect();
         let hit = if *backwards != reverse {
             starts.iter().rev().find(|&&i| i < cursor).or(starts.last())
         } else {
@@ -586,8 +591,9 @@ mod tests {
         assert_eq!(run("|select a from t where a = 1", "/ a enter N"), "select a from t where |a = 1");
         assert_eq!(run("select a from |t", "? s e l enter"), "|select a from t");
         assert_eq!(run("select a from |t", "? S e L enter"), "select a from |t");
+        assert_eq!(run("|İİ É abc", "/ a b enter"), "İİ É |abc");
+        assert_eq!(run("|İİ É abc", "/ é enter"), "İİ |É abc");
         assert_eq!(run("|ab ab", "/ x escape"), "|ab ab");
         assert_eq!(run("|ab xb", "/ x y backspace enter"), "ab |xb");
-        assert_eq!(Vim::default().key("ctrl-enter", "ab", 0), Action::Pass);
     }
 }

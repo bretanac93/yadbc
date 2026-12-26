@@ -15,6 +15,8 @@ pub(super) struct Link {
     pub target: Option<Browse>,
     /// The browsed table's columns this link reads.
     pub columns: Vec<String>,
+    /// The other table, as the label names it.
+    table: String,
 }
 
 /// The links of one row of `schema.table`, whose `columns` hold `values`
@@ -56,8 +58,7 @@ pub(super) fn links(
 pub(super) fn hide_masked(links: &mut [Link], rs: &ResultSet) {
     for link in links {
         if let Some(name) = link.columns.iter().find(|name| rs.columns.iter().position(|c| c == *name).is_some_and(|i| rs.is_masked(i))) {
-            let table = link.label.split([' ', ':']).next().unwrap_or_default();
-            (link.label, link.target) = (format!("{table}: {name} is masked"), None);
+            (link.label, link.target) = (format!("{}: {name} is masked", link.table), None);
         }
     }
 }
@@ -79,7 +80,7 @@ fn link(
     let name = if to_schema == schema { to_table.to_string() } else { format!("{to_schema}.{to_table}") };
     let columns = from_columns.to_vec();
     if let Some(i) = values.iter().position(Option::is_none) {
-        return Link { label: format!("{name}: {} is NULL", from_columns[i]), target: None, columns };
+        return Link { label: format!("{name}: {} is NULL", from_columns[i]), target: None, columns, table: name };
     }
     let values: Vec<String> = values.into_iter().flatten().collect();
     let types = schema::find(schemas, to_schema, to_table).map(|t| &t.columns[..]).unwrap_or_default();
@@ -91,7 +92,7 @@ fn link(
         .collect::<Vec<_>>()
         .join(" and ");
     let shown = to_columns.iter().zip(&values).map(|(c, v)| format!("{c} = {}", short(v))).collect::<Vec<_>>().join(", ");
-    Link { label: format!("{name} where {shown}"), target: Some(Browse { filter, ..Browse::new(to_schema, to_table) }), columns }
+    Link { label: format!("{name} where {shown}"), target: Some(Browse { filter, ..Browse::new(to_schema, to_table) }), columns, table: name }
 }
 
 /// A value for a column of `data_type`: a number as is, where SQLite would
@@ -267,8 +268,11 @@ mod tests {
         let columns = strings(&["id", "buyer", "seller", "cust", "n", "code"]);
         let values: Vec<_> = ["7", "1", "2", "4242", "2", "x"].map(|v| Some(v.to_string())).to_vec();
         let (mut out, _) = links(&shop(), "public", "orders", &columns, &values, Dialect::POSTGRES);
+        let cust = strings(&["cust"]);
+        out.push(link(&shop(), "public", "public", "order items", &cust, &cust, vec![Some("4242".into())], Dialect::POSTGRES));
         hide_masked(&mut out, &ResultSet::new(columns, vec![false, false, false, true, false, false]));
         assert_eq!((out[2].label.as_str(), &out[2].target), ("addresses: cust is masked", &None));
+        assert_eq!(out.last().unwrap().label, "order items: cust is masked");
         assert!(out[0].target.is_some() && out[1].target.is_some(), "other keys still open");
     }
 

@@ -1,4 +1,4 @@
-//! The query engine end to end: streaming, cancel, errors, both drivers.
+//! The query engine end to end: streaming, cancel, errors, every driver.
 
 use super::*;
 use crate::mask;
@@ -47,7 +47,7 @@ fn sqlite_reports_affected_rows() {
     let path = std::env::temp_dir().join(format!("yadbc-affected-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
-    let run = |sql: &str| done_rows(&sqlite(path.to_string_lossy().into(), sql.into()));
+    let run = |sql: &str| done_rows(&Sqlite::new(path.to_string_lossy()).query(sql.into()));
     assert_eq!(run("insert into t values (1), (2), (3)"), 3);
     assert_eq!(run("update t set x = x + 1 where x > 1"), 2);
     assert_eq!(run("select * from t"), 3);
@@ -73,7 +73,7 @@ fn sqlite_runs_every_statement() {
     let path = std::env::temp_dir().join(format!("yadbc-multi-{}.db", std::process::id()));
     let _ = std::fs::remove_file(&path);
     rusqlite::Connection::open(&path).unwrap().execute_batch("create table t (x)").unwrap();
-    let run = |sql: &str| all_results(&sqlite(path.to_string_lossy().into(), sql.into()));
+    let run = |sql: &str| all_results(&Sqlite::new(path.to_string_lossy()).query(sql.into()));
     let (results, error) = run("insert into t values (1), (2); select x from t; select 'two' as y;");
     assert_eq!(error, None);
     assert_eq!(results.iter().map(|r| (r.columns.clone(), r.rows())).collect::<Vec<_>>(), [(vec!["x".to_string()], 2), (vec!["y".to_string()], 1)]);
@@ -150,7 +150,7 @@ fn sqlite_scripts_run_as_their_bare_text_does() {
     ];
     for sql in cases {
         let (ours, theirs) = (fresh("ours.db"), fresh("theirs.db"));
-        let (results, error) = all_results(&sqlite(ours.clone(), sql.into()));
+        let (results, error) = all_results(&Sqlite::new(&ours).query(sql.into()));
         assert_eq!((results.len(), error), bare(&theirs, sql), "{sql:?}");
         assert_eq!(table(&ours), table(&theirs), "{sql:?}");
 
@@ -212,7 +212,7 @@ fn synthetic_cancel() {
 #[test]
 fn sqlite_types() {
     let sql = "select 1 as i, 2.5 as f, 'x' as t, null as n, x'0102' as b union all select 2, 0, '', null, null";
-    let rs = collect(&sqlite(":memory:".into(), sql.into())).unwrap();
+    let rs = collect(&Sqlite::new(":memory:").query(sql.into())).unwrap();
     assert_eq!(rs.columns, ["i", "f", "t", "n", "b"]);
     assert_eq!((0..5).map(|c| rs.get(0, c)).collect::<Vec<_>>(), [Some("1"), Some("2.5"), Some("x"), None, Some("<blob 2 bytes>")]);
     assert_eq!(rs.get(1, 2), Some(""));
@@ -225,7 +225,7 @@ fn data_types(rs: &ResultSet) -> Vec<Option<&str>> {
 #[test]
 fn sqlite_tells_declared_types() {
     let sql = "create temp table t (id integer, price decimal(10,2), any); select id, price, any, id + 1 from t; select price from t";
-    let (results, error) = all_results(&sqlite(":memory:".into(), sql.into()));
+    let (results, error) = all_results(&Sqlite::new(":memory:").query(sql.into()));
     assert_eq!(error, None);
     assert_eq!(data_types(&results[0]), [Some("INTEGER"), Some("decimal(10,2)"), None, None], "none declared, and an expression");
     assert_eq!(data_types(&results[1]), [Some("decimal(10,2)")]);
@@ -234,7 +234,7 @@ fn sqlite_tells_declared_types() {
 #[test]
 fn sqlite_missing_file_is_an_error_not_a_new_db() {
     let path = std::env::temp_dir().join("yadbc-does-not-exist.db");
-    assert!(collect(&sqlite(path.to_string_lossy().into(), "select 1".into())).is_err());
+    assert!(collect(&Sqlite::new(path.to_string_lossy()).query("select 1".into())).is_err());
     assert!(!path.exists());
 }
 
@@ -242,7 +242,7 @@ fn sqlite_missing_file_is_an_error_not_a_new_db() {
 fn sqlite_interrupt_stops_a_query_with_no_rows_yet() {
     // Counts forever and yields no row until done: only interrupt() can stop it.
     let sql = "with recursive c(x) as (select 1 union all select x + 1 from c) select count(*) from c";
-    let (err, took) = cancel_after(sqlite(":memory:".into(), sql.into()), Duration::from_millis(100));
+    let (err, took) = cancel_after(Sqlite::new(":memory:").query(sql.into()), Duration::from_millis(100));
     assert_eq!(err, "canceled");
     assert!(took < Duration::from_millis(200), "{took:?}");
 }
@@ -255,7 +255,7 @@ fn a_cancel_right_after_sending_runs_nothing_more() {
     // The interrupt can come before the first statement starts, and be lost.
     let sql = "insert into t with recursive c(x) as (select 1 union all select x + 1 from c where x < 100000000) select x from c";
     for _ in 0..20 {
-        let q = sqlite(path.to_string_lossy().into(), sql.into());
+        let q = Sqlite::new(path.to_string_lossy()).query(sql.into());
         q.cancel();
         assert_eq!(collect(&q).err().as_deref(), Some("canceled"));
     }
@@ -277,7 +277,7 @@ fn error_at(q: &Query) -> Option<usize> {
 #[test]
 fn errors_point_into_the_sql() {
     let sql = "select 'é', nope from (select 1) t";
-    assert_eq!(error_at(&sqlite(":memory:".into(), sql.into())), sql.find("nope"));
+    assert_eq!(error_at(&Sqlite::new(":memory:").query(sql.into())), sql.find("nope"));
     if let Some(pg) = pg() {
         assert_eq!(error_at(&pg.query(sql.into())), sql.find("nope"));
     }
@@ -301,7 +301,7 @@ fn errors_carry_the_databases_code() {
             _ => {}
         }
     };
-    assert_eq!(code(sqlite(":memory:".into(), "select * from nope".into())).0.as_deref(), Some("1"));
+    assert_eq!(code(Sqlite::new(":memory:").query("select * from nope".into())).0.as_deref(), Some("1"));
     if let Some(pg) = pg() {
         assert_eq!(code(pg.query("select * from nope".into())).0.as_deref(), Some("42P01"));
         // The message is whatever the SQL says: only the code is safe to log.
@@ -320,12 +320,11 @@ fn pg() -> Option<Pg> {
     Some(RT.block_on(Pg::connect_url(&url)).expect("connect"))
 }
 
-#[test]
-fn pg_read_only_query_cannot_write() {
-    let Some(pg) = pg() else { return };
+/// `allowed` runs read-only, and must leave the session able to write.
+fn read_only_cannot_write(session: &Session, allowed: &[&str]) {
     let table = format!("yadbc_ro_{}", std::process::id());
-    collect(&pg.query(format!("create table {table} (x int)"))).unwrap();
-    let ro = |sql: String| collect(&pg.query_read_only(sql));
+    collect(&session.query(format!("create table {table} (x int)"))).unwrap();
+    let ro = |sql: String| collect(&session.query_read_only(sql));
     assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("0"));
     for sql in [
         format!("insert into {table} values (1)"),
@@ -335,11 +334,19 @@ fn pg_read_only_query_cannot_write() {
     ] {
         assert!(ro(sql.clone()).is_err(), "{sql} should be refused");
     }
-    // A SET is rolled back with the rest, and the connection still works for writes.
-    ro("set default_transaction_read_only = off".into()).unwrap();
-    collect(&pg.query(format!("insert into {table} values (1)"))).unwrap();
+    for sql in allowed {
+        ro(sql.to_string()).unwrap();
+    }
+    collect(&session.query(format!("insert into {table} values (1)"))).unwrap();
     assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("1"));
-    collect(&pg.query(format!("drop table {table}"))).unwrap();
+    collect(&session.query(format!("drop table {table}"))).unwrap();
+}
+
+#[test]
+fn pg_read_only_query_cannot_write() {
+    let Some(pg) = pg() else { return };
+    // A SET is rolled back with the rest, and the connection still works for writes.
+    read_only_cannot_write(&Session::Pg(pg), &["set default_transaction_read_only = off"]);
 }
 
 #[test]
@@ -474,21 +481,7 @@ fn mysql_cancel_stops_the_server() {
 #[test]
 fn mysql_read_only_query_cannot_write() {
     let Some(my) = mysql() else { return };
-    let table = format!("yadbc_ro_{}", std::process::id());
-    collect(&my.query(format!("create table {table} (x int)"))).unwrap();
-    let ro = |sql: String| collect(&my.query_read_only(sql));
-    assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("0"));
-    for sql in [
-        format!("insert into {table} values (1)"),
-        format!("commit; insert into {table} values (1)"),
-        format!("set transaction read write; insert into {table} values (1)"),
-        "set transaction read write".into(),
-    ] {
-        assert!(ro(sql.clone()).is_err(), "{sql} should be refused");
-    }
-    collect(&my.query(format!("insert into {table} values (1)"))).unwrap();
-    assert_eq!(ro(format!("select count(*) from {table}")).unwrap().get(0, 0), Some("1"));
-    collect(&my.query(format!("drop table {table}"))).unwrap();
+    read_only_cannot_write(&Session::Mysql(my), &[]);
 }
 
 #[test]

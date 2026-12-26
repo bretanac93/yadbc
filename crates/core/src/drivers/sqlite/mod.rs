@@ -217,8 +217,28 @@ impl Sqlite {
         .map_err(|e| e.to_string())?
     }
 
+    /// Prepares `sql` without running it, on a read-only connection; see [`crate::check`].
     pub(crate) async fn check(&self, sql: String) -> Result<(), CheckError> {
-        check(self.path.clone(), sql).await
+        let path = self.path.clone();
+        let other = |message: String| CheckError { message, at: None, missing: false };
+        RT.spawn_blocking(move || {
+            let conn = sqlite_open(&path, true).map_err(|e| other(e.to_string()))?;
+            match conn.prepare(&sql) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    // Its message without the statement and offset it repeats.
+                    let (message, at) = match e {
+                        rusqlite::Error::SqlInputError { offset, msg, .. } => (msg, usize::try_from(offset).ok()),
+                        e => (e.to_string(), None),
+                    };
+                    // SQLite has no code for these; its messages are stable.
+                    let missing = message.starts_with("no such table") || message.starts_with("no such column");
+                    Err(CheckError { message, at, missing })
+                }
+            }
+        })
+        .await
+        .map_err(|e| other(e.to_string()))?
     }
 }
 
@@ -276,11 +296,6 @@ fn is_rollback(sql: &str) -> bool {
         rest = after.map_or("", |(_, after)| after.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ';'));
     }
     rest.split(|c: char| !c.is_ascii_alphabetic()).next().is_some_and(|word| word.eq_ignore_ascii_case("rollback"))
-}
-
-/// Runs `sql` against the SQLite file at `path`, which must already exist.
-pub fn sqlite(path: String, sql: String) -> Query {
-    Sqlite::new(path).query(sql)
 }
 
 /// Each statement of `sql`, [`terminated`], in turn; like Postgres, each one with
@@ -344,36 +359,13 @@ fn run(conn: &rusqlite::Connection, sql: &str, sink: &mut Sink, session: &Sqlite
 
 /// Fails unless the file at `path` exists and is a SQLite database. Awaitable from any executor.
 pub(crate) async fn check_database(path: &str) -> Result<(), String> {
-    let query = sqlite(path.to_string(), "select count(*) from sqlite_master".into());
+    let query = Sqlite::new(path).query("select count(*) from sqlite_master".into());
     while let Ok(ev) = query.events.recv().await {
         if let Event::Error { message, .. } = ev {
             return Err(message);
         }
     }
     Ok(())
-}
-
-/// Prepares `sql` without running it, on a read-only connection; see [`crate::check`].
-pub(crate) async fn check(path: String, sql: String) -> Result<(), CheckError> {
-    let other = |message: String| CheckError { message, at: None, missing: false };
-    RT.spawn_blocking(move || {
-        let conn = sqlite_open(&path, true).map_err(|e| other(e.to_string()))?;
-        match conn.prepare(&sql) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                // Its message without the statement and offset it repeats.
-                let (message, at) = match e {
-                    rusqlite::Error::SqlInputError { offset, msg, .. } => (msg, usize::try_from(offset).ok()),
-                    e => (e.to_string(), None),
-                };
-                // SQLite has no code for these; its messages are stable.
-                let missing = message.starts_with("no such table") || message.starts_with("no such column");
-                Err(CheckError { message, at, missing })
-            }
-        }
-    })
-    .await
-    .map_err(|e| other(e.to_string()))?
 }
 
 /// What it takes to mask the results of one run.

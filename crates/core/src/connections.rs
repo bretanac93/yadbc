@@ -268,7 +268,7 @@ impl Saved {
 
 /// `~/.config/yadbc/connections.toml` on Linux; the platform's config dir elsewhere.
 pub fn default_path() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("yadbc").join("connections.toml")
+    crate::settings::config_dir().join("connections.toml")
 }
 
 /// A missing file is an empty list. A connection filed under a group that

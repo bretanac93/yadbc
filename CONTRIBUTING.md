@@ -14,7 +14,7 @@ Coding agents: start with [AGENTS.md](AGENTS.md) (workflow, checks and the code 
 1. Fork the repo and create a branch from the latest `master`.
 2. Keep the change focused. See the [workspace layout](#layout) for where
    code belongs. Keep logic separate from GPUI views and add a regression test for bug fixes.
-3. Run the checks below. For UI changes, run `cargo run --release` and try the affected flow.
+3. Run the checks below. For UI changes, run `cargo run --release --bin yadbc` and try the affected flow.
 4. Open a PR against `master`. Describe the change and how you tested it.
    PRs are squash merged, so give the PR a descriptive title.
 

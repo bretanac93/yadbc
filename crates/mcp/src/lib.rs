@@ -15,12 +15,12 @@ use serde_json::{Value, json};
 use yadbc_core::Event;
 use yadbc_core::Session;
 use yadbc_core::access::{self, Access};
-use yadbc_core::connections::{self, Connection, Kind};
+use yadbc_core::connections::{self, Confirm, Connection, Kind};
 use yadbc_core::schema::TableKind;
 use yadbc_core::settings::{self, Guard};
 use yadbc_core::activity::{self, Entry, Outcome};
 use yadbc_core::{Query, ResultSet, handoff, history, log, mask, proposals};
-use yadbc_sql::redact;
+use yadbc_sql::{caution::caution, redact};
 
 const DEFAULT_ROWS: u64 = 100;
 const MAX_ROWS: u64 = 5000;
@@ -250,8 +250,7 @@ impl Server {
         // Last, as it checks access again: nothing slow may come between that and the query.
         let session = self.session(&mut target)?;
         let access = runs(&target)?;
-        let query = if access == Access::ReadWrite { session.query(sql) } else { session.query_read_only(sql) };
-        answer(&query, max as usize).map_err(|mut e| {
+        run(&session, access, sql, max as usize).map_err(|mut e| {
             if access < Access::ReadWrite && e.message != CANCELED {
                 e.message += "\n(Queries here can't change anything. To change data or schema, use add_to_scratchpad: the person reviews and runs it.)";
             }
@@ -270,7 +269,8 @@ impl Server {
         let state = if handoff::app_running(&inbox) {
             "It's pending in yadbc under Proposals"
         } else {
-            match handoff::app_program().map(|app| start(&app)) {
+            // On its own, so it outlives this server and the client that started it.
+            match handoff::app_program().map(|app| yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))) {
                 Some(Ok(())) => {
                     handoff::mark_alive(&inbox);
                     "yadbc started. The SQL is pending under Proposals"
@@ -347,8 +347,19 @@ fn one_line(text: &str, max: usize) -> String {
 
 const CANCELED: &str = "Canceled.";
 
+/// Runs `sql` and gives its results as JSON, each with up to `max` rows.
+fn run(session: &Session, access: Access, sql: String, max: usize) -> Result<String, Failure> {
+    if access < Access::ReadWrite {
+        return answer(&session.query_read_only(sql), max, true);
+    }
+    // Canceling undoes a write, and in Postgres the transaction around a read.
+    let cut = caution(Confirm::Writes, &sql, session.dialect()).is_none() && !session.transaction().may_be_open();
+    answer(&session.query(sql), max, cut)
+}
+
 /// Waits for `query` and gives its results as JSON, each with up to `max` rows.
-fn answer(query: &Query, max: usize) -> Result<String, Failure> {
+/// `cut`: cancel it at `max`, rather than let it finish and drop the rest.
+fn answer(query: &Query, max: usize, cut: bool) -> Result<String, Failure> {
     let (mut results, mut stopped) = (Vec::<ResultSet>::new(), false);
     let mut left_out = false;
     while let Ok(ev) = query.events.recv_blocking() {
@@ -362,8 +373,10 @@ fn answer(query: &Query, max: usize) -> Result<String, Failure> {
                     last.append(chunk);
                 }
                 if last.rows() > max && !stopped {
-                    query.cancel();
                     stopped = true;
+                    if cut {
+                        query.cancel();
+                    }
                 }
             }
             Event::Done { rows, .. } => {
@@ -373,7 +386,7 @@ fn answer(query: &Query, max: usize) -> Result<String, Failure> {
                 break;
             }
             // Our own stop at `max`: the rows so far are the answer.
-            Event::Canceled | Event::Error { .. } if stopped => break,
+            Event::Canceled | Event::Error { .. } if stopped && cut => break,
             // Its sessions have no limit.
             Event::Canceled | Event::TimedOut { .. } => return Err(CANCELED.into()),
             Event::Error { message, code, .. } => return Err(Failure::database(message, code.as_deref())),
@@ -538,12 +551,6 @@ fn client_label(name: &str) -> String {
     .to_string()
 }
 
-/// Starts the app on its own, so it outlives this server and the client
-/// that started it.
-fn start(app: &std::path::Path) -> std::io::Result<()> {
-    yadbc_core::update::spawn_detached(&mut std::process::Command::new(app))
-}
-
 /// Sent once, when the client connects, so it can't say what each connection
 /// allows: that differs between them and changes under a running client.
 const INSTRUCTIONS: &str = "Works with the databases saved in the yadbc SQL client. Start with list_connections: it marks the connections open in yadbc and the one showing, which the other tools use when no connection is given; after that they keep to the one you last used. It also says what you may do on each. Scratchpad only: list_tables works, but queries don't run; propose them with add_to_scratchpad, and the person approves, edits or declines them in yadbc. Read only: run_query works too, and can't change anything; for SQL that changes data or schema, use add_to_scratchpad. Read and write: run_query runs anything, writes included, so be careful, and name the connection for writes.";
@@ -670,6 +677,37 @@ mod tests {
     }
 
     #[test]
+    fn a_write_past_max_rows_is_kept() {
+        let path = std::env::temp_dir().join(format!("yadbc-mcp-write-{}.db", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let check = |session: Session| {
+            let run = |sql: &str| run(&session, Access::ReadWrite, sql.into(), 1).map_err(|e| e.message);
+            let numbers = "with recursive g(i) as (select 1 union all select i + 1 from g where i < 50000)";
+            run("drop table if exists yadbc_kept").unwrap();
+            run("create table yadbc_kept (id int, a int check (a < 50000))").unwrap();
+            run(&format!("insert into yadbc_kept {numbers} select i, 0 from g")).unwrap();
+            let count = |a: i32| run(&format!("select count(*) from yadbc_kept where a = {a}")).unwrap();
+            assert!(run("update yadbc_kept set a = 1 returning *").unwrap().contains("more_rows"));
+            assert!(count(1).contains("50000"), "{}", count(1));
+            // A read too, when a transaction holds an earlier write.
+            for sql in ["begin", "insert into yadbc_kept values (0, 2)", "select * from yadbc_kept", "commit"] {
+                run(sql).unwrap();
+            }
+            assert!(count(2).contains("[\"1\"]"), "{}", count(2));
+            // Failing after the rows were cut is still a failure.
+            assert!(run("update yadbc_kept set a = id returning *").is_err());
+            assert!(count(1).contains("50000"), "{}", count(1));
+            run("drop table yadbc_kept").unwrap();
+        };
+        check(rt.block_on(Session::open(&Connection { kind: Kind::Sqlite { path: path.to_string_lossy().into() }, ..saved("a") }, None, None)).unwrap());
+        if let Ok(url) = std::env::var("YADBC_TEST_PG") {
+            check(Session::Pg(rt.block_on(yadbc_core::Pg::connect_url(&url)).unwrap()));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn the_agent_gets_every_value_but_the_masked_ones() {
         let path = std::env::temp_dir().join(format!("yadbc-mcp-{}.db", std::process::id()));
         // An empty file is an empty SQLite database.
@@ -679,7 +717,7 @@ mod tests {
         let mut run = |masks: &str, sql: &str, max| {
             conn.masks = mask::parse(masks).unwrap();
             let session = rt.block_on(Session::open(&conn, None, None)).unwrap();
-            answer(&session.query(sql.into()), max).map(|text| serde_json::from_str::<Value>(&text).unwrap_or(json!(text)))
+            run(&session, Access::ReadWrite, sql.into(), max).map(|text| serde_json::from_str::<Value>(&text).unwrap_or(json!(text)))
         };
         let setup = "create table u (id int, email text); insert into u values (1, 'ana@example.com'), (2, null)";
         assert_eq!(run("", setup, 9), Ok(json!("2 rows affected.")));

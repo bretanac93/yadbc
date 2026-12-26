@@ -30,10 +30,17 @@ pub struct History {
 const KEEP: i64 = 10_000;
 
 impl History {
-    pub fn open(path: &Path) -> rusqlite::Result<History> {
+    /// # Errors
+    /// When the file can't be opened, or made its owner's only.
+    pub fn open(path: &Path) -> Result<History, String> {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        crate::private::database(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::connect(path).map_err(|e| e.to_string())
+    }
+
+    fn connect(path: &Path) -> rusqlite::Result<History> {
         let db = Connection::open(path)?;
         // WAL with synchronous=NORMAL: a write is a few appends, no fsync each time.
         db.execute_batch(
@@ -112,11 +119,23 @@ mod tests {
     fn records_and_searches_per_connection() {
         let dir = std::env::temp_dir().join(format!("yadbc-history-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let h = History::open(&dir.join("history.db")).unwrap();
+        let path = dir.join("history.db");
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(&path, "").unwrap();
+            crate::private::expose(&path);
+        }
+        let h = History::open(&path).unwrap();
         let entry = |sql: &str, rows| Entry { sql: sql.into(), ran_at: now(), elapsed: Duration::from_millis(7), rows, error: None };
         h.record("a", &entry("select 1", Some(1))).unwrap();
         h.record("a", &entry("select * from users_2", Some(5))).unwrap();
         h.record("b", &entry("select * from users", Some(9))).unwrap();
+        // SQL can hold passwords, and an older version let everyone read it.
+        #[cfg(unix)]
+        for end in ["", "-wal", "-shm"] {
+            crate::private::assert_private(&dir.join(format!("history.db{end}")));
+        }
         let all = h.search("a", "", 10).unwrap();
         assert_eq!(all.iter().map(|e| e.sql.as_str()).collect::<Vec<_>>(), ["select * from users_2", "select 1"]);
         assert_eq!(all[0].elapsed, Duration::from_millis(7));

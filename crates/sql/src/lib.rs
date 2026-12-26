@@ -86,6 +86,27 @@ pub fn unfiltered_writes(sql: &str, dialect: Dialect) -> Vec<String> {
         .collect()
 }
 
+/// Whether `sql` may add, remove or rename tables or columns.
+pub fn changes_schema(sql: &str, dialect: Dialect) -> bool {
+    statements(sql, dialect).into_iter().any(|r| {
+        let word = first_word(&sql[r], dialect);
+        ["create", "drop", "alter", "truncate", "comment", "import"].iter().any(|w| word.eq_ignore_ascii_case(w))
+    })
+}
+
+/// The first word of `stmt` outside comments; empty when it starts with something else.
+fn first_word(stmt: &str, dialect: Dialect) -> &str {
+    let mut word = "";
+    scan(stmt, dialect, |i| {
+        if stmt.as_bytes()[i].is_ascii_whitespace() {
+            return i + 1;
+        }
+        word = stmt[i..].split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+        stmt.len()
+    });
+    word
+}
+
 /// Whether `sql`, a select, reads only what its `from` names: it's one
 /// statement, and no other query's rows are added to its own.
 pub fn is_one_select(sql: &str, dialect: Dialect) -> bool {
@@ -320,6 +341,16 @@ fn skip_dollar_quote(sql: &str, i: usize) -> usize {
 mod tests {
     use super::*;
     const PG: Dialect = Dialect::POSTGRES;
+
+    #[test]
+    fn schema_changes_are_found_past_comments() {
+        for sql in ["alter table t add c int", "-- add it\nalter table t add c int", "/* x */ DROP table t", "select 1;\n-- c\ncreate table t(a int)"] {
+            assert!(changes_schema(sql, Dialect::POSTGRES), "{sql}");
+        }
+        for sql in ["", "select 1", "-- create table t\nselect 1", "select ';create'", "(select 1)"] {
+            assert!(!changes_schema(sql, Dialect::POSTGRES), "{sql}");
+        }
+    }
 
     #[test]
     fn finds_updates_and_deletes_without_where() {

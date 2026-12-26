@@ -1,5 +1,5 @@
-//! Query execution and result storage. No UI here, so the app, benches and a
-//! future MCP server can all share it.
+//! Query execution and result storage. No UI here, so the app, benches and the
+//! MCP server can all share it.
 
 pub mod access;
 pub mod activity;
@@ -44,7 +44,7 @@ pub use dialect::Dialect;
 pub use session::Session;
 pub use query::{Query, Stopper, synthetic};
 pub use result::{Chunk, Event, ResultSet, fmt_count, row_count};
-pub use drivers::sqlite::{Sqlite, sqlite};
+pub use drivers::sqlite::Sqlite;
 pub use tls::{ClientCert, Trust};
 pub use transaction::{Transaction, TxCommand, TxState};
 

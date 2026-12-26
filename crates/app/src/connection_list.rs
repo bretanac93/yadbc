@@ -37,10 +37,9 @@ fn matches(conn: &Connection, group: Option<&Group>, words: &[String]) -> bool {
         return true;
     }
     let mut text = format!("{} {} {}", conn.name, group.map_or("", |g| g.name.as_str()), conn.kind.label());
-    match (&conn.kind, conn.kind.server()) {
-        (_, Some(s)) => text += &format!(" {} {}", s.host, s.database),
-        (Kind::Sqlite { path }, None) => text += &format!(" {path}"),
-        (_, None) => {}
+    match &conn.kind {
+        Kind::Postgres(s) | Kind::Mysql(s) => text += &format!(" {} {}", s.host, s.database),
+        Kind::Sqlite { path } => text += &format!(" {path}"),
     }
     let text = text.to_lowercase();
     words.iter().all(|w| text.contains(w.as_str()))

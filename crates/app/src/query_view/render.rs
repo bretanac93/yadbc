@@ -202,7 +202,6 @@ impl Render for QueryView {
 }
 
 impl QueryView {
-    /// Filter and page controls while browsing a table.
     /// "Result 1 · Result 2 …" when a run gave more than one.
     pub(super) fn render_result_tabs(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.exec.result_count() < 2 {
@@ -224,6 +223,7 @@ impl QueryView {
         )
     }
 
+    /// Filter and page controls while browsing a table.
     pub(super) fn render_browse_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let b = self.browsing.as_ref()?;
         if let Some(review) = &b.review {
@@ -369,7 +369,7 @@ impl QueryView {
                         .primary()
                         .label(save)
                         .disabled(saving)
-                        .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.save_confirmed(None, window, cx))),
                 )
         })
     }

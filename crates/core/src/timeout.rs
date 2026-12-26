@@ -196,7 +196,9 @@ pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<
             turn.clock.time().late = Some(Late::Stopped(limit));
         }
         for tries in 1.. {
-            stop(&turn, &interrupt);
+            // The way a cancel does, but not marked as canceled, so the database's
+            // answer says whether it was stopped or had just finished.
+            turn.interrupt(&interrupt);
             tokio::time::sleep(AGAIN).await;
             if tries >= TRIES && interrupt.can_give_up() {
                 break;
@@ -209,12 +211,6 @@ pub(crate) fn watch(turn: &Arc<Turn>, interrupt: &Arc<Interrupt>, limit: Option<
         interrupt.give_up();
         turn.clock.given_up.notify_one();
     }))
-}
-
-/// Stops a late run the way a cancel does. It isn't marked as canceled, so the
-/// database's answer says whether it was stopped or had just finished.
-fn stop(turn: &Turn, interrupt: &Interrupt) {
-    turn.interrupt(interrupt);
 }
 
 #[cfg(test)]
@@ -344,7 +340,7 @@ mod tests {
         RT.block_on(s.apply(vec![format!("delete from {t}")])).unwrap();
         if !sqlite {
             // Measuring a plan runs it; SQLite only plans.
-            assert_eq!(RT.block_on(crate::explain::explain(&s, slow)).unwrap_err(), LATE);
+            assert_eq!(RT.block_on(crate::explain::explain(&s, slow, &s.stopper())).unwrap_err(), LATE);
         }
         assert_eq!(run(&s, "select 1").unwrap().rows(), 1);
 

@@ -641,7 +641,7 @@ impl QueryView {
         let stopper = Arc::new(session.stopper());
         self.explaining = Some(stopper.clone());
         self.plan = Load::Loading(cx.spawn(async move |this, cx| {
-            let plan = yadbc_core::explain::explain_with(&session, &sql, &stopper).await;
+            let plan = yadbc_core::explain::explain(&session, &sql, &stopper).await;
             let _ = this.update(cx, |this, cx| {
                 this.plan = Load::Ready(plan);
                 cx.notify();
@@ -729,7 +729,7 @@ impl QueryView {
         }
         self.editor.update(cx, |e, cx| e.dismiss_completion_overlay(cx));
         self.clear_error_mark(cx);
-        self.changes_schema = changes_schema(&sql);
+        self.changes_schema = yadbc_sql::changes_schema(&sql, self.session.dialect());
         let last = std::mem::replace(&mut self.exec, Execution::start(query));
         self.error_at = None;
         let sort = browse.as_ref().and_then(|b| b.order.clone());
@@ -952,7 +952,6 @@ impl QueryView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
-    /// Underlines the word the error points at.
     /// Once typing pauses, has the database check the statement under the
     /// cursor and underlines what it finds wrong.
     fn schedule_check(&mut self, cx: &mut Context<Self>) {
@@ -995,6 +994,7 @@ impl QueryView {
         }));
     }
 
+    /// Underlines the word the error points at.
     fn mark_error(&mut self, at: usize, message: String, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| {
             let text = e.text().clone();
@@ -1226,18 +1226,11 @@ impl QueryView {
     }
 }
 
-/// Whether `sql` may add, remove or rename tables or columns.
-fn changes_schema(sql: &str) -> bool {
-    sql.split(';').any(|stmt| {
-        let word = stmt.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        matches!(word.as_str(), "create" | "drop" | "alter" | "truncate" | "comment" | "import")
-    })
-}
-
+/// `None` where there's no `/proc`.
 fn rss_mb() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages * 4096 / 1_048_576)
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: u64 = status.lines().find_map(|l| l.strip_prefix("VmRSS:"))?.split_whitespace().next()?.parse().ok()?;
+    Some(kb / 1024)
 }
 
 #[cfg(test)]

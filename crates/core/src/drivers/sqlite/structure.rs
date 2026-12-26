@@ -3,10 +3,10 @@
 use crate::Session;
 use crate::Dialect;
 use crate::schema::Object;
-use crate::structure::{Column, Structure, flag, lit, rows, text};
+use crate::structure::{Column, Structure, flag, rows, text};
 
 pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structure, String> {
-    let t = lit(table);
+    let t = Dialect::SQLITE.literal(table);
     let info = rows(session, format!("select type, sql from sqlite_master where name = {t} and type in ('table', 'view')")).await?;
     let info = info.first().ok_or_else(|| format!("No table {table}."))?;
     let columns: Vec<Column> = rows(session, format!("select name, type, not \"notnull\", pk > 0, dflt_value from pragma_table_info({t}, 'main') order by cid"))
@@ -23,16 +23,17 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
     if !pk.is_empty() {
         constraints.push(Object { name: String::new(), detail: "primary key".into(), definition: format!("PRIMARY KEY ({})", pk.join(", ")) });
     }
+    let names = |column: &str| format!("group_concat('\"' || replace(\"{column}\", '\"', '\"\"') || '\"', ', ')");
     let fks = rows(session, format!(
-        "select group_concat(quote(\"from\"), ', '), \"table\", group_concat(quote(\"to\"), ', ')
-         from pragma_foreign_key_list({t}, 'main') group by id order by id"
+        "select {}, \"table\", {} from pragma_foreign_key_list({t}, 'main') group by id order by id",
+        names("from"), names("to")
     ))
     .await?;
     constraints.extend(fks.iter().map(|r| Object {
         name: String::new(),
         detail: "foreign key".into(),
-        // quote() makes 'literals'; identifiers want double quotes.
-        definition: format!("FOREIGN KEY ({}) REFERENCES {}({})", text(r, 0).replace('\'', "\""), Dialect::SQLITE.ident(&text(r, 1)), text(r, 2).replace('\'', "\"")),
+        // Without columns, it's the other table's primary key.
+        definition: format!("FOREIGN KEY ({}) REFERENCES {}{}", text(r, 0), Dialect::SQLITE.ident(&text(r, 1)), r[2].as_ref().map_or(String::new(), |c| format!("({c})"))),
     }));
     let indexes: Vec<Object> = rows(session, format!(
         "select l.name, case when l.\"unique\" then 'unique' else '' end, m.sql, l.origin

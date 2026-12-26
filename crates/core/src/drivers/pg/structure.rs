@@ -3,10 +3,10 @@
 use crate::Session;
 use crate::Dialect;
 use crate::schema::Object;
-use crate::structure::{Column, Structure, flag, lit, rows, text};
+use crate::structure::{Column, Structure, flag, rows, text};
 
 pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> Result<Structure, String> {
-    let (s, t) = (lit(schema), lit(table));
+    let (s, t) = (Dialect::POSTGRES.literal(schema), Dialect::POSTGRES.literal(table));
     let rel = format!("join pg_namespace n on n.oid = c.relnamespace where n.nspname = {s} and c.relname = {t}");
     let info = rows(session, format!(
         "select c.relkind, obj_description(c.oid, 'pg_class'), case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid, true) end
@@ -113,10 +113,11 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
         ddl += &format!("\n{};", trigger.definition);
     }
     if let Some(comment) = info[1].as_deref() {
-        ddl += &format!("\ncomment on {} {name} is {};", if kind == "view" { "view" } else { "table" }, lit(comment));
+        let kind = if kind == "partitioned table" { "table" } else { kind };
+        ddl += &format!("\ncomment on {kind} {name} is {};", Dialect::POSTGRES.literal(comment));
     }
     for c in columns.iter().filter(|c| c.comment.is_some()) {
-        ddl += &format!("\ncomment on column {name}.{} is {};", Dialect::POSTGRES.ident(&c.name), lit(c.comment.as_deref().unwrap_or("")));
+        ddl += &format!("\ncomment on column {name}.{} is {};", Dialect::POSTGRES.ident(&c.name), Dialect::POSTGRES.literal(c.comment.as_deref().unwrap_or("")));
     }
     Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
 }

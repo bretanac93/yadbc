@@ -18,7 +18,7 @@ impl QueryView {
     pub(super) fn primary_key(&self, schema: &str, table: &str, cx: &App) -> Option<Vec<String>> {
         let sidebar = self.sidebar.read(cx);
         let schemas = sidebar.schemas.as_ref().filter(|_| sidebar.is_current())?.as_ref().ok()?;
-        let t = schemas.iter().find(|s| s.name == schema)?.tables.iter().find(|t| t.name == table)?;
+        let t = yadbc_core::schema::find(schemas, schema, table)?;
         let pk: Vec<String> = t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
         (t.kind == TableKind::Table && !pk.is_empty()).then_some(pk)
     }
@@ -199,11 +199,7 @@ impl QueryView {
         }
     }
 
-    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.save_confirmed(None, window, cx);
-    }
-
-    /// Like [`Self::save`]. `confirmed` is the SQL the user agreed to; if the
+    /// Saves the staged edits. `confirmed` is the SQL the user agreed to; if the
     /// edits make any other now, it asks again.
     pub(super) fn save_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
@@ -217,9 +213,6 @@ impl QueryView {
             return cx.notify();
         }
         let Some(Staged { schema, table, changes }) = self.staged(window, cx) else { return };
-        if self.table.read(cx).delegate().changes.is_saving() {
-            return;
-        }
         if self.asks_about_writes() {
             let sql = match self.session.statements(&schema, &table, &changes) {
                 Ok(statements) => statements.join(";\n"),

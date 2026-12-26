@@ -170,8 +170,6 @@ mod tests {
         assert!(read("a\n\"open").unwrap_err().contains("Line 2"));
     }
 
-    /// What export writes, import reads back into a table: NULLs, empty strings,
-    /// quotes, commas, line breaks, numbers.
     #[test]
     fn a_preview_hides_columns_but_not_null() {
         let session = Session::Synthetic { rows: 0, cols: 0 };
@@ -181,6 +179,8 @@ mod tests {
         assert!(session.import_statements("public", "t", &rows).unwrap()[0].contains("ana@example.com"));
     }
 
+    /// What export writes, import reads back into a table: NULLs, empty strings,
+    /// quotes, commas, line breaks, numbers.
     #[test]
     fn imports_what_export_wrote() {
         let mut sessions = vec![];

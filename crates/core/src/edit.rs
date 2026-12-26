@@ -206,7 +206,7 @@ mod tests {
         rows(&session, "drop table temp.t; create temp table t (other text); select 1");
         let columns = RT.block_on(crate::structure::structure(&session, "main", "t")).unwrap().columns;
         assert_eq!(columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["id", "v"], "nor its columns");
-        assert_eq!(RT.block_on(session.schema()).unwrap()[0].tables[0].columns.len(), 2);
+        assert_eq!(RT.block_on(session.tables(None)).unwrap()[0].tables[0].columns.len(), 2);
         drop(session);
         let _ = std::fs::remove_file(&path);
     }

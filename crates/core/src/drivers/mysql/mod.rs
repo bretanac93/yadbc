@@ -111,10 +111,7 @@ impl Mysql {
     /// the server refuses writes. Awaitable from any executor.
     pub async fn open(s: &ServerSettings, password: Option<String>, ssh_secret: Option<String>, read_only: bool) -> Result<Mysql, String> {
         let password = match &s.password_command {
-            Some(command) => {
-                let command = command.clone();
-                Some(RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??)
-            }
+            Some(command) => Some(auth::password_from(command).await?),
             None => password,
         };
         let mut opts = OptsBuilder::default()
@@ -265,9 +262,7 @@ impl Mysql {
     async fn connect_again(&self) -> Result<Mysql, String> {
         let mut opts = OptsBuilder::from_opts(self.opts.clone());
         if let Some(command) = &self.password_command {
-            let command = command.clone();
-            let password = RT.spawn_blocking(move || auth::run_password_command(&command)).await.map_err(|e| e.to_string())??;
-            opts = opts.pass(Some(password));
+            opts = opts.pass(Some(auth::password_from(command).await?));
         }
         let mut mysql = Self::connect(Opts::from(opts), self.tunnel.clone()).await?;
         mysql.password_command = self.password_command.clone();
