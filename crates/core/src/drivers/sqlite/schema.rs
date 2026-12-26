@@ -7,11 +7,14 @@ left join pragma_table_info(m.name, 'main') p
 where m.type in ('table', 'view') and m.name not like 'sqlite\\_%' escape '\\'
 order by m.name, p.cid";
 
+// Every use of `sqlite_master` reads all of it, so the indexes' SQL is gathered once
+// rather than looked for there by each index.
 pub(crate) const OBJECTS: &str = "
+with made as materialized (select name, sql from sqlite_master where type = 'index')
 select 'main', m.name, 'index', il.name,
        case when il.\"unique\" then 'unique ' else '' end
          || '(' || (select group_concat(ii.name, ', ') from pragma_index_info(il.name, 'main') ii) || ')',
-       coalesce((select s.sql || ';' from sqlite_master s where s.type = 'index' and s.name = il.name),
+       coalesce((select s.sql || ';' from made s where s.name = il.name),
                 '-- Made by SQLite for a primary key or unique constraint of ' || m.name || '.')
 from sqlite_master m join pragma_index_list(m.name, 'main') il
 where m.type = 'table' and m.name not like 'sqlite\\_%' escape '\\'
