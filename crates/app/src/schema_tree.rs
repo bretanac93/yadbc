@@ -11,7 +11,7 @@ use gpui_kit::component::tree::{TreeEvent, TreeItem, TreeState, tree};
 use gpui_kit::component::*;
 use gpui_kit::*;
 use yadbc_core::Session;
-use yadbc_core::schema::{Object, Schema, TableKind};
+use yadbc_core::schema::{Object, Schema, Table, TableKind};
 
 use crate::history_panel::OpenSql;
 
@@ -56,7 +56,9 @@ enum Node {
     Object { icon: &'static str, detail: SharedString, definition: String },
 }
 
-/// A group of `objects` under `parent`, or nothing when there are none.
+/// A group of `objects` under `parent`, or nothing when there are none. As with a
+/// table, what's in it is only made while it's open: a large database has over a
+/// hundred thousand rows, and each keystroke in the filter makes the tree again.
 fn group(
     parent: &str,
     label: &str,
@@ -69,7 +71,9 @@ fn group(
         return None;
     }
     let id = SharedString::from(format!("{parent}\u{1f}#{label}"));
-    let children: Vec<TreeItem> = objects
+    let is_open = open(&id, false);
+    let shown = if is_open { objects } else { &[] };
+    let children: Vec<TreeItem> = shown
         .iter()
         .map(|o| {
             let child = SharedString::from(format!("{id}\u{1f}{}", o.name));
@@ -78,7 +82,21 @@ fn group(
         })
         .collect();
     nodes.insert(id.clone(), Node::Group);
-    Some(TreeItem::new(id.clone(), label.to_string()).expanded(open(&id, false)).children(children))
+    Some(TreeItem::new(id.clone(), label.to_string()).folder(true).expanded(is_open).children(children))
+}
+
+/// The rows under the table `t`: its columns, then its other objects.
+fn inside(id: &SharedString, t: &Table, open: impl Fn(&SharedString, bool) -> bool + Copy, nodes: &mut HashMap<SharedString, Node>) -> Vec<TreeItem> {
+    let columns = t.columns.iter().map(|c| {
+        let col_id = SharedString::from(format!("{id}\u{1f}{}", c.name));
+        nodes.insert(col_id.clone(), Node::Column { data_type: c.data_type.clone().into(), primary_key: c.primary_key });
+        TreeItem::new(col_id, c.name.clone())
+    });
+    let mut children: Vec<TreeItem> = columns.collect();
+    children.extend(group(id, "Indexes", "list", &t.indexes, open, nodes));
+    children.extend(group(id, "Foreign keys", "link", &t.foreign_keys, open, nodes));
+    children.extend(group(id, "Triggers", "zap", &t.triggers, open, nodes));
+    children
 }
 
 pub struct SchemaTree {
@@ -110,12 +128,13 @@ impl SchemaTree {
             }
         });
         let tree = cx.new(|cx| TreeState::new(cx));
-        let toggle = cx.subscribe(&tree, |this: &mut Self, _, event: &TreeEvent, _| {
+        let toggle = cx.subscribe(&tree, |this: &mut Self, _, event: &TreeEvent, cx| {
             let (id, open) = match event {
                 TreeEvent::Expanded(id) => (id, true),
                 TreeEvent::Collapsed(id) => (id, false),
             };
             this.toggled.insert(id.clone(), open);
+            this.rebuild(cx);
         });
         let mut this = Self {
             session,
@@ -236,19 +255,10 @@ impl SchemaTree {
                 .filter(|t| needle.is_empty() || t.name.to_lowercase().contains(&needle))
                 .map(|t| {
                     let id = SharedString::from(format!("t\u{1f}{}\u{1f}{}", schema.name, t.name));
-                    let columns = t.columns.iter().map(|c| {
-                        let col_id = SharedString::from(format!("{id}\u{1f}{}", c.name));
-                        nodes.insert(
-                            col_id.clone(),
-                            Node::Column { data_type: c.data_type.clone().into(), primary_key: c.primary_key },
-                        );
-                        TreeItem::new(col_id, c.name.clone())
-                    });
-                    let mut children: Vec<TreeItem> = columns.collect();
-                    children.extend(group(&id, "Indexes", "list", &t.indexes, open, &mut nodes));
-                    children.extend(group(&id, "Foreign keys", "link", &t.foreign_keys, open, &mut nodes));
-                    children.extend(group(&id, "Triggers", "zap", &t.triggers, open, &mut nodes));
-                    let item = TreeItem::new(id.clone(), t.name.clone()).expanded(open(&id, false)).children(children);
+                    let is_open = open(&id, false);
+                    let children = if is_open { inside(&id, t, open, &mut nodes) } else { vec![] };
+                    let has_any = !(t.columns.is_empty() && t.indexes.is_empty() && t.foreign_keys.is_empty() && t.triggers.is_empty());
+                    let item = TreeItem::new(id.clone(), t.name.clone()).folder(has_any).expanded(is_open).children(children);
                     nodes.insert(id, Node::Table { schema: schema.name.clone(), table: t.name.clone(), kind: t.kind });
                     item
                 })
@@ -383,7 +393,7 @@ impl Render for SchemaTree {
 
 #[cfg(test)]
 mod tests {
-    use super::{Reading, Schema, fail};
+    use super::{HashMap, Object, Reading, Schema, fail, group};
 
     fn catalog(schema: &str) -> Vec<Schema> {
         vec![Schema { name: schema.into(), tables: vec![], functions: vec![] }]
@@ -397,5 +407,15 @@ mod tests {
         shown = Some(Ok(catalog("old")));
         assert_eq!(fail(&mut shown, "dropped".into()), Reading::Failed("dropped".into()));
         assert_eq!(shown, Some(Ok(catalog("old"))));
+    }
+
+    #[test]
+    fn a_closed_group_opens_but_makes_no_rows() {
+        let index = Object { name: "by_day".into(), detail: String::new(), definition: String::new() };
+        for (is_open, rows) in [(false, 0), (true, 1)] {
+            let mut nodes = HashMap::new();
+            let item = group("t", "Indexes", "list", std::slice::from_ref(&index), |_, _| is_open, &mut nodes).expect("it has an index");
+            assert_eq!((item.is_folder(), item.is_expanded(), item.children.len(), nodes.len()), (true, is_open, rows, rows + 1));
+        }
     }
 }
