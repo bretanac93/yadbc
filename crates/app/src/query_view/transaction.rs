@@ -160,7 +160,13 @@ impl QueryView {
 
     /// The session is in use, so a transaction command has to wait.
     pub(super) fn engaged(&self) -> bool {
-        self.running() || self.tx.busy.is_some() || self.tx.work.is_some()
+        self.running() || self.held() || self.tx.work.is_some()
+    }
+
+    /// Nothing can run yet: a transaction command or a reconnect is under way,
+    /// or the tab has no connection of its own.
+    pub(super) fn held(&self) -> bool {
+        self.tx.busy.is_some() || self.link != Link::Own
     }
 
     /// True, saying so, while a save or an import has the session.
@@ -260,7 +266,7 @@ impl QueryView {
 
     /// Whether one is open, or may be, as a run hasn't said yet.
     pub fn has_transaction(&self) -> bool {
-        self.session.transaction().may_be_open()
+        self.link == Link::Own && self.session.transaction().may_be_open()
     }
 
     pub fn writing(&self) -> bool {
@@ -285,6 +291,42 @@ impl QueryView {
         self.tx.leaving || waits
     }
 
+    /// The session it was made with is the sidebar's: its own comes with [`Self::connected`].
+    pub fn await_connection(&mut self) {
+        self.link = Link::Connecting;
+        self.notice = Some(Ok("Connecting…".into()));
+    }
+
+    /// The connection it waited for, or why there's none: it keeps its SQL and
+    /// offers to try again.
+    pub fn connected(&mut self, session: Result<Session, String>, cx: &mut Context<Self>) {
+        match session {
+            Ok(session) => {
+                self.use_session(session.with_timeout(self.safety.timeout), cx);
+                // An error said meanwhile, such as a failed save, stays.
+                self.notice.take_if(|n| n.is_ok());
+            }
+            Err(e) => {
+                self.link = Link::Failed;
+                self.notice = Some(Err(format!("Couldn't connect: {e}")));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether it can run something now.
+    #[cfg(test)]
+    pub fn ready(&self) -> bool {
+        !self.engaged()
+    }
+
+    fn use_session(&mut self, session: Session, cx: &mut Context<Self>) {
+        (self.session, self.checker, self.link) = (session, None, Link::Own);
+        // What waits to be confirmed was for the old connection.
+        self.confirm = None;
+        self.follow_transaction(false, cx);
+    }
+
     fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
         self.notice = Some(Ok("Reconnecting…".into()));
@@ -296,10 +338,7 @@ impl QueryView {
                 let reload = (this.run_after.take().is_some() || result.is_ok()) && this.browsing.is_some() && !this.has_changes(cx);
                 let notice = Some(match result {
                     Ok(session) => {
-                        (this.session, this.checker) = (session, None);
-                        // What waits to be confirmed was for the old connection.
-                        this.confirm = None;
-                        this.follow_transaction(false, cx);
+                        this.use_session(session, cx);
                         Ok("Reconnected.".into())
                     }
                     Err(e) => Err(format!("Couldn't reconnect: {e}")),
@@ -375,8 +414,9 @@ impl QueryView {
     /// Asks before closing over a transaction, or says the connection is gone.
     pub(super) fn render_transaction_notice(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let tx = self.session.transaction();
-        let (text, buttons) = if self.session.is_closed() {
-            let text = lost(&tx);
+        let failed = self.link == Link::Failed;
+        let (text, buttons) = if failed || self.link == Link::Own && self.session.is_closed() {
+            let text = if failed { "This tab has no connection." } else { lost(&tx) };
             let reconnect = Button::new("reconnect")
                 .small()
                 .primary()
@@ -435,6 +475,39 @@ impl QueryView {
 mod tests {
     // Not super::*: gpui's own `test` macro would replace the standard one.
     use super::{Engine, Ran, Work, after_timeout, work_failed, Duration, Instant, Transaction, TxCommand, TxState, label, lost, outcome};
+    use super::{ParamStore, QueryView, Run, Safety, SchemaTree, Session};
+    use gpui_kit::{AppContext as _, Context, TestAppContext, Window};
+
+    #[gpui_kit::test]
+    fn a_tab_runs_nothing_on_the_sidebars_connection(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::fonts::init(Default::default(), cx);
+            cx.set_global(crate::vim::Enabled(false));
+        });
+        let sidebars = Session::Synthetic { rows: 1, cols: 1 };
+        let (tab, cx) = cx.add_window_view(|window, cx| {
+            let sidebar = cx.new(|cx| SchemaTree::new(sidebars.clone(), window, cx));
+            let params = cx.new(|_| ParamStore::new(None));
+            QueryView::new(sidebars, sidebar, "Query 1".into(), None, params, Safety::new(None), window, cx)
+        });
+        let run = |tab: &mut QueryView, window: &mut Window, cx: &mut Context<QueryView>| {
+            tab.run(Run::Editor { current: false }, window, cx);
+            tab.running()
+        };
+        tab.update_in(cx, |tab, window, cx| {
+            tab.set_sql("select 1".into(), window, cx);
+            tab.await_connection();
+            assert!(!run(tab, window, cx), "while connecting");
+            tab.connected(Err("too many connections".into()), cx);
+            assert!(tab.notice.as_ref().is_some_and(|n| n.as_ref().is_err_and(|e| e.contains("too many connections"))));
+            assert!(!run(tab, window, cx), "after failing to connect");
+            assert_eq!(tab.sql(cx), "select 1");
+            tab.reconnect(window, cx);
+        });
+        cx.run_until_parked();
+        tab.update_in(cx, |tab, window, cx| assert!(run(tab, window, cx), "once it has its own"));
+    }
 
     #[test]
     fn a_timeout_says_how_to_go_on() {

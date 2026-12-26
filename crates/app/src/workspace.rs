@@ -11,7 +11,10 @@ use gpui_kit::*;
 use yadbc_core::Session;
 
 use crate::history_panel::{HistoryPanel, OpenSql, Recorder};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use yadbc_core::scripts;
 
@@ -24,6 +27,12 @@ use crate::schema_tree::{OpenTable, SchemaTree};
 actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab, CloseConnection, ShowSchema, ShowHistory, ShowScripts, ReloadSchema]);
 
 const CONTEXT: &str = "Workspace";
+
+/// How many tabs opened together connect at the same time. Ten takes most people's
+/// tabs in one round. More only helps the tabs behind, as the one shown goes first
+/// (50 tabs, 100 ms away: all in 2.5 s, against 0.9 s without a limit), while
+/// servers often allow a hundred connections or fewer, logins under way included.
+const CONNECTING_AT_ONCE: usize = 10;
 
 pub fn bind_keys(cx: &mut App) {
     let mac = cfg!(target_os = "macos");
@@ -56,6 +65,17 @@ enum Opening {
     Table { schema: String, table: String },
     /// An agent's proposal, to run.
     Approved(Box<Approved>),
+}
+
+impl Opening {
+    /// Whether it runs something at once, so it's no use without a connection.
+    fn runs(&self) -> bool {
+        match self {
+            Opening::Query { run, .. } => *run,
+            Opening::Script(_) => false,
+            Opening::Table { .. } | Opening::Approved(_) => true,
+        }
+    }
 }
 
 /// What a new tab's editor starts with.
@@ -224,8 +244,12 @@ impl Workspace {
         this
     }
 
-    /// Opens tabs, in order, each once its own connection is ready; the last one is shown.
+    /// Opens tabs, in order; the last one is shown. Those that run something open
+    /// once their own connection is ready.
     fn open(&mut self, what: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) {
+        if !what.iter().any(Opening::runs) {
+            return self.open_ahead(what, window, cx);
+        }
         let session = self.session.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             for what in what {
@@ -246,11 +270,62 @@ impl Workspace {
         self._opening.push(task);
     }
 
-    fn add_tab(&mut self, session: Session, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
-        let Contents { text, script, error } = contents(&what, self.scripts.as_ref().map(|(dir, _)| dir.as_path()));
-        self.error = error;
-        if matches!(what, Opening::Script(_)) && text.is_none() {
+    /// Opens tabs at once, to read and edit while their connections are made. The
+    /// list to reopen next time is written whole, so leaving early loses none.
+    fn open_ahead(&mut self, what: Vec<Opening>, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let before = self.tabs.len();
+        for what in what {
+            self.push_tab(self.session.clone(), what, window, cx);
+        }
+        let mut waiting: VecDeque<_> = self.tabs[before..].iter().map(Entity::downgrade).collect();
+        if waiting.is_empty() {
             return cx.notify();
+        }
+        for tab in &self.tabs[before..] {
+            tab.update(cx, |t, _| t.await_connection());
+        }
+        self.remember_tabs(cx);
+        self.activate(self.tabs.len() - 1, window, cx);
+        // The one shown is the one waited for.
+        waiting.rotate_right(1);
+        self._opening.retain(|t| !t.is_ready());
+        let lines = waiting.len().min(CONNECTING_AT_ONCE);
+        let waiting = Rc::new(RefCell::new(waiting));
+        for _ in 0..lines {
+            let (session, waiting) = (self.session.clone(), waiting.clone());
+            self._opening.push(cx.spawn(async move |_, cx| {
+                loop {
+                    let Some(tab) = waiting.borrow_mut().pop_front() else { return };
+                    // Closed before its turn.
+                    if tab.upgrade().is_none() {
+                        continue;
+                    }
+                    let own = session.fork().await;
+                    let _ = tab.update(cx, |t, cx| t.connected(own, cx));
+                }
+            }));
+        }
+    }
+
+    fn add_tab(&mut self, session: Session, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        self.error = None;
+        let before = self.tabs.len();
+        self.push_tab(session, what, window, cx);
+        if self.tabs.len() > before {
+            self.remember_tabs(cx);
+            self.activate(before, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn push_tab(&mut self, session: Session, what: Opening, window: &mut Window, cx: &mut Context<Self>) {
+        let Contents { text, script, error } = contents(&what, self.scripts.as_ref().map(|(dir, _)| dir.as_path()));
+        if error.is_some() {
+            self.error = error;
+        }
+        if matches!(what, Opening::Script(_)) && text.is_none() {
+            return;
         }
         let title = match &what {
             Opening::Table { table, .. } => table.clone(),
@@ -296,8 +371,6 @@ impl Workspace {
             }
         }));
         self.tabs.push(tab);
-        self.remember_tabs(cx);
-        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     /// Notes which scripts have tabs, to reopen them next time.
@@ -730,7 +803,38 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use super::{Hold, Opening, contents, quit_hold};
+    use gpui_kit::{AppContext as _, TestAppContext};
+    use yadbc_core::{Session, scripts};
+
+    use super::{Hold, Opening, ScriptsPanel, Workspace, contents, quit_hold};
+
+    #[gpui_kit::test]
+    fn restored_tabs_open_and_stay_listed_before_they_connect(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("yadbc-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let saved: Vec<_> = (0..12).map(|_| scripts::create(&dir).unwrap()).collect();
+        scripts::set_open_tabs(&dir, &saved).unwrap();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::fonts::init(Default::default(), cx);
+            cx.set_global(crate::vim::Enabled(false));
+        });
+        let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(Session::Synthetic { rows: 1, cols: 1 }, None, None, None, window, cx));
+        cx.run_until_parked();
+        workspace.update_in(cx, |w, window, cx| {
+            w.tabs.clear();
+            w.scripts = Some((dir.clone(), cx.new(|_| ScriptsPanel::new(dir.clone()))));
+            w.open(saved.iter().cloned().map(Opening::Script).collect(), window, cx);
+            // No connection was made yet: quitting now keeps the list.
+            assert_eq!(scripts::open_tabs(&dir), saved);
+            assert_eq!(w.tabs.iter().map(|t| t.read(cx).script().unwrap().to_path_buf()).collect::<Vec<_>>(), saved);
+            assert_eq!(w.active, saved.len() - 1);
+            assert!(w.tabs.iter().all(|t| !t.read(cx).ready()));
+        });
+        cx.run_until_parked();
+        workspace.update(cx, |w, cx| assert!(w.tabs.iter().all(|t| t.read(cx).ready())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn quitting_waits_for_writes_even_with_a_transaction_elsewhere() {

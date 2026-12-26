@@ -109,8 +109,19 @@ impl<T> Load<T> {
     }
 }
 
+/// Whose connection a tab's `session` is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Link {
+    Own,
+    /// The sidebar's, until this tab's own is ready. Nothing may run on it.
+    Connecting,
+    /// Still the sidebar's: this tab's own couldn't be opened.
+    Failed,
+}
+
 pub struct QueryView {
     session: Session,
+    link: Link,
     recorder: Option<Recorder>,
     params: Entity<ParamStore>,
     /// Inputs for the `:name` parameters of the last SQL run from the editor.
@@ -293,6 +304,7 @@ impl QueryView {
         let follow_cursor = cx.observe(&editor, |this, _, cx| this.update_vim_block(cx));
         Self {
             session,
+            link: Link::Own,
             recorder,
             params,
             param_inputs: vec![],
@@ -608,7 +620,7 @@ impl QueryView {
     /// Like [`Self::explain`]. `confirmed` is the statement the user agreed to.
     fn explain_confirmed(&mut self, confirmed: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm = None;
-        if self.running() || self.tx.busy.is_some() || self.exec.is_paused() || self.unsaved(cx) {
+        if self.running() || self.held() || self.exec.is_paused() || self.unsaved(cx) {
             return;
         }
         let Some((sql, _)) = self.editor_sql(true, cx) else { return };
@@ -654,10 +666,11 @@ impl QueryView {
         if let Run::Transact(command) = what {
             return self.transact(command, window, cx);
         }
-        if self.tx.busy.is_some() {
+        if self.held() {
             match what {
                 // Its new sort, page or filter is already shown: load it after.
                 Run::Browse => self.run_after = Some(what),
+                _ if self.link == Link::Failed && self.tx.busy.is_none() => self.notice = Some(Err("Nothing ran. Reconnect, then retry.".into())),
                 Run::Editor { .. } | Run::Transact(_) => self.notice = Some(Err("Wait for the transaction or connection to finish, then retry.".into())),
             }
             return cx.notify();
