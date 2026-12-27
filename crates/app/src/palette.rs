@@ -20,7 +20,7 @@ use crate::query_view::{
 };
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowHistory, ShowSchema, ShowScripts, Workspace};
-use crate::{CompareResults, OpenSettings, ReviewProposals, Screen, Shell, theme};
+use crate::{CompareResults, CompareSchemas, OpenSettings, ReviewProposals, Screen, Shell, theme};
 
 actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]);
 
@@ -69,6 +69,7 @@ fn commands() -> Vec<Listed> {
         own("Show history", ShowHistory),
         own("Show scripts", ShowScripts),
         own("Reload schema", ReloadSchema),
+        own("Compare schemas", CompareSchemas),
         own("Open another connection", NewConnection),
         own("Close connection", CloseConnection),
         own("Toggle Vim keys", ToggleVim),
@@ -315,7 +316,7 @@ impl Render for Palette {
 }
 
 /// A connection's name, with its group: "local" can be in two projects.
-fn connection_name(name: &str, connection: Option<&Connection>, saved: &Saved) -> String {
+pub(crate) fn connection_name(name: &str, connection: Option<&Connection>, saved: &Saved) -> String {
     match connection.and_then(|c| saved.group_of(c)) {
         Some(group) => format!("{} / {name}", group.name),
         None => name.to_string(),

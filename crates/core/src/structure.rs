@@ -18,11 +18,14 @@ pub struct Structure {
     /// `detail` is "unique" or empty; `definition` the `create index`.
     pub indexes: Vec<Object>,
     pub triggers: Vec<Object>,
+    /// The statement that creates the table or view alone, without its indexes,
+    /// triggers and comments where those are statements of their own.
+    pub create: String,
     /// The statements that create the table and everything above.
     pub ddl: String,
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Column {
     pub name: String,
     pub data_type: String,

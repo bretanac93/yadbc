@@ -105,6 +105,7 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
             format!("create table {name} (\n{}\n)", lines.join(",\n"))
         }
     };
+    let create = ddl.clone();
     ddl += ";\n";
     for index in indexes.iter().filter(|i| !i.detail.ends_with("(constraint)")) {
         ddl += &format!("\n{};", index.definition);
@@ -119,5 +120,5 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
     for c in columns.iter().filter(|c| c.comment.is_some()) {
         ddl += &format!("\ncomment on column {name}.{} is {};", Dialect::POSTGRES.ident(&c.name), Dialect::POSTGRES.literal(c.comment.as_deref().unwrap_or("")));
     }
-    Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
+    Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, create, ddl: ddl.trim_end().to_string() + "\n" })
 }

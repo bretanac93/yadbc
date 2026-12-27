@@ -403,6 +403,14 @@ impl Workspace {
         (all, current)
     }
 
+    /// The names of the schemas loaded, in the sidebar's order.
+    pub fn schema_names(&self, cx: &App) -> Vec<String> {
+        match &self.sidebar.read(cx).schemas {
+            Some(Ok(schemas)) => schemas.iter().map(|s| s.name.clone()).collect(),
+            _ => vec![],
+        }
+    }
+
     /// The sidebar's connection, to fork a tab's from.
     pub fn session(&self) -> Session {
         self.session.clone()
