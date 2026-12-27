@@ -35,7 +35,7 @@ pub enum SchemasEvent {
 pub struct Place {
     pub workspace: WeakEntity<Workspace>,
     pub session: Session,
-    /// Connection, database and schema.
+    /// Schema, connection and database.
     pub name: SharedString,
     /// Tells it from every other: two connections can have the same name.
     pub id: (EntityId, String),

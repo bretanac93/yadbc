@@ -429,7 +429,7 @@ impl DiagramView {
         let hidden = graph.hidden(table, &self.shown);
         let links = graph.links.iter().filter(|l| l.from == table || l.to == table).take(100).enumerate().map(|(i, l)| {
             let from = &graph.tables[l.from];
-            div().id(("diagram-link", i)).truncate().child(format!("{}.{}.{}  ({})", from.schema, from.name, graph.describe(l), l.name))
+            div().id(("diagram-link", i)).flex_shrink_0().truncate().child(format!("{}.{}.{}  ({})", from.schema, from.name, graph.describe(l), l.name))
         });
         let links: Vec<_> = links.collect();
         v_flex()
@@ -493,7 +493,8 @@ impl DiagramView {
             .bg(theme.popover)
             .text_size(px((12. * zoom).max(if detailed { 0. } else { 8. })))
             .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            // Its name can be cut, or too small to read.
+            .when(!detailed || full.chars().count() > 28, |b| b.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 this.selected = Some(table);
                 this.focus.focus(window, cx);
@@ -543,11 +544,12 @@ impl DiagramView {
             .into_any_element()
     }
 
-    /// The lines, under the boxes; and where the view is, for the next frame.
-    fn render_lines(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The lines, the selected table's standing out; or, for `over` the boxes, only
+    /// those, faint enough to read through. And where the view is, for the next frame.
+    fn render_lines(&self, over: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (graph, places, shown) = (self.graph.clone(), self.places.clone(), self.shown.clone());
         let (pan, zoom, selected) = (self.pan, self.zoom, self.selected);
-        let (plain, lit) = (cx.theme().muted_foreground.opacity(0.6), cx.theme().primary);
+        let (plain, lit) = (cx.theme().muted_foreground.opacity(0.6), cx.theme().primary.opacity(if over { 0.25 } else { 1. }));
         let view = cx.entity().downgrade();
         let before = self.bounds;
         canvas(
@@ -567,11 +569,9 @@ impl DiagramView {
                 let at: std::collections::HashMap<usize, &Place> = places.iter().map(|p| (p.table, p)).collect();
                 let origin = bounds.origin + pan;
                 let to_window = |(x, y): (f32, f32)| point(origin.x + px(x * zoom), origin.y + px(y * zoom));
-                // The selected table's last, over the others.
                 let is_lit = |l: &diagram::Link| selected.is_some_and(|s| l.from == s || l.to == s);
-                let (last, first): (Vec<_>, Vec<_>) = graph.links_among(&shown).partition(|l| is_lit(l));
-                for link in first.into_iter().chain(last) {
-                    let color = if is_lit(link) { lit } else { plain };
+                for link in graph.links_among(&shown).filter(|l| !over || is_lit(l)) {
+                    let (color, width) = if is_lit(link) { (lit, 2.) } else { (plain, 1.25) };
                     for &pair in &link.columns {
                         let [a, b, c, d] = diagram::curve(at[&link.from], at[&link.to], pair).map(to_window);
                         // The curve stays within its points.
@@ -579,7 +579,7 @@ impl DiagramView {
                         if right < bounds.left() || left > bounds.right() || a.y.max(d.y) < bounds.top() || a.y.min(d.y) > bounds.bottom() {
                             continue;
                         }
-                        let mut path = PathBuilder::stroke(px(if is_lit(link) { 2. } else { 1.25 }));
+                        let mut path = PathBuilder::stroke(px(width));
                         path.move_to(a);
                         path.cubic_bezier_to(d, b, c);
                         if let Ok(path) = path.build() {
@@ -637,8 +637,10 @@ impl DiagramView {
                 cx.stop_propagation();
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| this.zoom_by(1. + ev.delta, Some(ev.position - this.bounds.origin), cx)))
-            .child(self.render_lines(cx))
+            .child(self.render_lines(false, cx))
             .children(boxes)
+            // To follow them past the boxes in between.
+            .when(self.selected.is_some(), |view| view.child(self.render_lines(true, cx)))
     }
 }
 

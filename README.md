@@ -8,6 +8,7 @@ Rust with [GPUI](https://www.gpui.rs/). No Electron, no JVM.
 - **Fast.** First rows in milliseconds, a million in [about a second](CONTRIBUTING.md#benchmark).
 - **An editor that knows your database.** Autocomplete from the live schema, errors underlined as you type, `:name` parameters, vim keys, and Explain as a tree.
 - **Browse and edit tables.** Filter, sort, follow foreign keys, import CSV, export results as CSV, JSON, SQL, Markdown or Excel. Edits are staged, then saved in one transaction.
+- **Compare and explore.** See what differs between two results or two schemas, get the migration script, and follow foreign keys in a diagram.
 - **Safe with production.** Read-only connections, masked columns, transactions per tab, query timeouts, and a question before risky writes.
 - **Every way in.** SSH tunnels, TLS, client certificates, cloud tokens. Passwords stay in the OS keyring.
 - **For AI agents too.** An MCP server lets them read, and you approve what they want to change.

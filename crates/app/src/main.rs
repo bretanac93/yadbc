@@ -63,6 +63,7 @@ impl AssetSource for Assets {
             "icons/list.svg" => Some(include_bytes!("../assets/icons/list.svg")),
             "icons/pin.svg" => Some(include_bytes!("../assets/icons/pin.svg")),
             "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
+            "icons/workflow.svg" => Some(include_bytes!("../assets/icons/workflow.svg")),
             "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
             "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
             "icons/file-code.svg" => Some(include_bytes!("../assets/icons/file-code.svg")),
@@ -509,8 +510,8 @@ impl Shell {
             places.extend(names.into_iter().map(|schema| compare_schemas::Place {
                 workspace: open.workspace.downgrade(),
                 session: session.clone(),
-                // SQLite's one schema says nothing.
-                name: if session.dialect().schemas { format!("{place} · {schema}") } else { place.clone() }.into(),
+                // The schema first, as a narrow picker cuts the end. SQLite's only one says nothing.
+                name: if session.dialect().schemas { format!("{schema} · {place}") } else { place.clone() }.into(),
                 id: (open.workspace.entity_id(), schema),
             }));
         }
