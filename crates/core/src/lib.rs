@@ -6,6 +6,7 @@ pub mod activity;
 pub mod auth;
 pub mod check;
 pub mod clients;
+pub mod compare;
 pub mod connections;
 pub mod csv;
 pub mod dialect;

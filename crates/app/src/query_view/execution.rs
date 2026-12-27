@@ -124,6 +124,17 @@ impl Execution {
         self.results.get(i).map(|rs| &rs.columns[..])
     }
 
+    /// Every result with columns: its place in the run, its rows so far, and
+    /// whether more may come. `in_grid` is the one lent to the grid.
+    pub(super) fn loaded_results<'a>(&'a self, in_grid: &'a Arc<ResultSet>) -> impl Iterator<Item = (usize, &'a Arc<ResultSet>, bool)> {
+        let last = self.results.len().saturating_sub(1);
+        self.results
+            .iter()
+            .enumerate()
+            .map(move |(i, rs)| (i, if self.shown == Some(i) { in_grid } else { rs }, i == last && !self.is_done()))
+            .filter(|(_, rs, _)| !rs.columns.is_empty())
+    }
+
     /// Rows read so far into the result being filled.
     pub(super) fn loaded(&self) -> usize {
         self.rows.last().copied().unwrap_or(0)

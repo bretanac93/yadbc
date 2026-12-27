@@ -18,6 +18,7 @@ use std::rc::Rc;
 
 use yadbc_core::scripts;
 
+use crate::compare_results::Source;
 use crate::proposals::Approved;
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::query_view::{ParamStore, QueryView, Safety, TabEvent};
@@ -387,6 +388,19 @@ impl Workspace {
         if let Some((_, panel)) = &self.scripts {
             panel.update(cx, |p, cx| p.reload(cx));
         }
+    }
+
+    /// Every tab's results, to compare, and which one shows.
+    pub fn results(&self, place: &str, cx: &App) -> (Vec<Source>, Option<usize>) {
+        let (mut all, mut current) = (vec![], None);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (results, shown) = tab.read(cx).results(place, cx);
+            if i == self.active {
+                current = shown.map(|n| all.len() + n);
+            }
+            all.extend(results);
+        }
+        (all, current)
     }
 
     /// The sidebar's connection, to fork a tab's from.

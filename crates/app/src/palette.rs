@@ -20,7 +20,7 @@ use crate::query_view::{
 };
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowHistory, ShowSchema, ShowScripts, Workspace};
-use crate::{OpenSettings, ReviewProposals, Screen, Shell, theme};
+use crate::{CompareResults, OpenSettings, ReviewProposals, Screen, Shell, theme};
 
 actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]);
 
@@ -61,6 +61,7 @@ fn commands() -> Vec<Listed> {
         own("Copy selected cells", CopySelection),
         own("Inspect row", PreviewCell),
         own("Search results", SearchResults),
+        own("Compare results", CompareResults),
         own("Follow foreign key", FollowReference),
         own("Back to previous table", GoBack),
         own("Forward to next table", GoForward),
@@ -398,11 +399,7 @@ impl Shell {
         for (source, workspace) in palette.read(cx).workspaces.iter().enumerate() {
             let Some(open) = self.index_of(workspace).map(|i| &self.open[i]) else { continue };
             let name = connection_name(&open.name, open.saved.as_ref(), &saved);
-            let database = match open.database.as_ref().map(ToString::to_string).or(open.initial_database.clone()) {
-                Some(database) => database,
-                // MySQL's schemas already name the database.
-                None => open.saved.as_ref().filter(|c| c.kind.server().is_none()).and_then(|c| c.database(None)).unwrap_or_default(),
-            };
+            let database = open.database_name();
             items.push(Item::new(Kind::Connection, name.clone(), &Place::new(&["Open", &database], None), Some(source), Target::Connection));
             let workspace = workspace.read(cx);
             items.extend(workspace.quick_open_items(&[&name, &database], source, cx));

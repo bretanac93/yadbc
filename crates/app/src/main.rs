@@ -4,6 +4,7 @@
 extern crate gpui_kit as gpui;
 
 mod changes;
+mod compare_results;
 mod completions;
 mod connection_form;
 mod connection_list;
@@ -79,7 +80,7 @@ impl AssetSource for Assets {
     }
 }
 
-actions!(yadbc, [OpenSettings, ReviewProposals]);
+actions!(yadbc, [OpenSettings, ReviewProposals, CompareResults]);
 // ⌘1…9 (Alt+1…9 elsewhere): switch to that open connection.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = yadbc, no_json)]
@@ -104,6 +105,21 @@ pub fn settings_button(id: &'static str) -> impl IntoElement {
         .accessibility_label("Settings")
         .tooltip(if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" })
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
+}
+
+/// The header of a screen shown over the workspace, with the way back.
+pub fn tool_header(title: &'static str, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::{IconName, Sizable as _, h_flex};
+    h_flex()
+        .gap_1()
+        .px_2()
+        .h(px(36.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(Button::new("close-tool").ghost().small().icon(IconName::ArrowLeft).accessibility_label(format!("Close {}", title.to_lowercase())).tooltip("Back (Esc)").on_click(close))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
 }
 
 /// The connection strip's height; on macOS, the title bar's.
@@ -133,6 +149,24 @@ struct Open {
     _subscriptions: [Subscription; 3],
 }
 
+impl Open {
+    /// The database it's on; empty for MySQL, whose schemas already name it.
+    fn database_name(&self) -> String {
+        let saved = || self.saved.as_ref().filter(|c| c.kind.server().is_none()).and_then(|c| c.database(None));
+        self.database.as_ref().map(ToString::to_string).or(self.initial_database.clone()).or_else(saved).unwrap_or_default()
+    }
+
+    /// Its connection and database, to tell it from the others.
+    fn place(&self) -> String {
+        [self.name.to_string(), self.database_name()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / ")
+    }
+}
+
+/// A screen that works across the open connections, shown over them.
+enum Tool {
+    Results(Entity<compare_results::CompareResults>),
+}
+
 const CLOSED: &str = "the connection was closed.";
 
 /// Holds the open connections and whichever screen is showing.
@@ -158,6 +192,8 @@ struct Shell {
     seen: Option<Version>,
     /// Shown over the screen, as Settings is.
     review: Option<(Entity<ProposalsView>, Subscription)>,
+    /// The same, until another connection or screen shows.
+    tool: Option<(Tool, Subscription)>,
     /// What became of SQL an agent sent, or why a connection wasn't replaced.
     notice: Option<SharedString>,
     /// Quitting stopped for an open transaction.
@@ -427,6 +463,32 @@ impl Shell {
         .detach();
     }
 
+    /// Compares the result on screen with another one that's loaded.
+    fn compare_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (mut sources, mut current) = (vec![], None);
+        for (i, open) in self.open.iter().enumerate() {
+            let (results, shown) = open.workspace.read(cx).results(&open.place(), cx);
+            if i == self.active {
+                current = shown.map(|n| sources.len() + n);
+            }
+            sources.extend(results);
+        }
+        if sources.is_empty() {
+            self.notice = Some("No results to compare. Run a query first.".into());
+            return cx.notify();
+        }
+        let view = cx.new(|cx| compare_results::CompareResults::new(sources, current.unwrap_or(0), window, cx));
+        let before = window.focused(cx);
+        let close = cx.subscribe_in(&view, window, move |this, _, _: &compare_results::Close, window, cx| {
+            this.tool = None;
+            before.as_ref().unwrap_or(&this.focus).focus(window, cx);
+            cx.notify();
+        });
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        (self.tool, self.review) = (Some((Tool::Results(view), close)), None);
+        cx.notify();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((view, _)) = &self.settings {
             view.update(cx, |v, cx| v.reload(cx));
@@ -453,7 +515,7 @@ impl Shell {
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
             this.add(ev.session.clone(), ev.connection.name.clone().into(), None, Some(ev.connection.clone()), window, cx);
         }));
-        self.review = None;
+        (self.review, self.tool) = (None, None);
         self.screen = Screen::Connections(view);
         cx.notify();
     }
@@ -565,7 +627,7 @@ impl Shell {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.get(ix) else { return };
         self.active = ix;
-        self.review = None;
+        (self.review, self.tool) = (None, None);
         self.screen = Screen::Query;
         self._subscription = None;
         open.workspace.update(cx, |w, cx| w.focus(window, cx));
@@ -592,6 +654,9 @@ impl Render for Shell {
         let body = match (&self.settings, &self.review, &self.screen) {
             (Some((view, _)), ..) => view.clone().into_any_element(),
             (None, Some((view, _)), _) => view.clone().into_any_element(),
+            (None, None, _) if let Some((tool, _)) = &self.tool => match tool {
+                Tool::Results(view) => view.clone().into_any_element(),
+            },
             (None, None, Screen::Connections(view)) => view.clone().into_any_element(),
             (None, None, Screen::Query) => match self.open.get(self.active) {
                 Some(open) => open.workspace.clone().into_any_element(),
@@ -628,6 +693,9 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .when(self.settings.is_none() && self.desk.is_some(), |el| {
                 el.on_action(cx.listener(|this, _: &ReviewProposals, window, cx| this.open_review(window, cx)))
+            })
+            .when(self.settings.is_none() && matches!(self.screen, Screen::Query), |el| {
+                el.on_action(cx.listener(|this, _: &CompareResults, window, cx| this.compare_results(window, cx)))
             })
             .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(palette::Mode::Open, window, cx)))
             .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(palette::Mode::Commands, window, cx)))
@@ -1031,6 +1099,7 @@ fn main() {
                     proposals: Arc::new([]),
                     seen: None,
                     review: None,
+                    tool: None,
                     notice: None,
                     quit_held: false,
                     update: None,
