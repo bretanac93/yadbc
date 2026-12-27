@@ -6,6 +6,7 @@ extern crate gpui_kit as gpui;
 mod changes;
 mod compare_results;
 mod compare_schemas;
+mod diagram;
 mod completions;
 mod connection_form;
 mod connection_list;

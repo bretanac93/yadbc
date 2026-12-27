@@ -9,6 +9,7 @@ pub mod clients;
 pub mod compare;
 pub mod connections;
 pub mod csv;
+pub mod diagram;
 pub mod dialect;
 pub mod edit;
 pub mod explain;

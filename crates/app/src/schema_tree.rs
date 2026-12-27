@@ -21,6 +21,9 @@ pub struct OpenTable {
     pub table: String,
 }
 
+/// Show the diagram of the tables and their foreign keys.
+pub struct ShowDiagram;
+
 /// The catalog, or whether it's current, changed.
 pub struct CatalogChanged;
 
@@ -116,6 +119,7 @@ pub struct SchemaTree {
 
 impl EventEmitter<OpenTable> for SchemaTree {}
 impl EventEmitter<OpenSql> for SchemaTree {}
+impl EventEmitter<ShowDiagram> for SchemaTree {}
 impl EventEmitter<CatalogChanged> for SchemaTree {}
 
 impl SchemaTree {
@@ -159,6 +163,15 @@ impl SchemaTree {
 
     pub fn is_loading(&self) -> bool {
         matches!(self.reading, Reading::Tables | Reading::Objects)
+    }
+
+    /// Why what's shown isn't all there is, or may be out of date.
+    pub fn failure(&self) -> Option<String> {
+        match (&self.reading, &self.schemas) {
+            (Reading::Failed(e), Some(Ok(_))) => Some(format!("Couldn't refresh the schema, so this may be out of date: {e}")),
+            (Reading::Partly(e), _) => Some(format!("Couldn't load all indexes, foreign keys, triggers and functions: {e}")),
+            _ => None,
+        }
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -305,6 +318,15 @@ impl Render for SchemaTree {
             .child(div().flex_1().child(Input::new(&self.filter).small().appearance(false).aria_label("Filter tables").cleanable(true)))
             .children(progress.map(|text| div().flex_shrink_0().text_xs().text_color(muted).child(text)))
             .child(
+                Button::new("show-diagram")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path("icons/workflow.svg"))
+                    .tooltip("Show diagram")
+                    .accessibility_label("Show diagram")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ShowDiagram))),
+            )
+            .child(
                 Button::new("reload-schema")
                     .ghost()
                     .small()
@@ -314,11 +336,7 @@ impl Render for SchemaTree {
                     .disabled(self.is_loading())
                     .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
             );
-        let failure = match (&self.reading, &self.schemas) {
-            (Reading::Failed(e), Some(Ok(_))) => Some(format!("Couldn't refresh the schema, so this may be out of date: {e}")),
-            (Reading::Partly(e), _) => Some(format!("Couldn't load all indexes, foreign keys, triggers and functions: {e}")),
-            _ => None,
-        };
+        let failure = self.failure();
         let body = match &self.schemas {
             None => div().p_3().text_color(muted).child("Loading…").into_any_element(),
             Some(Err(e)) => div().p_3().text_color(cx.theme().danger).child(format!("Couldn't load the schema: {e}")).into_any_element(),

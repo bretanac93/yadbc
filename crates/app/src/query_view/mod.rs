@@ -580,6 +580,16 @@ impl QueryView {
         self.run(Run::Browse, window, cx);
     }
 
+    /// Shows the open table's SQL instead of its rows.
+    pub fn show_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_table_view(2, window, cx);
+    }
+
+    /// The schema and name of the table it shows, if it's one.
+    pub fn browsed(&self) -> Option<(&str, &str)> {
+        self.browsing.as_ref().map(|b| (b.browse.schema.as_str(), b.browse.table.as_str()))
+    }
+
     pub fn browses(&self, schema: &str, table: &str) -> bool {
         self.browsing.as_ref().is_some_and(|b| b.browse.schema == schema && b.browse.table == table)
     }
