@@ -10550,6 +10550,7 @@ dependencies = [
  "embed-resource",
  "gpui-fps",
  "gpui-kit",
+ "image",
  "jiff 1.1.1",
  "lsp-types",
  "percent-encoding",

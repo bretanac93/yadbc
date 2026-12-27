@@ -87,9 +87,29 @@ JSON and Excel get numbers from the columns that hold nothing else, text otherwi
 
 SQLite and MySQL binary values are loaded only as their size (`<blob 16 bytes>`). SQL inserts refuse them (select `hex(column)` instead); the other formats write the size and the status bar says how many. Postgres `bytea` is exported whole, as `\x…`. Masked values are exported as `••••••`.
 
+**Comparing results.** Compare, in the status bar, shows how two loaded results differ, from any tabs of any open connections, such as the same query on staging and production. Rows are matched by the columns you choose, starting from the primary key when it's known, so their order doesn't matter. Added, removed and changed rows show with the values before and after, and Copy differences copies them to paste in a spreadsheet.
+- Only rows already loaded are compared, and it says so when either result has more.
+- Rows whose key repeats can't be matched, so they're listed apart. Columns that only one side has, and masked ones, are named and left out.
+
 **Importing CSV.** Import CSV, on a browsed table, reads a CSV file back: the header names the columns, and the rows go in as one transaction (all or none).
 
 **The sidebar** also lists each table's indexes, foreign keys and triggers, and each schema's functions and procedures (not those of extensions). Double-click one to open its definition in a new tab.
+
+## Seeing how tables relate
+
+Show diagram, above the sidebar's tables, draws the tables and their foreign keys, each line from a column to the one it references. It opens on the table you're browsing, if any. A large schema starts with its most connected tables: `+7` on a table adds those related to it, and Find a table brings in any other. Tables that a key names but your user can't see are outlined with dashes. Views aren't drawn.
+
+Scroll or drag to move, Ctrl+scroll (Cmd on macOS) or `+` and `-` to zoom, `0` to fit it all. Select a table to read its keys in words, show only what's related to it, or open its rows or definition; a double-click opens the rows. Export saves all that's shown as a PNG or SVG image.
+
+## Comparing schemas
+
+Compare schemas, in the commands (Ctrl+Shift+P), lists what differs between two schemas of the open connections: tables, columns, types, defaults, constraints and indexes. Both have to be the same kind of database. It then writes the SQL that makes the **target** match the **source**.
+
+Tick the changes to include. Those that can lose data, such as dropping a column or changing its type, say so, start unticked, and are marked `DESTRUCTIVE` in the script. A renamed table or column shows as one removed and one added: rename it by hand first to keep its data.
+
+Nothing runs from there. Open in editor puts the script in a new tab of the target's connection, to read, change and run. On Postgres and SQLite it's one transaction; MySQL can't undo such changes, so if a step fails the ones before it stay.
+
+Some differences are listed without SQL, to change by hand: views, triggers, partitioned and foreign tables, table options, whatever couldn't be read, and in SQLite most changes to an existing column or constraint. Functions, sequences of their own, comments and permissions aren't compared.
 
 ## Tabs, scripts and history
 

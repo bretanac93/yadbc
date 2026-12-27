@@ -55,9 +55,10 @@ pub(crate) async fn structure(session: &Session, table: &str) -> Result<Structur
         .iter()
         .map(|r| Object { name: text(r, 0), detail: text(r, 1), definition: text(r, 2) })
         .collect();
-    let mut ddl = format!("{};\n", text(info, 1));
+    let create = text(info, 1);
+    let mut ddl = format!("{create};\n");
     for sql in indexes.iter().map(|i| &i.definition).chain(triggers.iter().map(|t| &t.definition)).filter(|d| !d.starts_with("--")) {
         ddl += &format!("\n{sql};");
     }
-    Ok(Structure { kind: text(info, 0), comment: None, columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
+    Ok(Structure { kind: text(info, 0), comment: None, columns, constraints, indexes, triggers, create, ddl: ddl.trim_end().to_string() + "\n" })
 }

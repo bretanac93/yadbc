@@ -2,6 +2,7 @@
 
 pub(crate) mod explain;
 pub(crate) mod schema;
+pub(crate) mod migrate;
 pub(crate) mod structure;
 
 use std::pin::pin;

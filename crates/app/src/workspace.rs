@@ -18,13 +18,15 @@ use std::rc::Rc;
 
 use yadbc_core::scripts;
 
+use crate::compare_results::Source;
+use crate::diagram::{DiagramEvent, DiagramView};
 use crate::proposals::Approved;
 use crate::quick_open::{self, Item, Kind, Place, Target};
 use crate::query_view::{ParamStore, QueryView, Safety, TabEvent};
 use crate::scripts_panel::{ScriptEvent, ScriptsPanel};
-use crate::schema_tree::{OpenTable, SchemaTree};
+use crate::schema_tree::{self, OpenTable, SchemaTree};
 
-actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab, CloseConnection, ShowSchema, ShowHistory, ShowScripts, ReloadSchema]);
+actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab, CloseConnection, ShowSchema, ShowHistory, ShowScripts, ShowDiagram, ReloadSchema]);
 
 const CONTEXT: &str = "Workspace";
 
@@ -62,7 +64,8 @@ enum Opening {
     Query { sql: String, run: bool },
     /// An existing script, not run.
     Script(PathBuf),
-    Table { schema: String, table: String },
+    /// Its rows, or its SQL if `definition`.
+    Table { schema: String, table: String, definition: bool },
     /// An agent's proposal, to run.
     Approved(Box<Approved>),
 }
@@ -133,6 +136,10 @@ pub struct Workspace {
     side: Side,
     tabs: Vec<Entity<QueryView>>,
     active: usize,
+    /// Once shown, kept with what was expanded in it.
+    diagram: Option<Entity<DiagramView>>,
+    /// Whether the diagram is in place of the active tab.
+    diagram_shown: bool,
     /// Tabs numbered "Query 1", "Query 2"…
     queries_opened: usize,
     /// Why the last tab couldn't open.
@@ -182,7 +189,7 @@ impl Workspace {
     ) -> Self {
         let sidebar = cx.new(|cx| SchemaTree::new(session.clone(), window, cx));
         let open_table = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenTable, window, cx| {
-            this.open_table(ev.schema.clone(), ev.table.clone(), window, cx);
+            this.open_table(ev.schema.clone(), ev.table.clone(), false, window, cx);
         });
         let color = saved.as_ref().and_then(|c| c.color.clone());
         let safety = Safety::new(saved.as_ref());
@@ -192,7 +199,8 @@ impl Workspace {
         let open_definition = cx.subscribe_in(&sidebar, window, |this, _, ev: &OpenSql, window, cx| {
             this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
         });
-        let mut subscriptions = vec![open_table, open_definition];
+        let show_diagram = cx.subscribe_in(&sidebar, window, |this, _, _: &schema_tree::ShowDiagram, window, cx| this.show_diagram(window, cx));
+        let mut subscriptions = vec![open_table, open_definition, show_diagram];
         if let Some(history) = &history {
             subscriptions.push(cx.subscribe_in(history, window, |this, _, ev: &OpenSql, window, cx| {
                 this.open(vec![Opening::Query { sql: ev.0.clone(), run: false }], window, cx);
@@ -217,6 +225,8 @@ impl Workspace {
             side: Side::Schema,
             tabs: vec![],
             active: 0,
+            diagram: None,
+            diagram_shown: false,
             queries_opened: 0,
             error: None,
             _opening: vec![],
@@ -342,7 +352,12 @@ impl Workspace {
             }
             match what {
                 Opening::Query { sql, run: true } => view.run_sql(sql, window, cx),
-                Opening::Table { schema, table } => view.open_table(&schema, &table, window, cx),
+                Opening::Table { schema, table, definition } => {
+                    view.open_table(&schema, &table, window, cx);
+                    if definition {
+                        view.show_definition(window, cx);
+                    }
+                }
                 Opening::Approved(approved) => view.run_approved(*approved, window, cx),
                 _ => {}
             }
@@ -389,6 +404,27 @@ impl Workspace {
         }
     }
 
+    /// Every tab's results, to compare, and which one shows.
+    pub fn results(&self, place: &str, cx: &App) -> (Vec<Source>, Option<usize>) {
+        let (mut all, mut current) = (vec![], None);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let (results, shown) = tab.read(cx).results(place, cx);
+            if i == self.active {
+                current = shown.map(|n| all.len() + n);
+            }
+            all.extend(results);
+        }
+        (all, current)
+    }
+
+    /// The names of the schemas loaded, in the sidebar's order.
+    pub fn schema_names(&self, cx: &App) -> Vec<String> {
+        match &self.sidebar.read(cx).schemas {
+            Some(Ok(schemas)) => schemas.iter().map(|s| s.name.clone()).collect(),
+            _ => vec![],
+        }
+    }
+
     /// The sidebar's connection, to fork a tab's from.
     pub fn session(&self) -> Session {
         self.session.clone()
@@ -414,11 +450,40 @@ impl Workspace {
         self.add_tab(session, Opening::Approved(Box::new(approved)), window, cx);
     }
 
-    /// Shows the table's tab, or opens one.
-    fn open_table(&mut self, schema: String, table: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows the diagram of the tables in place of the tabs, the open table first.
+    fn show_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self.tabs.get(self.active).and_then(|t| t.read(cx).browsed()).map(|(s, t)| (s.to_string(), t.to_string()));
+        let diagram = match &self.diagram {
+            Some(diagram) => diagram.clone(),
+            None => {
+                let diagram = cx.new(|cx| DiagramView::new(self.sidebar.clone(), window, cx));
+                self._subscriptions.push(cx.subscribe_in(&diagram, window, |this, _, ev: &DiagramEvent, window, cx| match ev {
+                    DiagramEvent::Close => this.activate(this.active, window, cx),
+                    DiagramEvent::Open { schema, table, definition } => this.open_table(schema.clone(), table.clone(), *definition, window, cx),
+                }));
+                self.diagram.insert(diagram).clone()
+            }
+        };
+        diagram.update(cx, |d, cx| {
+            if let Some((schema, table)) = table {
+                d.reveal(&schema, &table, window, cx);
+            }
+            d.focus_handle(cx).focus(window, cx);
+        });
+        self.diagram_shown = true;
+        cx.notify();
+    }
+
+    /// Shows the table's tab, or opens one; on its SQL if `definition`.
+    fn open_table(&mut self, schema: String, table: String, definition: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.tabs.iter().position(|t| t.read(cx).browses(&schema, &table)) {
-            Some(i) => self.activate(i, window, cx),
-            None => self.open(vec![Opening::Table { schema, table }], window, cx),
+            Some(i) => {
+                self.activate(i, window, cx);
+                if definition {
+                    self.tabs[i].update(cx, |t, cx| t.show_definition(window, cx));
+                }
+            }
+            None => self.open(vec![Opening::Table { schema, table, definition }], window, cx),
         }
     }
 
@@ -433,7 +498,7 @@ impl Workspace {
     /// Opens what was picked in quick open. SQL goes in a tab to review, never run.
     pub fn open_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         match target {
-            Target::Table { schema, table } => self.open_table(schema, table, window, cx),
+            Target::Table { schema, table } => self.open_table(schema, table, false, window, cx),
             Target::Script(path) => self.open_script(path, window, cx),
             Target::Sql(sql) => self.open(vec![Opening::Query { sql, run: false }], window, cx),
             Target::Database(name) if self.session.database().as_ref() != Some(&name) => self.switch_database(name, window, cx),
@@ -523,6 +588,7 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = ix.min(self.tabs.len().saturating_sub(1));
+        self.diagram_shown = false;
         if let Some(tab) = self.tabs.get(self.active) {
             tab.update(cx, |t, cx| t.focus_editor(window, cx));
         }
@@ -579,9 +645,13 @@ impl Workspace {
         }));
     }
 
-    /// Focuses the active tab's editor, as on coming back to this connection.
+    /// Focuses the diagram or the active tab's editor, whichever shows, as on
+    /// coming back to this connection.
     pub fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.activate(self.active, window, cx);
+        match self.diagram.as_ref().filter(|_| self.diagram_shown) {
+            Some(diagram) => diagram.focus_handle(cx).focus(window, cx),
+            None => self.activate(self.active, window, cx),
+        }
     }
 
     /// Flush pending script saves before another workspace restores the same files.
@@ -708,7 +778,7 @@ impl Render for Workspace {
         let tab_bar = TabBar::new("tabs")
             .underline()
             .small()
-            .selected_index(self.active)
+            .when(!self.diagram_shown, |bar| bar.selected_index(self.active))
             .on_click(cx.listener(|this, ix: &usize, window, cx| this.activate(*ix, window, cx)))
             .children(self.tabs.iter().enumerate().map(|(i, tab)| {
                 Tab::new()
@@ -767,6 +837,7 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx))),
             );
         let body = match self.tabs.get(self.active) {
+            _ if self.diagram_shown && self.diagram.is_some() => div().size_full().children(self.diagram.clone()).into_any_element(),
             Some(tab) => tab.clone().into_any_element(),
             None => div()
                 .p_6()
@@ -786,7 +857,11 @@ impl Render for Workspace {
             .size_full()
             .key_context(CONTEXT)
             .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open(vec![Opening::Query { sql: String::new(), run: false }], window, cx)))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close(this.active, window, cx)))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| match this.diagram_shown {
+                true => this.activate(this.active, window, cx),
+                false => this.close(this.active, window, cx),
+            }))
+            .on_action(cx.listener(|this, _: &ShowDiagram, window, cx| this.show_diagram(window, cx)))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle(1, window, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle(-1, window, cx)))
             .on_action(cx.listener(|this, _: &CloseConnection, window, cx| this.close_connection(window, cx)))

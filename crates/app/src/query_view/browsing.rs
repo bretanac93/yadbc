@@ -70,6 +70,16 @@ impl Browsing {
             .then_some("Enter one condition. Run other SQL in the editor.")
     }
 
+    /// Why the page's `rows` may not be all of the table's, if so.
+    pub fn partial(&self, rows: usize) -> Option<String> {
+        let filtered = !self.browse.filter.trim().is_empty();
+        match (self.browse.page > 0 || rows >= Browse::PAGE_ROWS, filtered) {
+            (true, _) => Some(format!("It's page {} of the table. Run its query without a limit to compare every row.", self.browse.page + 1)),
+            (false, true) => Some("The table is filtered.".into()),
+            (false, false) => None,
+        }
+    }
+
     /// Whether the filter box's new `value` runs: on Enter, or right away
     /// when it's cleared of a filter in use.
     pub fn filter_applies(&self, enter: bool, value: &str) -> bool {

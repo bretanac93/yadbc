@@ -25,6 +25,7 @@ use yadbc_core::{Event, Query, ResultSet, fmt_count, row_count};
 use crate::changes::Changes;
 use crate::history_panel::Recorder;
 use crate::proposals::{Dispatch, Ended};
+use crate::compare_results::Source;
 use crate::completions::SqlCompletions;
 use crate::schema_tree::{CatalogChanged, SchemaTree};
 
@@ -579,8 +580,44 @@ impl QueryView {
         self.run(Run::Browse, window, cx);
     }
 
+    /// Shows the open table's SQL instead of its rows.
+    pub fn show_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_table_view(2, window, cx);
+    }
+
+    /// The schema and name of the table it shows, if it's one.
+    pub fn browsed(&self) -> Option<(&str, &str)> {
+        self.browsing.as_ref().map(|b| (b.browse.schema.as_str(), b.browse.table.as_str()))
+    }
+
     pub fn browses(&self, schema: &str, table: &str) -> bool {
         self.browsing.as_ref().is_some_and(|b| b.browse.schema == schema && b.browse.table == table)
+    }
+
+    /// The tab's results, to compare, and which one shows. `place` is its connection and database.
+    pub fn results(&self, place: &str, cx: &App) -> (Vec<Source>, Option<usize>) {
+        let grid = self.table.read(cx).delegate();
+        let several = self.exec.result_count() > 1;
+        let primary = self.browsing.as_ref().and_then(|b| self.primary_key(&b.browse.schema, &b.browse.table, cx)).unwrap_or_default();
+        let mut shown = None;
+        let sources = self
+            .exec
+            .loaded_results(&grid.rs)
+            .enumerate()
+            .map(|(n, (i, rs, partial))| {
+                if i == self.exec.shown() {
+                    shown = Some(n);
+                }
+                Source {
+                    place: place.to_string(),
+                    name: if several { format!("{} · Result {}", self.name, i + 1) } else { self.name.to_string() },
+                    rs: rs.clone(),
+                    partial: self.browsing.as_ref().and_then(|b| b.partial(rs.rows())).or(partial.then(|| "Only loaded rows are compared.".into())),
+                    primary: primary.clone(),
+                }
+            })
+            .collect();
+        (sources, shown)
     }
 
     pub fn title(&self) -> SharedString {

@@ -16,6 +16,7 @@ serde_json = "1"
 jiff = "1"
 url = "2"
 percent-encoding = "2"
+image = { version = "0.25", default-features = false, features = ["png"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
 [dev-dependencies]

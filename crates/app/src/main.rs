@@ -4,6 +4,9 @@
 extern crate gpui_kit as gpui;
 
 mod changes;
+mod compare_results;
+mod compare_schemas;
+mod diagram;
 mod completions;
 mod connection_form;
 mod connection_list;
@@ -60,6 +63,7 @@ impl AssetSource for Assets {
             "icons/list.svg" => Some(include_bytes!("../assets/icons/list.svg")),
             "icons/pin.svg" => Some(include_bytes!("../assets/icons/pin.svg")),
             "icons/link.svg" => Some(include_bytes!("../assets/icons/link.svg")),
+            "icons/workflow.svg" => Some(include_bytes!("../assets/icons/workflow.svg")),
             "icons/zap.svg" => Some(include_bytes!("../assets/icons/zap.svg")),
             "icons/square-function.svg" => Some(include_bytes!("../assets/icons/square-function.svg")),
             "icons/file-code.svg" => Some(include_bytes!("../assets/icons/file-code.svg")),
@@ -79,7 +83,7 @@ impl AssetSource for Assets {
     }
 }
 
-actions!(yadbc, [OpenSettings, ReviewProposals]);
+actions!(yadbc, [OpenSettings, ReviewProposals, CompareResults, CompareSchemas]);
 // ⌘1…9 (Alt+1…9 elsewhere): switch to that open connection.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = yadbc, no_json)]
@@ -104,6 +108,21 @@ pub fn settings_button(id: &'static str) -> impl IntoElement {
         .accessibility_label("Settings")
         .tooltip(if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" })
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
+}
+
+/// The header of a screen shown over the workspace, with the way back.
+pub fn tool_header(title: &'static str, close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
+    use gpui_kit::component::button::{Button, ButtonVariants as _};
+    use gpui_kit::component::{IconName, Sizable as _, h_flex};
+    h_flex()
+        .gap_1()
+        .px_2()
+        .h(px(36.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(Button::new("close-tool").ghost().small().icon(IconName::ArrowLeft).accessibility_label(format!("Close {}", title.to_lowercase())).tooltip("Back (Esc)").on_click(close))
+        .child(div().font_weight(FontWeight::MEDIUM).child(title))
 }
 
 /// The connection strip's height; on macOS, the title bar's.
@@ -133,6 +152,25 @@ struct Open {
     _subscriptions: [Subscription; 3],
 }
 
+impl Open {
+    /// The database it's on; empty for MySQL, whose schemas already name it.
+    fn database_name(&self) -> String {
+        let saved = || self.saved.as_ref().filter(|c| c.kind.server().is_none()).and_then(|c| c.database(None));
+        self.database.as_ref().map(ToString::to_string).or(self.initial_database.clone()).or_else(saved).unwrap_or_default()
+    }
+
+    /// Its connection, with its group, and database, to tell it from the others.
+    fn place(&self, saved: &connections::Saved) -> String {
+        [palette::connection_name(&self.name, self.saved.as_ref(), saved), self.database_name()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" / ")
+    }
+}
+
+/// A screen that works across the open connections, shown over them.
+enum Tool {
+    Results(Entity<compare_results::CompareResults>),
+    Schemas(Entity<compare_schemas::CompareSchemas>),
+}
+
 const CLOSED: &str = "the connection was closed.";
 
 /// Holds the open connections and whichever screen is showing.
@@ -158,6 +196,8 @@ struct Shell {
     seen: Option<Version>,
     /// Shown over the screen, as Settings is.
     review: Option<(Entity<ProposalsView>, Subscription)>,
+    /// The same, until another connection or screen shows.
+    tool: Option<(Tool, Vec<Subscription>)>,
     /// What became of SQL an agent sent, or why a connection wasn't replaced.
     notice: Option<SharedString>,
     /// Quitting stopped for an open transaction.
@@ -427,6 +467,102 @@ impl Shell {
         .detach();
     }
 
+    /// Compares the result on screen with another one that's loaded.
+    fn compare_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = connections::load(&connections::default_path()).unwrap_or_default();
+        let (mut sources, mut current) = (vec![], None);
+        for (i, open) in self.open.iter().enumerate() {
+            let (results, shown) = open.workspace.read(cx).results(&open.place(&saved), cx);
+            if i == self.active {
+                current = shown.map(|n| sources.len() + n);
+            }
+            sources.extend(results);
+        }
+        if sources.is_empty() {
+            self.notice = Some("No results to compare. Run a query first.".into());
+            return cx.notify();
+        }
+        let view = cx.new(|cx| compare_results::CompareResults::new(sources, current.unwrap_or(0), window, cx));
+        let before = window.focused(cx);
+        let close = cx.subscribe_in(&view, window, move |this, _, _: &compare_results::Close, window, cx| {
+            this.tool = None;
+            before.as_ref().unwrap_or(&this.focus).focus(window, cx);
+            cx.notify();
+        });
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        (self.tool, self.review) = (Some((Tool::Results(view), vec![close])), None);
+        cx.notify();
+    }
+
+    /// The schemas of the open connections, which of them is the active
+    /// connection's first, and whether more are still loading.
+    fn schema_places(&self, cx: &App) -> (Vec<compare_schemas::Place>, Option<usize>, bool) {
+        let saved = connections::load(&connections::default_path()).unwrap_or_default();
+        let (mut places, mut current, mut loading) = (vec![], None, false);
+        for (i, open) in self.open.iter().enumerate() {
+            let workspace = open.workspace.read(cx);
+            let (place, session) = (open.place(&saved), workspace.session());
+            loading |= workspace.loading_schema(cx).is_some();
+            let names = workspace.schema_names(cx);
+            if i == self.active && !names.is_empty() {
+                current = Some(places.len());
+            }
+            places.extend(names.into_iter().map(|schema| compare_schemas::Place {
+                workspace: open.workspace.downgrade(),
+                session: session.clone(),
+                // The schema first, as a narrow picker cuts the end. SQLite's only one says nothing.
+                name: if session.dialect().schemas { format!("{schema} · {place}") } else { place.clone() }.into(),
+                id: (open.workspace.entity_id(), schema),
+            }));
+        }
+        (places, current, loading)
+    }
+
+    /// Compares two schemas of the open connections, starting from this one's.
+    fn compare_schemas(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use compare_schemas::SchemasEvent;
+        let (places, current, loading) = self.schema_places(cx);
+        let view = cx.new(|cx| compare_schemas::CompareSchemas::new(places, current, loading, window, cx));
+        let before = window.focused(cx);
+        let mut subscriptions = vec![cx.subscribe_in(&view, window, move |this, _, ev: &SchemasEvent, window, cx| match ev {
+            SchemasEvent::Close => {
+                this.tool = None;
+                before.as_ref().unwrap_or(&this.focus).focus(window, cx);
+                cx.notify();
+            }
+            SchemasEvent::Open { workspace, sql } => this.open_script(workspace.clone(), sql.clone(), window, cx),
+        })];
+        for schema in self.open.iter().filter_map(|o| o.workspace.read(cx).loading_schema(cx)).collect::<Vec<_>>() {
+            let view = view.downgrade();
+            subscriptions.push(cx.observe_in(&schema, window, move |this, _, window, cx| {
+                let (places, _, loading) = this.schema_places(cx);
+                let _ = view.update(cx, |v, cx| v.set_places(places, loading, window, cx));
+            }));
+        }
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        (self.tool, self.review) = (Some((Tool::Schemas(view), subscriptions)), None);
+        cx.notify();
+    }
+
+    /// Shows `sql` in a new tab of `workspace`, not run.
+    fn open_script(&mut self, workspace: WeakEntity<Workspace>, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ix, workspace)) = workspace.upgrade().and_then(|w| Some((self.index_of(&w)?, w))) else {
+            self.notice = Some("Nothing opened. The target's connection was closed.".into());
+            return cx.notify();
+        };
+        self.activate(ix, window, cx);
+        let opening = workspace.update(cx, |w, cx| w.open_sql(sql, window, cx));
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = opening.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = Some(format!("The script didn't open: {e}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((view, _)) = &self.settings {
             view.update(cx, |v, cx| v.reload(cx));
@@ -453,7 +589,7 @@ impl Shell {
         self._subscription = Some(cx.subscribe_in(&view, window, |this, _, ev: &Connected, window, cx| {
             this.add(ev.session.clone(), ev.connection.name.clone().into(), None, Some(ev.connection.clone()), window, cx);
         }));
-        self.review = None;
+        (self.review, self.tool) = (None, None);
         self.screen = Screen::Connections(view);
         cx.notify();
     }
@@ -565,7 +701,7 @@ impl Shell {
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.get(ix) else { return };
         self.active = ix;
-        self.review = None;
+        (self.review, self.tool) = (None, None);
         self.screen = Screen::Query;
         self._subscription = None;
         open.workspace.update(cx, |w, cx| w.focus(window, cx));
@@ -592,6 +728,10 @@ impl Render for Shell {
         let body = match (&self.settings, &self.review, &self.screen) {
             (Some((view, _)), ..) => view.clone().into_any_element(),
             (None, Some((view, _)), _) => view.clone().into_any_element(),
+            (None, None, _) if let Some((tool, _)) = &self.tool => match tool {
+                Tool::Results(view) => view.clone().into_any_element(),
+                Tool::Schemas(view) => view.clone().into_any_element(),
+            },
             (None, None, Screen::Connections(view)) => view.clone().into_any_element(),
             (None, None, Screen::Query) => match self.open.get(self.active) {
                 Some(open) => open.workspace.clone().into_any_element(),
@@ -628,6 +768,10 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)))
             .when(self.settings.is_none() && self.desk.is_some(), |el| {
                 el.on_action(cx.listener(|this, _: &ReviewProposals, window, cx| this.open_review(window, cx)))
+            })
+            .when(self.settings.is_none() && matches!(self.screen, Screen::Query), |el| {
+                el.on_action(cx.listener(|this, _: &CompareResults, window, cx| this.compare_results(window, cx)))
+                    .on_action(cx.listener(|this, _: &CompareSchemas, window, cx| this.compare_schemas(window, cx)))
             })
             .on_action(cx.listener(|this, _: &palette::QuickOpen, window, cx| this.open_palette(palette::Mode::Open, window, cx)))
             .on_action(cx.listener(|this, _: &palette::ShowCommands, window, cx| this.open_palette(palette::Mode::Commands, window, cx)))
@@ -1031,6 +1175,7 @@ fn main() {
                     proposals: Arc::new([]),
                     seen: None,
                     review: None,
+                    tool: None,
                     notice: None,
                     quit_held: false,
                     update: None,

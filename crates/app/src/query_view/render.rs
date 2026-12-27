@@ -180,6 +180,16 @@ impl Render for QueryView {
                             }),
                     )
                     .children(self.hidden_columns(cx))
+                    .when(!running && !self.table.read(cx).delegate().rs.columns.is_empty(), |bar| {
+                        bar.child(
+                            Button::new("compare-results")
+                                .xsmall()
+                                .ghost()
+                                .label("Compare")
+                                .tooltip("Compare with another tab's or connection's result")
+                                .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::CompareResults), cx)),
+                        )
+                    })
                     .children(self.render_export(cx))
                     .when(self.exec.is_paused(), |bar| {
                         bar.child(

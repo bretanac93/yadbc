@@ -85,9 +85,10 @@ pub(crate) async fn structure(session: &Session, schema: &str, table: &str) -> R
         Some(i) if kind == "table" => format!("{}{name}{}", &created[..i], &created[i + d.ident(table).len()..]),
         _ => created,
     };
+    let create = created.clone();
     let mut ddl = format!("{created};\n");
     for trigger in &triggers {
         ddl += &format!("\n{};", trigger.definition);
     }
-    Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, ddl: ddl.trim_end().to_string() + "\n" })
+    Ok(Structure { kind: kind.into(), comment: info[1].clone(), columns, constraints, indexes, triggers, create, ddl: ddl.trim_end().to_string() + "\n" })
 }
