@@ -28,23 +28,13 @@ use crate::schema_tree::{self, OpenTable, SchemaTree};
 
 actions!(yadbc, [NewTab, CloseTab, NextTab, PrevTab, CloseConnection, ShowSchema, ShowHistory, ShowScripts, ShowDiagram, ReloadSchema]);
 
-const CONTEXT: &str = "Workspace";
+pub const CONTEXT: &str = "Workspace";
 
 /// How many tabs opened together connect at the same time. Ten takes most people's
 /// tabs in one round. More only helps the tabs behind, as the one shown goes first
 /// (50 tabs, 100 ms away: all in 2.5 s, against 0.9 s without a limit), while
 /// servers often allow a hundred connections or fewer, logins under way included.
 const CONNECTING_AT_ONCE: usize = 10;
-
-pub fn bind_keys(cx: &mut App) {
-    let mac = cfg!(target_os = "macos");
-    cx.bind_keys([
-        KeyBinding::new(if mac { "cmd-t" } else { "ctrl-t" }, NewTab, Some(CONTEXT)),
-        KeyBinding::new(if mac { "cmd-w" } else { "ctrl-w" }, CloseTab, Some(CONTEXT)),
-        KeyBinding::new("ctrl-tab", NextTab, Some(CONTEXT)),
-        KeyBinding::new("ctrl-shift-tab", PrevTab, Some(CONTEXT)),
-    ]);
-}
 
 /// Asks the shell to close this connection.
 pub struct Back;
@@ -895,6 +885,7 @@ mod tests {
             gpui_kit::init(cx);
             crate::fonts::init(Default::default(), cx);
             cx.set_global(crate::vim::Enabled(false));
+            crate::shortcuts::init(&Default::default(), cx);
         });
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(Session::Synthetic { rows: 1, cols: 1 }, None, None, None, window, cx));
         cx.run_until_parked();
@@ -922,6 +913,7 @@ mod tests {
             gpui_kit::init(cx);
             crate::fonts::init(Default::default(), cx);
             cx.set_global(crate::vim::Enabled(false));
+            crate::shortcuts::init(&Default::default(), cx);
         });
         let (workspace, cx) = cx.add_window_view(|window, cx| Workspace::new(Session::Synthetic { rows: 1, cols: 1 }, None, None, None, window, cx));
         cx.run_until_parked();

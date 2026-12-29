@@ -1,5 +1,6 @@
 //! App preferences in `~/.config/yadbc/settings.toml`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -21,16 +22,26 @@ pub struct Settings {
     /// Look for a new release at start and once a day.
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub check_updates: bool,
+    /// Keys changed from their defaults, by command; an empty one removes the key.
+    /// The app checks them, as it knows the commands.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "read_shortcuts")]
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: None, vim: false, agents: Guard::default(), fonts: Fonts::default(), check_updates: true }
+        Self { theme: None, vim: false, agents: Guard::default(), fonts: Fonts::default(), check_updates: true, shortcuts: BTreeMap::new() }
     }
 }
 
 fn yes() -> bool {
     true
+}
+
+// As with fonts: a bad entry costs only itself.
+fn read_shortcuts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let table: toml::Table = toml::Value::deserialize(d)?.try_into().unwrap_or_default();
+    Ok(table.into_iter().filter_map(|(command, keys)| Some((command, keys.as_str()?.to_string()))).collect())
 }
 
 /// User overrides. Missing choices follow the application or theme.
@@ -156,6 +167,15 @@ mod tests {
     }
 
     #[test]
+    fn a_bad_shortcut_costs_only_itself() {
+        let read = |text: &str| toml::from_str::<Settings>(&format!("agents = 'strict'\n{text}")).unwrap();
+        let prefs = read("[shortcuts]\nNewTab = 'ctrl-n'\nCloseTab = 4\nRunAll = ''");
+        assert_eq!(prefs.agents, Guard::Strict);
+        assert_eq!(prefs.shortcuts, BTreeMap::from([("NewTab".into(), "ctrl-n".into()), ("RunAll".into(), String::new())]));
+        assert_eq!(read("shortcuts = 'none'"), Settings { agents: Guard::Strict, ..Settings::default() });
+    }
+
+    #[test]
     fn text_rendering_defaults_with_older_settings_and_preserves_fonts() {
         for (entry, expected) in [
             ("rendering = 'unknown'", TextRendering::System),
@@ -218,6 +238,7 @@ mod tests {
                 table: FontChoice { family: None, size: Some(12) },
             },
             check_updates: false,
+            shortcuts: BTreeMap::from([("FormatSql".into(), "ctrl-alt-l".into()), ("NewTab".into(), String::new())]),
         };
         save(&path, &settings).unwrap();
         assert_eq!(load(&path), settings);

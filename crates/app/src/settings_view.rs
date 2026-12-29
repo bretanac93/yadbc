@@ -24,6 +24,7 @@ use yadbc_core::activity::{self, Filter, Line, Outcome, REVIEW};
 use yadbc_core::{connections, handoff, log};
 
 use crate::history_panel::ago;
+use crate::shortcuts;
 
 /// Entries shown in each log; the history's search box reaches older ones.
 const SHOWN: usize = 200;
@@ -61,6 +62,15 @@ impl TableDelegate for SampleTable {
     }
 }
 
+/// The next key pressed becomes a command's shortcut.
+struct Recording {
+    /// Which of [`shortcuts::commands`].
+    command: usize,
+    /// The last key pressed only types text.
+    refused: bool,
+    _no_shortcuts: Subscription,
+}
+
 pub struct SettingsView {
     focus: FocusHandle,
     /// `None` if the history file couldn't be opened.
@@ -87,6 +97,8 @@ pub struct SettingsView {
     /// Appearance previews before Save. Client setup is independent.
     saved: Prefs,
     draft: Prefs,
+    shortcut_search: Entity<InputState>,
+    recording: Option<Recording>,
     sample_sql: Entity<EditorState>,
     sample_table: Entity<TableState<SampleTable>>,
     _subscription: Subscription,
@@ -127,6 +139,7 @@ impl SettingsView {
             fonts: crate::fonts::current(cx).clone(),
             agents: file.agents,
             check_updates: file.check_updates,
+            shortcuts: file.shortcuts,
         };
         let mut this = Self {
             focus: cx.focus_handle(),
@@ -146,6 +159,8 @@ impl SettingsView {
             save_failed: false,
             draft: saved.clone(),
             saved,
+            shortcut_search: cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts")),
+            recording: None,
             sample_sql,
             sample_table,
             _subscription,
@@ -251,6 +266,9 @@ impl SettingsView {
         if self.draft.vim != self.saved.vim {
             crate::vim::set(self.draft.vim, cx);
         }
+        if self.draft.shortcuts != self.saved.shortcuts {
+            shortcuts::apply(&self.draft.shortcuts, cx);
+        }
         self.saved = self.draft.clone();
         cx.notify();
     }
@@ -262,6 +280,7 @@ impl SettingsView {
         }
         let fonts_changed = self.draft.fonts != self.saved.fonts;
         self.save_failed = false;
+        self.recording = None;
         self.draft = self.saved.clone();
         if fonts_changed {
             self.preview_fonts(cx);
@@ -593,6 +612,134 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn shortcuts_page(view: Entity<Self>) -> SettingPage {
+        SettingPage::new("Shortcuts").group(SettingGroup::new().item(SettingItem::render(move |_, _, cx| view.read(cx).render_shortcuts(&view, cx))))
+    }
+
+    /// The next key pressed goes to `command`.
+    fn record(&mut self, command: usize, cx: &mut Context<Self>) {
+        // Shortcuts would act on the key first. Stopped here, it still reaches the
+        // view's key handler, which records it.
+        let _no_shortcuts = cx.intercept_keystrokes(|_, _, cx| cx.stop_propagation());
+        self.recording = Some(Recording { command, refused: false, _no_shortcuts });
+        cx.notify();
+    }
+
+    fn recorded(&mut self, key: &Keystroke, cx: &mut Context<Self>) {
+        let Some(recording) = &mut self.recording else { return };
+        if shortcuts::types_text(key) {
+            recording.refused = true;
+        } else {
+            let command = recording.command;
+            self.recording = None;
+            if key.key != "escape" || key.modifiers.modified() {
+                // What typing it would insert isn't part of the shortcut.
+                self.set_shortcut(command, Some(&Keystroke { key_char: None, ..key.clone() }), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_shortcut(&mut self, command: usize, key: Option<&Keystroke>, cx: &mut Context<Self>) {
+        let os = cx.platform_info().os;
+        shortcuts::change(&mut self.draft.shortcuts, &shortcuts::commands(os)[command], key, os);
+        cx.notify();
+    }
+
+    fn render_shortcuts(&self, view: &Entity<Self>, cx: &App) -> AnyElement {
+        let os = cx.platform_info().os;
+        let all = shortcuts::bound(&self.draft.shortcuts, os);
+        let built_in = &cx.global::<shortcuts::Shortcuts>().built_in;
+        let query = self.shortcut_search.read(cx).value();
+        let rows: Vec<_> = (0..all.len())
+            .filter(|&ix| shortcuts::matches(&all[ix], &query))
+            .map(|ix| self.render_shortcut(ix, &all[ix], shortcuts::conflict(ix, &all, built_in, self.draft.vim, os), view, cx))
+            .collect();
+        let none = rows.is_empty();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().pb_1().child(Input::new(&self.shortcut_search).small().cleanable(true).aria_label("Search shortcuts")))
+            .children(rows)
+            .when(none, |list| list.child(div().text_sm().text_color(cx.theme().muted_foreground).child("No matching shortcuts.")))
+            .into_any_element()
+    }
+
+    fn render_shortcut(&self, ix: usize, row: &shortcuts::Bound, conflict: Option<String>, view: &Entity<Self>, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let label = row.command.label;
+        let recording = self.recording.as_ref().filter(|r| r.command == ix);
+        let keys = row.key.as_ref().map(kbd::Kbd::format);
+        let (detail, color) = match (recording, conflict) {
+            (Some(Recording { refused: true, .. }), _) => ("That key types text. Add Ctrl, Alt or Cmd.".into(), theme.danger),
+            (Some(_), _) => ("Esc cancels".into(), theme.muted_foreground),
+            (None, Some(conflict)) => (conflict, theme.danger),
+            (None, None) => (row.command.place.label().into(), theme.muted_foreground),
+        };
+        let act = |act: fn(&mut Self, usize, &mut Context<Self>)| {
+            let view = view.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |v, cx| act(v, ix, cx))
+        };
+        let away = view.clone();
+        h_flex()
+            .id(("shortcut", ix))
+            .gap_1()
+            .py_1()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().truncate().child(label))
+                    .child(div().text_xs().text_color(color).child(detail)),
+            )
+            .child(
+                Button::new(("record", ix))
+                    .small()
+                    .outline()
+                    .min_w(px(130.))
+                    .selected(recording.is_some())
+                    .label(match (recording, &keys) {
+                        (Some(_), _) => "Press keys…".into(),
+                        (None, Some(keys)) => keys.clone(),
+                        (None, None) => "None".into(),
+                    })
+                    .accessibility_label(format!("Change shortcut for {label}: {}", keys.as_deref().unwrap_or("none")))
+                    .tooltip("Change")
+                    .on_click(act(Self::record)),
+            )
+            .child(
+                Button::new(("remove-shortcut", ix))
+                    .small()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .accessibility_label(format!("Remove shortcut for {label}"))
+                    .tooltip("Remove")
+                    .disabled(row.key.is_none())
+                    .on_click(act(|v, ix, cx| v.set_shortcut(ix, None, cx))),
+            )
+            .child(
+                Button::new(("reset-shortcut", ix))
+                    .small()
+                    .ghost()
+                    .icon(IconName::Undo2)
+                    .accessibility_label(format!("Reset shortcut for {label}"))
+                    .tooltip("Reset to default")
+                    .disabled(!row.changed)
+                    .on_click(act(|v, ix, cx| {
+                        v.draft.shortcuts.remove(shortcuts::commands(cx.platform_info().os)[ix].id());
+                        cx.notify();
+                    })),
+            )
+            // Otherwise it would go on taking keys, out of sight.
+            .when(recording.is_some(), |row| {
+                row.on_mouse_down_out(move |_, _, cx| away.update(cx, |v, cx| {
+                    v.recording = None;
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
+    }
+
     fn history_page(view: Entity<Self>) -> SettingPage {
         SettingPage::new("Query history")
             .description("All connections. Click a statement to copy it.")
@@ -793,6 +940,7 @@ impl Render for SettingsView {
             .sidebar_width(px(200.))
             .page(Self::general(view.clone(), themes))
             .page(self.fonts_page(view.clone()))
+            .page(Self::shortcuts_page(view.clone()))
             .page(Self::agents_page(view.clone()))
             .page(Self::history_page(view.clone()))
             .page(Self::app_log_page(view));
@@ -801,7 +949,10 @@ impl Render for SettingsView {
             .track_focus(&self.focus)
             .key_context("SettingsView")
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
+                if this.recording.is_some() {
+                    this.recorded(&ev.keystroke, cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" {
                     this.close(cx);
                     cx.stop_propagation();
                 }

@@ -484,6 +484,7 @@ mod tests {
             gpui_kit::init(cx);
             crate::fonts::init(Default::default(), cx);
             cx.set_global(crate::vim::Enabled(false));
+            crate::shortcuts::init(&Default::default(), cx);
         });
         let sidebars = Session::Synthetic { rows: 1, cols: 1 };
         let (tab, cx) = cx.add_window_view(|window, cx| {

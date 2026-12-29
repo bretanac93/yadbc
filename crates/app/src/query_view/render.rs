@@ -26,7 +26,7 @@ impl Render for QueryView {
                             .ghost()
                             .xsmall()
                             .label("Run")
-                            .tooltip(crate::shortcut("Run selection or current statement (Ctrl+Enter)"))
+                            .tooltip(crate::shortcuts::hint("Run selection or current statement", &RunStatement, cx))
                             .on_click(cx.listener(|this, _, window, cx| this.run(Run::Editor { current: true }, window, cx))),
                     )
                 }
@@ -36,7 +36,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Explain")
-                    .tooltip(crate::shortcut("Explain the current statement (Ctrl+Shift+E)"))
+                    .tooltip(crate::shortcuts::hint("Explain the current statement", &ExplainSql, cx))
                     .disabled(running)
                     .on_click(cx.listener(|this, _, window, cx| this.explain(window, cx))),
             )
@@ -45,7 +45,7 @@ impl Render for QueryView {
                     .xsmall()
                     .ghost()
                     .label("Format")
-                    .tooltip(crate::shortcut("Format selection or all SQL (Ctrl+Shift+F)"))
+                    .tooltip(crate::shortcuts::hint("Format selection or all SQL", &FormatSql, cx))
                     .on_click(cx.listener(|this, _, window, cx| this.format_sql(window, cx))),
             )
             .child(div().flex_1())
@@ -390,7 +390,6 @@ impl QueryView {
         if !back && !forward {
             return None;
         }
-        let keys = if cfg!(target_os = "macos") { ("Cmd+[", "Cmd+]") } else { ("Alt+Left", "Alt+Right") };
         Some(
             h_flex()
                 .child(
@@ -399,7 +398,7 @@ impl QueryView {
                         .ghost()
                         .icon(IconName::ArrowLeft)
                         .accessibility_label("Back")
-                        .tooltip(format!("Back ({})", keys.0))
+                        .tooltip(crate::shortcuts::hint("Back", &GoBack, cx))
                         .disabled(!back)
                         .on_click(cx.listener(|this, _, window, cx| this.go_back(window, cx))),
                 )
@@ -409,7 +408,7 @@ impl QueryView {
                         .ghost()
                         .icon(IconName::ArrowRight)
                         .accessibility_label("Forward")
-                        .tooltip(format!("Forward ({})", keys.1))
+                        .tooltip(crate::shortcuts::hint("Forward", &GoForward, cx))
                         .disabled(!forward)
                         .on_click(cx.listener(|this, _, window, cx| this.go_forward(window, cx))),
                 ),
@@ -428,7 +427,10 @@ impl QueryView {
                 .small()
                 .ghost()
                 .label("Related")
-                .tooltip("Show related rows (Alt+Enter follows the selected foreign key)")
+                .tooltip(match crate::shortcuts::text(&FollowReference, cx) {
+                    Some(keys) => format!("Show related rows ({keys} follows the selected foreign key)"),
+                    None => "Show related rows".into(),
+                })
                 .disabled(row.is_none())
                 .dropdown_menu(move |menu, _, cx| {
                     let (Some(row), Some(this)) = (row, view.upgrade()) else { return menu };
