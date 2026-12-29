@@ -13,12 +13,13 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use yadbc_core::{Session, settings};
+use yadbc_core::{Session, import, settings};
 use yadbc_core::access::Access;
 use yadbc_core::connections::{self, Connection, Kind, Saved, ServerSettings};
 
 use crate::connection_form::*;
 use crate::connection_list;
+use crate::import_connections::{ImportConnections, ImportEvent};
 
 type Choice = Entity<SelectState<Vec<&'static str>>>;
 /// "No group", then the groups' names in order.
@@ -84,6 +85,8 @@ pub struct ConnectionsView {
     /// whether to connect (not just test) once it's trusted.
     untrusted: Option<(String, u16, bool)>,
     busy: bool,
+    /// Choosing connections of another app, in place of the form.
+    import: Option<(Entity<ImportConnections>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -191,6 +194,7 @@ impl ConnectionsView {
             status,
             untrusted: None,
             busy: false,
+            import: None,
             _subscriptions: subscriptions,
         };
         match this.saved.connections.first().map(|c| c.id.clone()) {
@@ -233,9 +237,32 @@ impl ConnectionsView {
         choice.update(cx, |state, cx| state.set_selected_value(&value, window, cx));
     }
 
+    fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| ImportConnections::new(self.saved.clone(), window, cx));
+        let events = cx.subscribe_in(&view, window, |this, view, ev: &ImportEvent, window, cx| match ev {
+            ImportEvent::Close => {
+                this.import = None;
+                cx.notify();
+            }
+            ImportEvent::Import(chosen) => {
+                let (saved, ids) = import::add(&this.saved, chosen);
+                if let Err(e) = this.persist(saved) {
+                    return view.update(cx, |view, cx| view.fail(format!("Nothing imported. {e}"), cx));
+                }
+                this.refresh_groups(window, cx);
+                if let Some(first) = ids.into_iter().next() {
+                    this.load(first, false, window, cx);
+                }
+            }
+        });
+        self.import = Some((view, events));
+        cx.notify();
+    }
+
     /// Starts a new connection, filed under `group`.
     fn edit_new(&mut self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = None;
+        self.import = None;
         (self.status, self.untrusted) = (None, None);
         let mut defaults = Connection::new(String::new(), Kind::Postgres(ServerSettings::default()));
         defaults.group = group;
@@ -251,6 +278,7 @@ impl ConnectionsView {
         // A pasted URL always starts a new draft, even when a saved entry was selected.
         self.selected = None;
         self.untrusted = None;
+        self.import = None;
         self.fill(&imported.connection, window, cx);
         self.password.update(cx, |input, cx| {
             input.set_masked(true, window, cx);
@@ -271,8 +299,13 @@ impl ConnectionsView {
     fn load(&mut self, id: String, then_connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(conn) = self.saved.connections.iter().find(|c| c.id == id).cloned() else { return };
         self.selected = Some(id.clone());
+        self.import = None;
         (self.status, self.untrusted) = (None, None);
         self.fill(&conn, window, cx);
+        // Nothing is in the keyring for it yet.
+        if conn.needs_login {
+            return self.ask_login(&conn, window, cx);
+        }
         // The keyring talks to a daemon over D-Bus: keep it off the UI thread.
         let lookup = cx.background_spawn(async move {
             let ssh = connections::password(&connections::ssh_secret_id(&id));
@@ -304,6 +337,14 @@ impl ConnectionsView {
             });
         })
         .detach();
+    }
+
+    /// After an import: says what to enter, and puts the cursor there.
+    fn ask_login(&mut self, conn: &Connection, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(server) = conn.kind.server() else { return };
+        let first = if server.user.is_empty() { &self.user } else { &self.password };
+        first.update(cx, |input, cx| input.focus(window, cx));
+        self.set_status(Ok(login_prompt(server)), cx);
     }
 
     /// Puts `conn` into the form. The password is filled in separately.
@@ -441,12 +482,16 @@ impl ConnectionsView {
         if let Err(e) = self.persist(saved) {
             return self.set_status(Err(format!("Couldn't save the groups: {e}")), cx);
         }
-        let items = group_items(&self.saved);
-        self.group.update(cx, |state, cx| state.set_items(items, window, cx));
+        self.refresh_groups(window, cx);
         // A removed group's connections are ungrouped, and so is the form.
         let chosen = chosen.filter(|id| self.saved.groups.iter().any(|g| g.id == *id));
         self.choose_group(chosen.as_deref(), window, cx);
         cx.notify();
+    }
+
+    fn refresh_groups(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = group_items(&self.saved);
+        self.group.update(cx, |state, cx| state.set_items(items, window, cx));
     }
 
     fn new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -576,6 +621,9 @@ impl ConnectionsView {
                             .child(div().truncate().child(conn.name.clone()))
                             .when(conn.read_only, |row| {
                                 row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().muted_foreground).child("read-only"))
+                            })
+                            .when(conn.needs_login, |row| {
+                                row.child(div().flex_shrink_0().text_xs().text_color(cx.theme().warning).child("needs sign-in"))
                             }),
                     )
                     .child(div().truncate().text_xs().text_color(cx.theme().muted_foreground).child(detail)),
@@ -688,20 +736,37 @@ impl ConnectionsView {
                     .children(rows),
             )
             .child(
-                h_flex().gap_1().p_2().border_t_1().border_color(cx.theme().border)
+                v_flex()
+                    .gap_1()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
                         Button::new("new-connection")
-                            .flex_1()
+                            .w_full()
                             .icon(IconName::Plus)
                             .label("Add connection")
                             .on_click(cx.listener(|this, _, window, cx| this.edit_new(None, window, cx))),
                     )
                     .child(
-                        Button::new("paste-url")
-                            .label("Paste URL")
-                            .tooltip("Paste a PostgreSQL, MySQL or SQLite URL")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| this.paste_url(window, cx))),
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                Button::new("paste-url")
+                                    .flex_1()
+                                    .label("Paste URL")
+                                    .tooltip("Paste a PostgreSQL, MySQL or SQLite URL")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| this.paste_url(window, cx))),
+                            )
+                            .child(
+                                Button::new("import-connections")
+                                    .flex_1()
+                                    .label("Import")
+                                    .tooltip("Import connections from DBeaver or TablePlus")
+                                    .disabled(self.busy)
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                            ),
                     ),
             )
     }
@@ -937,12 +1002,11 @@ impl Render for ConnectionsView {
             };
             div().text_sm().text_color(color).child(text)
         });
-        h_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_list(cx))
-            .child(
+        let screen = h_flex().size_full().bg(cx.theme().background).text_color(cx.theme().foreground).child(self.render_list(cx));
+        if let Some((import, _)) = &self.import {
+            return screen.child(div().flex_1().min_w_0().h_full().child(import.clone()));
+        }
+        screen.child(
                 v_flex()
                     .flex_1()
                     .h_full()

@@ -10,6 +10,15 @@ Saved connections live in `~/.config/yadbc/connections.toml`. Passwords live onl
 
 Percent-encode special characters in credentials, such as `%40` for `@`. Unsupported URL options stop the import.
 
+## Importing from DBeaver or TablePlus
+
+**Import**, below **Add connection**, lists the connections DBeaver and TablePlus saved on this computer. Tick the ones you want; nothing is written until you choose **Import**, and the other app's files are never changed. **Choose file…** reads a file from elsewhere: DBeaver's `data-sources.json` (in a project's `.dbeaver` folder), or TablePlus's `Connections.plist` (`connections.json` on Linux) with its groups file beside it. TablePlus's encrypted exports and DBeaver's project exports can't be read.
+
+- PostgreSQL, MySQL and SQLite connections come over with their SSH tunnel, TLS files, folder (as a group), color and DBeaver's read-only setting. The rest are listed with the reason they can't be imported, and settings to check are noted under each connection. MariaDB is used as MySQL, and isn't tested.
+- **Passwords aren't imported**, nor the user when DBeaver keeps it with the password. The connection shows "needs sign-in", and asks for them the first time you open it.
+- A connection that goes to the same place as a saved one is marked "already saved" and left unticked, so importing again adds only what's missing. Saved connections are never changed.
+- TLS is never set lower than it was. TablePlus's setting can't always be told, and is then set to Require.
+
 ## Signing in
 
 - **Password**, kept in the OS keyring. On PostgreSQL, if it's left empty it's looked up in `~/.pgpass` (or `$PGPASSFILE`) as libpq does; the file is ignored if others can read it.
