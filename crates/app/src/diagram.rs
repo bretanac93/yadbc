@@ -136,12 +136,12 @@ impl DiagramView {
             cx.subscribe_in(&sidebar, window, |this, _, _: &CatalogChanged, window, cx| this.load(window, cx)),
             cx.subscribe_in(&pick_schema, window, |this, _, ev: &SelectEvent<Vec<SharedString>>, _, cx| {
                 let SelectEvent::Confirm(Some(schema)) = ev else { return };
-                (this.schema, this.chosen, this.selected) = (Some(schema.clone()), true, None);
-                this.shown = this.graph.start(schema);
-                this.arrange(Some(Aim::All { at_least: LEGIBLE }), cx);
+                this.schema = Some(schema.clone());
+                this.reset(cx);
             }),
             cx.subscribe_in(&find, window, |this, _, ev: &SelectEvent<SearchableVec<Found>>, window, cx| {
                 let SelectEvent::Confirm(Some(table)) = ev else { return };
+                this.find.update(cx, |f, cx| f.set_selected_index(None, window, cx));
                 this.go_to(*table, cx);
                 this.focus.focus(window, cx);
             }),
@@ -297,6 +297,14 @@ impl DiagramView {
         cx.notify();
     }
 
+    fn reset(&mut self, cx: &mut Context<Self>) {
+        let Some(schema) = &self.schema else { return };
+        self.shown = self.graph.start(schema);
+        self.selected = None;
+        self.chosen = false;
+        self.arrange(Some(Aim::All { at_least: LEGIBLE }), cx);
+    }
+
     fn fit(&mut self, cx: &mut Context<Self>) {
         self.aim = Some(Aim::All { at_least: *ZOOM.start() });
         self.take_aim();
@@ -398,9 +406,10 @@ impl DiagramView {
             .border_b_1()
             .border_color(border)
             .when(self.schemas > 1, |bar| bar.child(div().w(px(150.)).child(Select::new(&self.pick_schema).small().accessibility_label("Schema"))))
-            .child(div().w(px(220.)).child(Select::new(&self.find).small().placeholder("Find a table").search_placeholder("Table name").accessibility_label("Find a table")))
-            .child(div().id("diagram-count").test_support().text_xs().text_color(muted).child(format!("Showing {} of {} tables", fmt_count(shown as u64), fmt_count(total as u64))))
+            .child(div().flex_1().min_w(px(130.)).max_w(px(220.)).child(Select::new(&self.find).small().placeholder("Find a table").search_placeholder("Table name").accessibility_label("Find a table")))
+            .child(div().id("diagram-count").test_support().text_xs().text_color(muted).child(format!("{} of {} {}", fmt_count(shown as u64), fmt_count(total as u64), if total == 1 { "table" } else { "tables" })))
             .child(div().flex_1())
+            .child(Button::new("reset-diagram").ghost().small().label("Reset").tooltip("Restore the initial tables and zoom").on_click(cx.listener(|this, _, _, cx| this.reset(cx))))
             .child(
                 h_flex()
                     .gap_0p5()
@@ -445,8 +454,8 @@ impl DiagramView {
                     .gap_2()
                     .child(div().id("diagram-selected").test_support().flex_1().min_w(px(160.)).truncate().font_weight(FontWeight::MEDIUM).child(format!("{}.{}", t.schema, t.name)))
                     .when(hidden > 0, |bar| bar.child(Button::new("expand").small().ghost().label(format!("Show related ({hidden})")).on_click(cx.listener(move |this, _, _, cx| this.expand(table, cx)))))
-                    .child(Button::new("isolate").small().ghost().label("Show only related").on_click(cx.listener(move |this, _, _, cx| this.isolate(table, cx))))
-                    .child(Button::new("hide-table").small().ghost().label("Hide").on_click(cx.listener(move |this, _, _, cx| this.hide(table, cx))))
+                    .child(Button::new("isolate").small().ghost().label("Isolate related tables").on_click(cx.listener(move |this, _, _, cx| this.isolate(table, cx))))
+                    .child(Button::new("hide-table").small().ghost().label("Hide table").on_click(cx.listener(move |this, _, _, cx| this.hide(table, cx))))
                     .when(t.found, |bar| {
                         bar.child(Button::new("open-definition").small().label("Open definition").on_click(cx.listener(move |this, _, _, cx| this.open(table, true, cx))))
                             .child(Button::new("open-table").small().primary().label("Open table").on_click(cx.listener(move |this, _, _, cx| this.open(table, false, cx))))
@@ -459,7 +468,7 @@ impl DiagramView {
                     .overflow_y_scroll()
                     .text_xs()
                     .text_color(muted)
-                    .when(!t.found, |el| el.child("Named by a foreign key, but this user can't see it, or it doesn't exist."))
+                    .when(!t.found, |el| el.child("The referenced table is missing or inaccessible."))
                     .when(links.is_empty(), |el| el.child("No foreign keys."))
                     .children(links),
             )
@@ -654,7 +663,7 @@ impl Render for DiagramView {
             Some(Err(e)) => Some((format!("Couldn't load the schema: {e}"), danger)),
             None => Some(("Loading…".into(), muted)),
             Some(Ok(_)) if self.graph.tables.is_empty() => Some(("No tables.".into(), muted)),
-            Some(Ok(_)) if self.shown.is_empty() => Some(("Nothing shown. Find a table to start from.".into(), muted)),
+            Some(Ok(_)) if self.shown.is_empty() => Some(("All tables are hidden. Find a table or reset the diagram.".into(), muted)),
             _ => None,
         };
         let notes = failure
@@ -669,7 +678,7 @@ impl Render for DiagramView {
             .track_focus(&self.focus)
             .key_context("Diagram")
             .on_key_down(cx.listener(Self::key))
-            .child(crate::tool_header("Diagram", cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Close)), cx))
+            .child(crate::tool_header("Schema diagram", cx.listener(|_, _, _, cx| cx.emit(DiagramEvent::Close)), cx))
             .child(self.render_bar(cx))
             .children(notes)
             .child(div().flex_1().min_h_0().child(match nothing {

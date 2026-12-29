@@ -186,7 +186,7 @@ impl Render for QueryView {
                                 .xsmall()
                                 .ghost()
                                 .label("Compare")
-                                .tooltip("Compare with another tab's or connection's result")
+                                .tooltip("Compare loaded results across tabs and connections")
                                 .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::CompareResults), cx)),
                         )
                     })

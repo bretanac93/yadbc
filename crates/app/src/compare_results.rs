@@ -115,6 +115,11 @@ fn suggest(sources: &[Source], current: usize) -> (usize, usize) {
     (current, other.unwrap_or(current))
 }
 
+// A join can return several columns with the same name.
+fn swapped_keys(old: &Columns, keys: &[usize], new: &Columns) -> Vec<usize> {
+    keys.iter().filter_map(|&k| new.pairs.iter().position(|p| p.before == old.pairs[k].after)).collect()
+}
+
 impl CompareResults {
     /// `current`: the result on screen, in `sources`, which has at least one.
     pub fn new(sources: Vec<Source>, current: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -166,23 +171,28 @@ impl CompareResults {
         for (picker, at) in [(&self.pick_before, self.before), (&self.pick_after, self.after)] {
             picker.update(cx, |p, cx| p.set_selected_value(&at, window, cx));
         }
-        // The key stays: the same columns, looked up again by name.
-        let names: Vec<String> = self.keys.iter().map(|k| self.columns.pairs[*k].name.clone()).collect();
-        self.pair_by(&names, cx);
+        let columns = compare::columns(&self.sources[self.before].rs, &self.sources[self.after].rs);
+        self.keys = swapped_keys(&self.columns, &self.keys, &columns);
+        self.set_columns(columns, cx);
     }
 
-    /// Two results were picked: matches their columns and compares them.
     fn pair(&mut self, cx: &mut Context<Self>) {
-        let of = |i: usize| &self.sources[i].primary;
-        let primary = if of(self.before).is_empty() { of(self.after) } else { of(self.before) }.clone();
-        self.pair_by(&primary, cx);
+        let (before, after) = (&self.sources[self.before], &self.sources[self.after]);
+        let primary = if before.primary.is_empty() { &after.primary } else { &before.primary };
+        let columns = compare::columns(&before.rs, &after.rs);
+        self.keys = compare::suggest_key(&columns, primary);
+        self.set_columns(columns, cx);
     }
 
-    fn pair_by(&mut self, key: &[String], cx: &mut Context<Self>) {
-        let (before, after) = (&self.sources[self.before], &self.sources[self.after]);
-        self.columns = compare::columns(&before.rs, &after.rs);
-        self.keys = compare::suggest_key(&self.columns, key);
-        self.notes = notes(before, after, &self.columns);
+    fn set_columns(&mut self, mut columns: Columns, cx: &mut Context<Self>) {
+        // Use the same names in the key picker, grid and clipboard.
+        let names = yadbc_core::export::unique(&columns.pairs.iter().map(|p| p.name.as_str()).collect::<Vec<_>>());
+        for (pair, name) in columns.pairs.iter_mut().zip(names) {
+            pair.name = name;
+        }
+        self.columns = columns;
+        self.notes = notes(&self.sources[self.before], &self.sources[self.after], &self.columns);
+        self.hidden.clear();
         self.compare(cx);
     }
 
@@ -334,6 +344,7 @@ impl CompareResults {
         let shown = self.table.read(cx).delegate().rows.len();
         let copying = self.work.as_ref().is_some_and(|w| w.copying);
         h_flex()
+            .flex_wrap()
             .gap_1()
             .children(Change::ALL.into_iter().zip(self.counts).filter(|(_, n)| *n > 0).map(|(change, n)| {
                 let hidden = self.hidden.contains(&change);
@@ -344,12 +355,12 @@ impl CompareResults {
                     .label(format!("{} {}", change.label(), fmt_count(n as u64)))
                     .tooltip(match (hidden, change) {
                         (true, _) => "Show these rows",
-                        (false, Change::Repeated) => "The key is on several rows, so they can't be matched. Click to hide them.",
+                        (false, Change::Repeated) => "Duplicate keys prevent matching these rows. Click to hide them.",
                         (false, _) => "Hide these rows",
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_shown(change, cx)))
             }))
-            .child(div().px_2().text_color(cx.theme().muted_foreground).child(format!("{} the same", row_count(same as u64))))
+            .child(div().px_2().text_color(cx.theme().muted_foreground).child(format!("{} unchanged", row_count(same as u64))))
             .child(div().flex_1())
             .children(self.copied.clone().map(|text| div().text_color(cx.theme().muted_foreground).child(text)))
             .child(
@@ -375,7 +386,7 @@ fn notes(before: &Source, after: &Source, columns: &Columns) -> Vec<String> {
         .into_iter()
         .filter_map(|(side, s)| s.partial.as_ref().map(|why| format!("{side} may be missing rows. {why}")))
         .collect();
-    let explained = (!partial.is_empty()).then(|| "A row shown as added or removed may only not be loaded.".to_string());
+    let explained = (!partial.is_empty()).then(|| "Unloaded rows can appear as additions or removals.".to_string());
     partial.into_iter().chain(explained).chain(compare::notes(&before.rs, &after.rs, columns, ("Before", "After"))).collect()
 }
 
@@ -385,10 +396,12 @@ impl Render for CompareResults {
         let (border, muted, warning) = (theme.border, theme.muted_foreground, theme.warning);
         let message = |text: &'static str| Some(div().p_3().text_color(muted).child(text).into_any_element());
         let comparing = self.work.as_ref().is_some_and(|w| !w.copying);
+        let has_key = self.columns.pairs.iter().any(|p| !p.masked);
         let instead = match &self.found {
-            _ if self.sources.len() < 2 => message("Run a query in another tab or connection to compare its result with this one."),
+            _ if self.sources.len() < 2 => message("Run another query in a new tab to compare results."),
             _ if self.before == self.after => message("Choose two different results."),
             _ if self.columns.pairs.is_empty() => message("These results have no columns in common."),
+            _ if !has_key => message("All shared columns are masked. Choose results with an unmasked key."),
             _ if self.keys.is_empty() => message("Choose the columns that identify a row."),
             _ if comparing => message("Comparing…"),
             None => message("Comparing…"),
@@ -424,10 +437,13 @@ impl Render for CompareResults {
                     .border_b_1()
                     .border_color(border)
                     .child(self.render_pickers(cx))
-                    .child(self.render_keys(cx))
-                    .children(self.notes.iter().enumerate().map(|(i, note)| {
-                        div().id(("compare-note", i)).test_support().text_xs().text_color(warning).child(note.clone())
-                    }))
+                    .when(self.before != self.after, |bar| bar
+                        .when(has_key, |bar| bar.child(self.render_keys(cx)))
+                        .when(!self.notes.is_empty(), |bar| bar.child(
+                            v_flex().id("compare-notes").max_h(px(96.)).overflow_y_scroll().children(self.notes.iter().enumerate().map(|(i, note)| {
+                                div().id(("compare-note", i)).test_support().flex_shrink_0().text_xs().text_color(warning).child(note.clone())
+                            })),
+                        )))
                     .children(self.found.as_ref().map(|found| found.same).map(|same| self.render_counts(same, cx))),
             )
             .child(div().flex_1().min_h_0().child(body))
@@ -498,8 +514,8 @@ fn visible(rs: &ResultSet, row: usize, col: usize, masked: bool) -> Option<&str>
 
 fn what(row: Row) -> &'static str {
     match row {
-        Row::RepeatedBefore(_) => "Repeated in before",
-        Row::RepeatedAfter(_) => "Repeated in after",
+        Row::RepeatedBefore(_) => "Repeated (Before)",
+        Row::RepeatedAfter(_) => "Repeated (After)",
         row => row.change().label(),
     }
 }
@@ -580,6 +596,16 @@ mod tests {
     }
 
     #[test]
+    fn swapping_keeps_the_selected_duplicate_column_or_no_key() {
+        let a = source("a", &["id", "id", "name"], &[]);
+        let b = source("b", &["name", "id", "id"], &[]);
+        let old = compare::columns(&a.rs, &b.rs);
+        let new = compare::columns(&b.rs, &a.rs);
+        assert_eq!(super::swapped_keys(&old, &[1, 2], &new), [2, 0]);
+        assert!(super::swapped_keys(&old, &[], &new).is_empty());
+    }
+
+    #[test]
     fn shows_the_key_first_and_never_a_masked_value() {
         let before = source("a", &["name", "secret", "id"], &[&["Ana", "s1", "1"], &["Bo", "s2", "2"]]);
         let after = source("b", &["name", "secret", "id"], &[&["Anna", "s3", "1"]]);
@@ -596,6 +622,6 @@ mod tests {
         let before = source("a", &["id", "old"], &[]);
         let after = Source { partial: Some("One page of a table.".into()), ..source("b", &["id"], &[]) };
         let notes = notes(&before, &after, &compare::columns(&before.rs, &after.rs));
-        assert_eq!(notes, ["After may be missing rows. One page of a table.", "A row shown as added or removed may only not be loaded.", "Only in Before, not compared: old."]);
+        assert_eq!(notes, ["After may be missing rows. One page of a table.", "Unloaded rows can appear as additions or removals.", "Only in Before, not compared: old."]);
     }
 }

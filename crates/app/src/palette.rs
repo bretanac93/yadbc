@@ -69,7 +69,7 @@ fn commands() -> Vec<Listed> {
         own("Show history", ShowHistory),
         own("Show scripts", ShowScripts),
         own("Reload schema", ReloadSchema),
-        own("Show diagram", ShowDiagram),
+        own("Show schema diagram", ShowDiagram),
         own("Compare schemas", CompareSchemas),
         own("Open another connection", NewConnection),
         own("Close connection", CloseConnection),

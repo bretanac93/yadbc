@@ -322,8 +322,8 @@ impl Render for SchemaTree {
                     .ghost()
                     .small()
                     .icon(Icon::empty().path("icons/workflow.svg"))
-                    .tooltip("Show diagram")
-                    .accessibility_label("Show diagram")
+                    .tooltip("Show schema diagram")
+                    .accessibility_label("Show schema diagram")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ShowDiagram))),
             )
             .child(
