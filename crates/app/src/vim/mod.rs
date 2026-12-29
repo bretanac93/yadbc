@@ -463,9 +463,17 @@ impl Vim {
     }
 }
 
-/// Keys vim leaves alone: shortcuts with a modifier (Ctrl+Enter runs, Ctrl+C copies…).
+/// Whether vim acts on a key outside insert mode, so a shortcut on it wouldn't arrive.
+pub fn takes(key: &gpui_kit::Keystroke) -> bool {
+    !is_passed(&app::token(key))
+}
+
+/// Keys vim leaves alone: shortcuts with a modifier (Ctrl+Enter runs, Ctrl+C copies…)
+/// and function keys, which it has no use for.
 fn is_passed(key: &str) -> bool {
-    (key.starts_with("ctrl-") && key != "ctrl-r") || key == "mod" || matches!(key, "tab" | "pageup" | "pagedown")
+    let function = key.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok());
+    function
+        || (key.starts_with("ctrl-") && key != "ctrl-r") || key == "mod" || matches!(key, "tab" | "pageup" | "pagedown")
 }
 
 /// A count at `toks[i..]`: digits, not starting with 0 (that's a motion).
@@ -570,6 +578,8 @@ mod tests {
         assert_eq!(run("ab |cd", "v escape"), "ab |cd");
         // Shortcuts stay the app's.
         assert_eq!(Vim::default().key("ctrl-enter", "ab", 0), Action::Pass);
+        assert_eq!(Vim::default().key("f5", "ab", 0), Action::Pass);
+        assert_eq!(Vim::default().key("f", "ab", 0), Action::Handled);
     }
 
     #[test]

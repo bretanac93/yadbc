@@ -417,7 +417,10 @@ impl QueryView {
                     .ghost()
                     .icon(IconName::Close)
                     .accessibility_label("Close row inspector")
-                    .tooltip("Close (Shift+Enter in the grid)")
+                    .tooltip(match crate::shortcuts::text(&PreviewCell, cx) {
+                        Some(keys) => format!("Close ({keys} in the grid)"),
+                        None => "Close".into(),
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.preview = None;
                         this.focus_grid(window, cx);

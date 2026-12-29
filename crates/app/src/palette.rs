@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::actions::Cancel;
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::input::Enter;
+use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,13 +14,9 @@ use gpui_kit::*;
 use yadbc_core::connections::{self, Connection, Saved};
 use yadbc_core::{history, scripts};
 
-use crate::query_view::{
-    BeginTransaction, CommitTransaction, CopySelection, ExplainSql, FollowReference, FormatSql, GoBack, GoForward, PreviewCell, RollbackTransaction, RunAll,
-    RunStatement, SearchResults,
-};
 use crate::quick_open::{self, Item, Kind, Place, Target};
-use crate::workspace::{CloseConnection, CloseTab, NewTab, NextTab, PrevTab, ReloadSchema, ShowDiagram, ShowHistory, ShowSchema, ShowScripts, Workspace};
-use crate::{CompareResults, CompareSchemas, OpenSettings, ReviewProposals, Screen, Shell, theme};
+use crate::workspace::Workspace;
+use crate::{Screen, Shell, shortcuts, theme};
 
 actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]);
 
@@ -28,57 +24,6 @@ actions!(yadbc, [QuickOpen, ShowCommands, NewConnection, ToggleVim, ChangeTheme]
 const SHOWN: usize = 50;
 /// The newest history entries searched, per open connection.
 const HISTORY: usize = 200;
-
-pub fn bind_keys(cx: &mut App) {
-    let mac = cfg!(target_os = "macos");
-    cx.bind_keys([
-        KeyBinding::new(if mac { "cmd-p" } else { "ctrl-p" }, QuickOpen, None),
-        KeyBinding::new(if mac { "cmd-shift-p" } else { "ctrl-shift-p" }, ShowCommands, None),
-    ]);
-}
-
-/// A command's name, its action, and the action whose shortcut it shows: its
-/// own, except for the runs, which the editor binds as its Enter.
-type Listed = (&'static str, Box<dyn Action>, Box<dyn Action>);
-
-fn commands() -> Vec<Listed> {
-    fn own(label: &'static str, action: impl Action) -> Listed {
-        (label, action.boxed_clone(), Box::new(action))
-    }
-    vec![
-        ("Run statement", Box::new(RunStatement), Box::new(Enter { secondary: true, shift: false })),
-        ("Run all statements", Box::new(RunAll), Box::new(Enter { secondary: true, shift: true })),
-        own("Explain statement", ExplainSql),
-        own("Format SQL", FormatSql),
-        own("Begin transaction", BeginTransaction),
-        own("Commit transaction", CommitTransaction),
-        own("Roll back transaction", RollbackTransaction),
-        own("New query tab", NewTab),
-        own("Close tab", CloseTab),
-        own("Next tab", NextTab),
-        own("Previous tab", PrevTab),
-        own("Go to connection, table or script", QuickOpen),
-        own("Copy selected cells", CopySelection),
-        own("Inspect row", PreviewCell),
-        own("Search results", SearchResults),
-        own("Compare results", CompareResults),
-        own("Follow foreign key", FollowReference),
-        own("Back to previous table", GoBack),
-        own("Forward to next table", GoForward),
-        own("Show schema", ShowSchema),
-        own("Show history", ShowHistory),
-        own("Show scripts", ShowScripts),
-        own("Reload schema", ReloadSchema),
-        own("Show schema diagram", ShowDiagram),
-        own("Compare schemas", CompareSchemas),
-        own("Open another connection", NewConnection),
-        own("Close connection", CloseConnection),
-        own("Toggle Vim keys", ToggleVim),
-        own("Change theme", ChangeTheme),
-        own("Review agent proposals", ReviewProposals),
-        own("Open settings", OpenSettings),
-    ]
-}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
@@ -334,11 +279,13 @@ impl Shell {
         let focused = window.focused(cx);
         let everywhere = Place::new(&[], None);
         let (mut commands, mut actions, mut keys) = (vec![], vec![], vec![]);
-        for (label, action, shown) in self::commands() {
-            if window.is_action_available(action.as_ref(), cx) {
+        for shortcuts::Command { label, action, .. } in shortcuts::commands(cx.platform_info().os) {
+            // The palette itself, and suggestions, which only make sense while typing.
+            let left_out = action.partial_eq(&ShowCommands) || action.partial_eq(&ShowCompletions);
+            if !left_out && window.is_action_available(action.as_ref(), cx) {
                 commands.push(Item::new(Kind::Command, label, &everywhere, None, Target::Command(actions.len())));
+                keys.push(focused.as_ref().and_then(|f| Kbd::binding_for_action_in(action.as_ref(), f, window)));
                 actions.push(action);
-                keys.push(focused.as_ref().and_then(|f| Kbd::binding_for_action_in(shown.as_ref(), f, window)));
             }
         }
 

@@ -32,6 +32,17 @@ Set `YADBC_FPS=1` to show a frame-time overlay.
 
 On macOS, use Cmd for these, except Ctrl+Space.
 
+**Changing shortcuts.** Settings → Shortcuts lists every command with its key and where it works, including those without one. Search by name, place or key. Click a key and press the new one (Esc cancels), or remove it or reset it to the default. A key that already does something else in the same place, in another command, the editor, the grid or Vim's modes, is flagged. Tooltips and the command list follow once you save.
+
+They're kept in `~/.config/yadbc/settings.toml`, only the ones you changed. An entry that can't be read leaves the default, and App log says which:
+
+```toml
+[shortcuts]
+RunStatement = "f5"
+FormatSql = "secondary-alt-l"   # Cmd on macOS, Ctrl elsewhere
+CloseTab = ""                   # no shortcut
+```
+
 **Going to things.** Ctrl+P searches every open connection at once, and the saved ones by name; each match shows its connection and database. Letters in order are enough (`oi` finds `order_items`), `audit.events` names a schema, and a second word narrows by place (`orders production`). Functions and the 200 newest statements of each connection's history open in a new tab to review; nothing runs. Ctrl+Shift+P lists the commands that work where you are, with their shortcuts. Esc goes back to where you were typing.
 
 **Running.** A query loads its first 50,000 rows, then waits for Load more or Load all; the rest stays on the server until then. When the database reports where an error is, the spot is underlined and "Go to error" jumps to it.

@@ -218,23 +218,21 @@ impl QueryView {
             let mut state = EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
-                .placeholder(crate::shortcut("Ctrl+Enter to run · Ctrl+Shift+Enter to run all"));
+                .placeholder(run_keys(cx));
             let sql = Rc::new(SqlCompletions { sidebar: sidebar.downgrade(), dialect });
             state.lsp_mut().completion_provider = Some(sql.clone());
             state.lsp_mut().hover_provider = Some(sql);
             state
         });
-        let run_on_ctrl_enter = cx.subscribe_in(&editor, window, |this, _, event, window, cx| match event {
-            InputEvent::PressEnter { secondary: true, shift } => this.run(Run::Editor { current: !shift }, window, cx),
-            // The underline would drift once the text changes.
-            InputEvent::Change => {
+        let follow_typing = cx.subscribe_in(&editor, window, |this, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                // The underline would drift once the text changes.
                 this.clear_error_mark(cx);
                 // An answer on its way is about the old text: it would open over the new.
                 this.editor.update(cx, |e, cx| e.clear_hover_state(cx));
                 this.autosave(cx);
                 this.schedule_check(cx);
             }
-            _ => {}
         });
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("WHERE …"));
         let apply_filter = cx.subscribe_in(&filter, window, |this, filter, event, window, cx| {
@@ -365,6 +363,10 @@ impl QueryView {
                         });
                     })
                 },
+                cx.observe_global_in::<crate::shortcuts::Shortcuts>(window, |this, window, cx| {
+                    let keys = run_keys(cx);
+                    this.editor.update(cx, |editor, cx| editor.set_placeholder(keys, window, cx));
+                }),
                 cx.observe_global::<crate::vim::Enabled>(|this, cx| this.update_vim_block(cx)),
                 {
                     // Before the editor's own key bindings, so normal mode can take keys like Enter.
@@ -377,7 +379,7 @@ impl QueryView {
                         });
                     })
                 },
-                run_on_ctrl_enter,
+                follow_typing,
                 follow_catalog,
                 apply_filter,
                 edit_on_double_click,
@@ -1261,6 +1263,12 @@ impl QueryView {
             cx.notify();
         }
     }
+}
+
+/// The keys that run, for the empty editor.
+fn run_keys(cx: &App) -> String {
+    let keys = |action: &dyn Action, what| crate::shortcuts::text(action, cx).map(|keys| format!("{keys} {what}"));
+    [keys(&RunStatement, "to run"), keys(&RunAll, "to run all")].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
 /// `None` where there's no `/proc`.

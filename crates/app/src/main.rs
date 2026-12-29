@@ -24,6 +24,7 @@ mod quick_open;
 mod schema_tree;
 mod scripts_panel;
 mod settings_view;
+mod shortcuts;
 mod theme;
 mod update_bar;
 mod vim;
@@ -99,7 +100,7 @@ pub fn report(message: impl AsRef<str>) {
 }
 
 /// A button that opens Settings, at the end of the connection strip.
-pub fn settings_button(id: &'static str) -> impl IntoElement {
+pub fn settings_button(id: &'static str, cx: &App) -> impl IntoElement + use<> {
     use gpui_kit::component::button::{Button, ButtonVariants as _};
     use gpui_kit::component::{Icon, Sizable as _};
     Button::new(id)
@@ -107,7 +108,7 @@ pub fn settings_button(id: &'static str) -> impl IntoElement {
         .small()
         .icon(Icon::empty().path("icons/settings.svg"))
         .accessibility_label("Settings")
-        .tooltip(if cfg!(target_os = "macos") { "Settings (⌘,)" } else { "Settings (Ctrl+,)" })
+        .tooltip(shortcuts::hint("Settings", &OpenSettings, cx))
         .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx))
 }
 
@@ -799,15 +800,6 @@ fn connection_key(n: usize) -> String {
     if cfg!(target_os = "macos") { format!("⌘{n}") } else { format!("Alt+{n}") }
 }
 
-/// `text` naming shortcuts with Ctrl, as this system has them: Cmd on macOS.
-fn shortcut(text: &str) -> String {
-    shortcut_on(cfg!(target_os = "macos"), text)
-}
-
-fn shortcut_on(mac: bool, text: &str) -> String {
-    if mac { text.replace("Ctrl+", "Cmd+") } else { text.into() }
-}
-
 impl Shell {
     fn render_quit_held(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1031,7 +1023,7 @@ impl Shell {
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(ReviewProposals), cx))
         }))
         .child(crate::theme::picker("theme-strip"))
-        .child(settings_button("settings-strip"))
+        .child(settings_button("settings-strip", cx))
     }
 }
 
@@ -1083,7 +1075,6 @@ fn main() {
             let _ = yadbc_core::log::append(&yadbc_core::log::path("app"), yadbc_core::history::now(), &format!("crashed: {info}"));
             default_hook(info);
         }));
-        cx.bind_keys([KeyBinding::new(if cfg!(target_os = "macos") { "cmd-," } else { "ctrl-," }, OpenSettings, None)]);
         let switch = if cfg!(target_os = "macos") {
             ["cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8", "cmd-9"]
         } else {
@@ -1092,46 +1083,16 @@ fn main() {
         cx.bind_keys(switch.into_iter().enumerate().map(|(ix, key)| KeyBinding::new(key, SwitchConnection(ix), None)));
         theme::init(cx);
         vim::init(cx);
-        // Ctrl+Enter runs the statement under the cursor; this runs everything.
-        cx.bind_keys([KeyBinding::new(
-            if cfg!(target_os = "macos") { "cmd-shift-enter" } else { "ctrl-shift-enter" },
-            gpui_kit::component::input::Enter { secondary: true, shift: true },
-            Some("Input"),
-        )]);
-        workspace::bind_keys(cx);
-        palette::bind_keys(cx);
-        cx.bind_keys([KeyBinding::new(
-            if cfg!(target_os = "macos") { "cmd-shift-e" } else { "ctrl-shift-e" },
-            query_view::ExplainSql,
-            Some("Input && mode == editor"),
-        )]);
-        cx.bind_keys([KeyBinding::new(
-            if cfg!(target_os = "macos") { "cmd-shift-f" } else { "ctrl-shift-f" },
-            query_view::FormatSql,
-            Some("Input && mode == editor"),
-        )]);
-        // The editor has no default shortcut for suggestions.
-        cx.bind_keys([KeyBinding::new("ctrl-space", gpui_kit::component::input::ShowCompletions, Some("Input && mode == editor"))]);
-        cx.bind_keys([KeyBinding::new(
-            if cfg!(target_os = "macos") { "cmd-c" } else { "ctrl-c" },
-            query_view::CopySelection,
-            Some("DataTable"),
-        )]);
+        // Moving and selecting in the grid, which Settings doesn't offer to change.
         cx.bind_keys([
             KeyBinding::new("escape", query_view::StopFromGrid, Some("DataTable")),
             KeyBinding::new("shift-up", query_view::ExtendUp, Some("DataTable")),
             KeyBinding::new("shift-down", query_view::ExtendDown, Some("DataTable")),
             KeyBinding::new("shift-left", query_view::ExtendLeft, Some("DataTable")),
             KeyBinding::new("shift-right", query_view::ExtendRight, Some("DataTable")),
-            KeyBinding::new("shift-enter", query_view::PreviewCell, Some("DataTable")),
-            KeyBinding::new("alt-enter", query_view::FollowReference, Some("DataTable")),
-            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" }, query_view::SearchResults, Some("DataTable")),
         ]);
-        let (back, forward) = if cfg!(target_os = "macos") { ("cmd-[", "cmd-]") } else { ("alt-left", "alt-right") };
-        cx.bind_keys([
-            KeyBinding::new(back, query_view::GoBack, Some("DataTable")),
-            KeyBinding::new(forward, query_view::GoForward, Some("DataTable")),
-        ]);
+        // Last: it keeps the keys bound so far under the ones the user can change.
+        shortcuts::init(&yadbc_core::settings::load(&yadbc_core::settings::default_path()).shortcuts, cx);
         let start = parse_args(cx);
         let base = if cfg!(target_os = "macos") {
             // The connection strip is the title bar, the traffic lights centred in it.

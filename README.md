@@ -35,6 +35,8 @@ Open yadbc and add a connection, paste a database URL, or [import from DBeaver o
 | Ctrl+P | Go to any table, script or connection |
 | Ctrl+Shift+P | Every command, with its shortcut |
 
+Change any of them in Settings → Shortcuts.
+
 ## Documentation
 
 - [Using yadbc](docs/guide.md): the editor, tables, scripts, history, themes
