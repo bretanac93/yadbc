@@ -97,15 +97,15 @@ SQLite and MySQL binary values are loaded only as their size (`<blob 16 bytes>`)
 
 ## Seeing how tables relate
 
-Show diagram, above the sidebar's tables, draws the tables and their foreign keys, each line from a column to the one it references. It opens on the table you're browsing, if any. A large schema starts with its most connected tables: `+7` on a table adds those related to it, and Find a table brings in any other. Tables that a key names but your user can't see are outlined with dashes. Views aren't drawn.
+Show schema diagram, above the sidebar's tables, draws the tables and their foreign keys, each line from a column to the one it references. It opens on the table you're browsing, if any. A large schema starts with its most connected tables: `+7` on a table adds those related to it, and Find a table brings in any other. Tables that a key names but your user can't see are outlined with dashes. Views aren't drawn.
 
-Scroll or drag to move, Ctrl+scroll (Cmd on macOS) or `+` and `-` to zoom, `0` to fit it all. Select a table to read its keys in words, show only what's related to it, or open its rows or definition; a double-click opens the rows. Export saves all that's shown as a PNG or SVG image.
+Scroll or drag to move, Ctrl+scroll (Cmd on macOS) or `+` and `-` to zoom, `0` to fit it all. Select a table to read its keys in words, show only what's related to it, or open its rows or definition; a double-click opens the rows. Reset restores the initial tables and zoom. Export saves all that's shown as a PNG or SVG image.
 
 ## Comparing schemas
 
 Compare schemas, in the commands (Ctrl+Shift+P), lists what differs between two schemas of the open connections: tables, columns, types, defaults, constraints and indexes. Both have to be the same kind of database. It then writes the SQL that makes the **target** match the **source**.
 
-Tick the changes to include. Those that can lose data, such as dropping a column or changing its type, say so, start unticked, and are marked `DESTRUCTIVE` in the script. A renamed table or column shows as one removed and one added: rename it by hand first to keep its data.
+Select the changes to include. Clear deselects all changes. Reset restores the default selection. Changes that can lose data, such as dropping a column or changing its type, say so, start unticked, and are marked `DESTRUCTIVE` in the script. A renamed table or column shows as one removed and one added: rename it by hand first to keep its data.
 
 Nothing runs from there. Open in editor puts the script in a new tab of the target's connection, to read, change and run. On Postgres and SQLite it's one transaction; MySQL can't undo such changes, so if a step fails the ones before it stay.
 

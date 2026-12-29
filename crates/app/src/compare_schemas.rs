@@ -100,13 +100,13 @@ fn reading(progress: &[Arc<Progress>; 2]) -> String {
     if total == 0 { "Connecting…".into() } else { format!("Reading {} of {} tables…", fmt_count(done as u64), fmt_count(total as u64)) }
 }
 
-/// "3 differences, 2 in the script, 1 to change by hand".
+/// "3 differences · 2 selected · 1 manual".
 fn summary(differences: &[Difference], chosen: usize) -> String {
     let by_hand = differences.iter().filter(|d| d.unsupported().is_some()).count();
     let count = |n: usize| fmt_count(n as u64);
-    let mut text = format!("{} {}, {} in the script", count(differences.len()), if differences.len() == 1 { "difference" } else { "differences" }, count(chosen));
+    let mut text = format!("{} {} · {} selected", count(differences.len()), if differences.len() == 1 { "difference" } else { "differences" }, count(chosen));
     if by_hand > 0 {
-        text += &format!(", {} to change by hand", count(by_hand));
+        text += &format!(" · {} manual", count(by_hand));
     }
     text
 }
@@ -252,9 +252,9 @@ impl CompareSchemas {
         h_flex()
             .flex_wrap()
             .gap_2()
-            .child(side("Source", "The schema to copy from", &self.pick_source))
+            .child(side("Source", "Choose a source schema", &self.pick_source))
             .child(Icon::new(IconName::ArrowRight).small().text_color(muted))
-            .child(side("Target", "The schema to change", &self.pick_target))
+            .child(side("Target", "Choose a target schema", &self.pick_target))
             .child(
                 Button::new("compare")
                     .small()
@@ -285,7 +285,6 @@ impl CompareSchemas {
 
     fn render_result(&self, differences: &Arc<[Difference]>, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
-        let possible = differences.iter().filter(|d| d.unsupported().is_none()).count();
         let header = || h_flex().flex_shrink_0().gap_2().px_3().h(px(36.)).border_b_1().border_color(border);
         let read_only = self.target.as_ref().is_some_and(|t| t.session.is_read_only());
         let list = v_flex()
@@ -293,13 +292,13 @@ impl CompareSchemas {
             .child(
                 header()
                     .child(div().id("schema-summary").test_support().flex_1().min_w_0().truncate().child(summary(differences, self.chosen.len())))
-                    .child(Button::new("choose-all").xsmall().ghost().label("All").tooltip("Include every change that has SQL, also those that lose data").disabled(self.chosen.len() == possible).on_click(cx.listener(|this, _, window, cx| {
+                    .child(Button::new("reset-changes").xsmall().ghost().label("Reset").tooltip("Restore the default selection without destructive changes").on_click(cx.listener(|this, _, window, cx| {
                         if let State::Ready { differences, .. } = &this.state {
-                            this.chosen = (0..differences.len()).filter(|i| differences[*i].unsupported().is_none()).collect();
+                            this.chosen = safe(differences);
                         }
                         this.write_script(window, cx);
                     })))
-                    .child(Button::new("choose-none").xsmall().ghost().label("None").disabled(self.chosen.is_empty()).on_click(cx.listener(|this, _, window, cx| {
+                    .child(Button::new("choose-none").xsmall().ghost().label("Clear").tooltip("Deselect all changes").disabled(self.chosen.is_empty()).on_click(cx.listener(|this, _, window, cx| {
                         this.chosen.clear();
                         this.write_script(window, cx);
                     }))),
@@ -309,14 +308,14 @@ impl CompareSchemas {
             .size_full()
             .child(
                 header()
-                    .child(div().flex_1().min_w_0().truncate().child("Script for the target"))
-                    .when(read_only, |bar| bar.child(div().flex_shrink_0().text_xs().text_color(cx.theme().warning).child("The target is read-only")))
+                    .child(div().flex_1().min_w_0().truncate().child("Migration script"))
+                    .when(read_only, |bar| bar.child(div().flex_shrink_0().text_xs().text_color(cx.theme().warning).child("Read-only target")))
                     .child(
                         Button::new("open-script")
                             .small()
                             .primary()
                             .label("Open in editor")
-                            .tooltip("Open the script in the target's connection, to edit and run. Nothing runs yet.")
+                            .tooltip("Open a new tab on the target without running the script")
                             .disabled(self.chosen.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
                     ),
@@ -326,8 +325,8 @@ impl CompareSchemas {
                 false => crate::fonts::editor(&self.script, cx).bordered(false).readonly(true).aria_label("Migration script").size_full().into_any_element(),
             }));
         h_resizable("schema-comparison")
-            .child(resizable_panel().size(px(720.)).size_range(px(320.)..px(1600.)).child(list.into_any_element()))
-            .child(script.into_any_element())
+            .child(resizable_panel().size_range(px(320.)..px(1600.)).child(list.into_any_element()))
+            .child(resizable_panel().size_range(px(320.)..px(2000.)).child(script.into_any_element()))
             .into_any_element()
     }
 }
@@ -353,7 +352,7 @@ fn render_difference(i: usize, d: &Difference, chosen: bool, choose: impl Fn(&bo
         (now, then) => now.or(then).unwrap_or_default(),
     };
     let note = d.unsupported().map(|why| (why.to_string(), theme.muted_foreground)).or(d.risk.map(|risk| (risk.to_string(), theme.danger)));
-    let full = [Some(definition.clone()).filter(|s| !s.is_empty()), note.as_ref().map(|(text, _)| text.clone())].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    let full = [Some(title.clone()), Some(definition.clone()).filter(|s| !s.is_empty()), note.as_ref().map(|(text, _)| text.clone())].into_iter().flatten().collect::<Vec<_>>().join("\n");
     h_flex()
         .id(("difference", i))
         .h(px(46.))
@@ -378,7 +377,7 @@ fn render_difference(i: usize, d: &Difference, chosen: bool, choose: impl Fn(&bo
                 )
                 .child(div().w_full().truncate().text_xs().font_family(theme.mono_font_family.clone()).text_color(theme.muted_foreground).child(definition.chars().take(400).collect::<String>())),
         )
-        .when(!full.is_empty(), |row| row.tooltip(move |window, cx| Tooltip::new(full.chars().take(2000).collect::<String>()).build(window, cx)))
+        .tooltip(move |window, cx| Tooltip::new(full.chars().take(2000).collect::<String>()).build(window, cx))
         .test_support()
         .into_any_element()
 }
@@ -389,7 +388,8 @@ impl Render for CompareSchemas {
         let (border, muted, danger) = (theme.border, theme.muted_foreground, theme.danger);
         let text = |text: String, color| div().p_3().text_color(color).child(text).into_any_element();
         let body = match &self.state {
-            State::Idle => text("Compare finds what differs, and writes the SQL that makes the target match the source. Nothing runs until you run it.".into(), muted),
+            State::Idle if !self.loading && self.places.len() < 2 => text("Open another connection with the same database engine to compare schemas.".into(), muted),
+            State::Idle => text("Preview the SQL to make the target match the source. No changes are applied here.".into(), muted),
             State::Reading { progress, .. } => text(reading(progress), muted),
             State::Failed(e) => text(e.clone(), danger),
             State::Ready { differences, .. } if differences.is_empty() => text("No differences.".into(), muted),
@@ -428,6 +428,23 @@ impl Render for CompareSchemas {
 #[cfg(test)]
 mod tests {
     use super::{Arc, Progress, reading};
+
+    #[test]
+    fn resetting_the_selection_excludes_drops_and_manual_changes() {
+        let path = std::env::temp_dir().join(format!("yadbc-selection-{}.db", std::process::id()));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let session = yadbc_core::Session::Sqlite(yadbc_core::Sqlite::new(path.to_string_lossy()));
+        let read = || gpui_kit::block_on(super::migrate::read(&session, "main", &Progress::default())).unwrap();
+        db.execute_batch("create table old(id integer)").unwrap();
+        let target = read();
+        db.execute_batch("drop table old; create table books(id integer); create view titles as select id from books").unwrap();
+        let changes = super::migrate::compare(&read(), &target).unwrap();
+        let selected = super::safe(&changes);
+        assert_eq!(changes.len(), 3);
+        assert_eq!(selected.into_iter().map(|i| changes[i].table.as_str()).collect::<Vec<_>>(), ["books"]);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn says_how_far_reading_got() {
