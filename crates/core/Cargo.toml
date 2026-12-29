@@ -16,6 +16,7 @@ rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "column
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 dirs = "7"
+plist = { version = "1", default-features = false }
 keyring = "4"
 russh = "0.67.1"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

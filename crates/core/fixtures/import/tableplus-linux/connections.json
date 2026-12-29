@@ -1,0 +1,21 @@
+{
+	"objects": [
+		{
+			"id": "1",
+			"name": "Staging",
+			"db-driver": "MySQL",
+			"db-host": "10.0.0.5",
+			"db-port": "3307",
+			"db-user": "app",
+			"db-name": "shop",
+			"db-password": "hunter2",
+			"group-id": "g1",
+			"use-ssh-tunnel": true,
+			"ssh-host": "bastion.example.com",
+			"ssh-port": "22",
+			"ssh-user": "deploy",
+			"ssh-key-path": "/keys/id_rsa",
+			"ssl-mode": -1
+		}
+	]
+}

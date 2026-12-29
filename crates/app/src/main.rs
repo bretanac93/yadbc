@@ -14,6 +14,7 @@ mod connection_url;
 mod connections_view;
 mod fonts;
 mod history_panel;
+mod import_connections;
 mod open_connections;
 mod palette;
 mod proposals;

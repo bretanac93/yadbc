@@ -1,0 +1,51 @@
+{
+	"folders": { "Shop": {}, "Live": { "parent": "Shop" } },
+	"connections": {
+		"postgres-jdbc-1": {
+			"provider": "postgresql", "driver": "postgres-jdbc", "name": "Shop production",
+			"save-password": true, "read-only": true, "folder": "Shop/Live",
+			"configuration": {
+				"host": "db.internal", "port": "5433", "database": "shop",
+				"url": "jdbc:postgresql://db.internal:5433/shop", "configurationType": "MANUAL",
+				"type": "prod", "auth-model": "native",
+				"handlers": {
+					"ssh_tunnel": {
+						"type": "TUNNEL", "enabled": true, "save-password": true, "password": "hunter2",
+						"properties": { "host": "bastion.example.com", "port": 2222, "authType": "PUBLIC_KEY", "keyPath": "/home/dev/.ssh/id_ed25519", "jumpServer0.enabled": false }
+					},
+					"postgre_ssl": {
+						"type": "CONFIG", "enabled": true,
+						"properties": { "ssl.method": "CERTIFICATES", "sslMode": "verify-ca", "ssl.ca.cert": "/certs/ca.pem", "ssl.client.cert": "/certs/client.pem", "ssl.client.key": "/certs/client.key" }
+					}
+				}
+			}
+		},
+		"mariadb-2": {
+			"provider": "mysql", "driver": "mariaDB", "name": "Maria",
+			"configuration": { "host": "localhost", "database": "shop", "user": "app", "password": "hunter2", "type": "dev", "handlers": { "ssh_tunnel": { "enabled": false, "properties": {} } } }
+		},
+		"sqlite-3": {
+			"provider": "generic", "driver": "sqlite_jdbc", "name": "Cache",
+			"configuration": { "url": "jdbc:sqlite:/home/dev/cache.db", "type": "dev" }
+		},
+		"postgres-jdbc-4": {
+			"provider": "postgresql", "driver": "postgres-jdbc", "name": "By URL",
+			"configuration": { "host": "ignored", "url": "jdbc:postgresql://[::1]:6000/books?password=hunter2", "configurationType": "URL" }
+		},
+		"postgres-jdbc-5": {
+			"provider": "postgresql", "driver": "postgres-jdbc", "name": "Login in URL",
+			"configuration": { "url": "jdbc:postgresql://app:hunter2@db.example.com/books", "configurationType": "URL" }
+		},
+		"postgres-jdbc-6": {
+			"provider": "postgresql", "driver": "postgres-jdbc", "name": "Two hops",
+			"configuration": {
+				"host": "db.internal", "port": "5432",
+				"handlers": { "ssh_tunnel": { "enabled": true, "properties": { "host": "bastion.example.com", "port": 22, "authType": "PASSWORD", "jumpServer0.enabled": true, "jumpServer0.host": "outer.example.com" } } }
+			}
+		},
+		"oracle-7": {
+			"provider": "oracle", "driver": "oracle_thin", "name": "Old ERP",
+			"configuration": { "host": "erp.example.com", "port": "1521", "database": "ERP" }
+		}
+	}
+}

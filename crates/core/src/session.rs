@@ -86,6 +86,9 @@ impl Session {
     /// from any executor.
     /// `ssh_secret` is the SSH key's passphrase or the SSH password, when there's a tunnel.
     pub async fn open(conn: &Connection, password: Option<String>, ssh_secret: Option<String>) -> Result<Session, String> {
+        if conn.needs_login {
+            return Err(format!("“{}” was imported without its password. Open it in yadbc and enter it first.", conn.name));
+        }
         match &conn.kind {
             Kind::Postgres(settings) => Ok(Session::Pg(Pg::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks).await)),
             Kind::Mysql(settings) => Ok(Session::Mysql(Mysql::open(settings, password, ssh_secret, conn.read_only).await?.with_masks(&conn.masks).await)),

@@ -27,7 +27,7 @@ AppImages, building from source, unsigned-app warnings and updates: [more on ins
 
 ## Start
 
-Open yadbc and add a connection, or paste a database URL. Then:
+Open yadbc and add a connection, paste a database URL, or [import from DBeaver or TablePlus](docs/connections.md#importing-from-dbeaver-or-tableplus). Then:
 
 | Keys (Cmd on macOS) | |
 |---|---|

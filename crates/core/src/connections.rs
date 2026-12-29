@@ -35,6 +35,10 @@ pub struct Connection {
     /// What AI agents may do here; `None` follows the global setting.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "Access::read")]
     pub agents: Option<Access>,
+    /// Imported from another app without its password, and maybe without its
+    /// user: opening it asks for them first. Saving the form clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_login: bool,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -175,7 +179,7 @@ fn new_id() -> String {
 
 impl Connection {
     pub fn new(name: String, kind: Kind) -> Self {
-        Self { id: new_id(), name, color: None, read_only: false, group: None, confirm: Confirm::default(), timeout: None, agents: None, masks: vec![], kind }
+        Self { id: new_id(), name, color: None, read_only: false, group: None, confirm: Confirm::default(), timeout: None, agents: None, needs_login: false, masks: vec![], kind }
     }
 }
 
@@ -184,7 +188,7 @@ impl Connection {
     /// first or times out there. Not what it's called, how it's filed or what
     /// agents may do.
     fn target(&self) -> Connection {
-        Connection { name: String::new(), color: None, group: None, agents: None, ..self.clone() }
+        Connection { name: String::new(), color: None, group: None, agents: None, needs_login: false, ..self.clone() }
     }
 
     /// The database SQL runs on: the one `switched` to, else the connection's

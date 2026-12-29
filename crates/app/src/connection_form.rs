@@ -33,6 +33,17 @@ pub fn defaults(driver: &str) -> (&'static str, &'static str) {
     if driver == MYSQL { ("3306", "root") } else { ("5432", "postgres") }
 }
 
+/// What an imported connection still needs before it can be opened.
+pub fn login_prompt(server: &ServerSettings) -> String {
+    let what = if server.user.is_empty() { "user and password" } else { "password" };
+    let ssh = match &server.ssh {
+        Some(ssh) if ssh.user.is_empty() => " Its SSH tunnel needs a user, and maybe a passphrase or password.",
+        Some(_) => " Its SSH tunnel may need a passphrase or password.",
+        None => "",
+    };
+    format!("Imported. Enter the {what}, then connect.{ssh}")
+}
+
 /// What the form's fields hold: text as typed, choices by their label.
 /// Passwords aren't here; they live in the keyring.
 #[derive(Clone, Debug, Default, PartialEq)]
